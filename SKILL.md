@@ -1,0 +1,101 @@
+---
+name: openspec-multilevel-planning
+description: Plans and executes large implementation work as multi-level OpenSpec changes — a top-level orchestrating change plus self-contained sub-changes and leaf tasks with frozen verification anchors. Use when splitting work into domains/tasks, building orchestration waves, or executing/reviewing a plan; independent review follows a frozen audit envelope and ends only when its coverage, root-cause closure, observations, and empty frontier are evidenced.
+---
+
+# OpenSpec 多级变更规划（符号化状态机）
+
+一级司编排、域（二级子变更）司边界、叶（孙任务）司执行；S5 审覆盖、S6 审一致、F 审证据。
+R# 全案与实证：[references/anti-patterns.md](references/anti-patterns.md)。
+
+## 〇 符号表（全文唯一定义，读表达式前必过此表）
+
+逻辑：`¬ ∧ ∨` 与或非｜`→` 蕴含｜`⇔` 当且仅当｜`;` 顺序复合｜`∥` 并发复合
+集合/量词：`∀ ∃ ∈ ∪ ∅`｜`{x|p}` 概括｜`T(x)` 触碰集 ≔ 改写文件 ∪ 构建闭包 ∪ 验证读取目标
+定义：`≔` 定义为｜`≡` 即｜`≢` 不是/不等价
+纪律：`□` 不变量（任何状态成立）｜`⇥` 前置门（缺一勿发/勿转移）｜`⊘` 禁止｜`⊢` 凭据（可复跑输出原文，非汇报）｜`◉` 法定停点（必停+列清单待裁）
+机器：`⚙` 脚本验证，exit 0 = 唯一判据，⊘ 目测/记忆替代
+守卫：`✗R#` 反模式守卫（违则转移非法）
+锚：`α⁺` 正锚 ≔ 点名测试+可复跑命令（测试名 ≡ `-run` 正则逐字符 ∧ 非空转⊢）｜`α⁻` 负锚 ≔ 具名错误路径测试（勾选硬门）｜`αᶜ` 消费者锚 ≔ 生产入口/真实路径调用⊢
+实体：`Ω` 编排者（终态负责人，集成+裁决唯一越域者）｜`代理` 单内执行者｜`域` 二级子变更｜`叶` 孙任务｜`单` 派发单（原子=叶集合）｜`S#` 主流程状态｜`F` 收尾态｜`M'` 调度循环｜`M''` 放行环
+
+## 一 结构 □
+
+```
+openspec/changes/<top>/                      # 一级：CLI 跟踪
+├── proposal.md / design.md / tasks.md / ORCHESTRATION.md
+├── specs/orchestration/spec.md              # 一级仅编排契约
+└── changes/<NN-domain>/                     # 域×N：CLI 不识别 ≔ 有意（可无损提升为顶层）
+    ├── proposal.md / design.md / tasks.md   # proposal ∋ 边界与依赖节
+    ├── acceptance/closure.tsv / derived.tsv # 产品域生产闭环与派生账
+    └── specs/<capability>/spec.md           # 验收契约下沉域级
+```
+
+□ 一级 specs ≡ orchestration only（否则 CLI 4/4 不全）∧ 进度 = 一级 checkbox ≔ 叶状态派生视图（⚙leaf status 核对后由 Ω 更新；清单行勾选 ⊘ 凭记忆）
+□ 三档文档边界：specs/orchestration ≡ 可验收契约 ｜ design ≡ 静态决策（D 表）｜ ORCHESTRATION ≡ 驱动方式+当场账
+
+## 二 状态机 M（主流程）
+
+```mermaid
+stateDiagram-v2
+    [*] --> S1澄清
+    S1澄清 --> S2一级: 症状三件⊢
+    S2一级 --> S3域构⟲: ⚙top
+    S3域构⟲ --> S4落档: ⚙sub ∧ 全域齐
+    S4落档 --> S5自审⟲: ⚙orch
+    S5自审⟲ --> S6执行: 必答一问⊢
+    S6执行 --> F收尾: DoD⊢
+    F收尾 --> [*]: F1→F4⊢
+```
+
+导航视图仅拓扑，卫条件以表为准。
+
+| # | 转移 | 表达式（卫 g / 动作 a） |
+|---|---|---|
+| t1 | S1─▶S2 澄清 | g：症状三件 ≔ {①问题定义∈用户原话 ②直译测试草案（用户视角端到端）③必答一问预答} ∧ 用户确认⊢ ∧ ✗R34（交接方案→候选修法，逐叶溯源症状）；a：问≤4{裁剪面，规模档，规范遵守度，症状锚} |
+| t2 | S2─▶S3 一级 | g：openspec new⊢ ∧ ⚙top；a：四件套{proposal；design ∋ D2 域表/D3 波次表（波次=汇报分组，解锁=依赖入 main）/D4 合并规则/D5 三级验收；specs/orchestration；tasks} |
+| t3 | S3─▶S4 域⟲ | g：D2 冻结 ∧ ∀域: ⚙sub；a：每域四件套 ∧ proposal ∋ 边界与依赖{依赖（接口常数∨实现依赖），被依赖方，接口面，禁止} ∧ 叶行三要素{编号，动词开头产出+关键约束，`—— 验证：命令`} ∧ 三锚随叶行冻结 ✗R29 ✗R2 |
+| t4 | S4─▶S5 落档 | g：⚙orch；a：tasks.md（mermaid+头部三行{只编排，启动门，波次语义}+清单行含叶级前置）+ ORCHESTRATION.md（金字塔四层⊘倒装：结论→四问→明细→台账）✗R27 ✗R1 |
+| t5 | S5─▶S6 自审⟲ | g：⚙review ∧ ∀产品域: ⚙closure ∧ 独立语义审查 round-1（⚙verify s5 结构；语义偏差由子代理替代人，提前暴露）∧ 人审全绿（[review-checklist.md](review-checklist.md)）∧ 最小端到端垂直切片（真实 OpenTier/Commit/Invoke 等）先红转绿，再扩失败矩阵 ∧ 必答一问→「不会」∧ 证据=直译测试已存在∧红⊢；缺陷→即修⟲ ✗R10–R14 ✗R33–R35 |
+| t6 | S6─▶F 执行 | g：DoD⊢ ∧ ∀产品叶: {谁在生产调用？失败后磁盘/内存/重试分别是什么？重开与后续写是否一致？}已答⊢；a：M' 调度循环+M'' 放行环（[apply-orchestration.md](apply-orchestration.md)）∧ ◉∈{资源门缺凭据，提交归档需明示，重大取向裁定，blocked，DoD}→停+列清单 ✗R31 |
+| t7 | F─▶归档 | F1 契约 diff=∅⊢ ；F2 全量门禁 exit0⊢ ；F3 DoD 逐条⊢ ∧ 直译锚红转绿双证据⊢ ∧ 独立验证报告（⚙verify f）⊢ ∧ 真机证据当前构建绑定（⚙runtime-evidence，✗R40） ；F4 archive+导览（run-id 逐字符核对）□ DoD 未过⊘归档 |
+
+## 三 内嵌机（定义位在 apply，⊘ 此处重复）
+
+M' 调度循环 → [apply §九](apply-orchestration.md) ✗R28 ｜ M'' 放行环 → [apply §十一](apply-orchestration.md) ✗R35
+
+## 四 ⚙ 强制调用
+
+□ ⚙exit0 = 卫条件唯一判据 □ 机器可拦项→⚙ ；语义偏差→S5 人审∨M'' 审
+
+□ 工具边界 ≔ ⚙ 只判结构/字面在场（`sub` 传**域目录**，顶层走 `review`；α 三锚项只查字面，锚质量归 S5 c10；`closure` 只判声明、引用与证据项在场，post_* 三态条件充分性归 S5 c13/M''/独立审计）——⊘ 以 ⚙绿 宣称语义正确
+□ 语义偏移（保证强度漂移，如「有界」滑成无条件保证）≡ 条件语义问题，检测分四层：①锚作法院（正常绿锚＋故障可破锚成对钉死语义，措辞越界即与锚矛盾）②承诺登记表＋引用闭合（每条性质 id/claim/condition/anchors，canonical 家唯一，他处只引用）③强度词扫描器＝发现清单（warn-only，词表可绕过 ⊘ 当门）④条件充分性归 S5 c11 与 M'' 人审，永不宣布风险消除
+□ 审核收敛 ✗R41 ≔ 每轮派发前冻结审核包络{待验声明，T，不变量，排除，探针预算，收敛判据}；blocker 入 frontier，包络外观察入 observations，同根因变体合并；放行须包络全覆盖+frontier 空+根因关闭+观察处置（[apply §十一](apply-orchestration.md)）
+□ 常见结构 FAIL（已拦项自查）：验证并入 `- [ ]` 行内（缩进续行=红）｜ORCHESTRATION 用「一、结论/二、编排四问/三、明细/四、台账」字面｜域 proposal 四要素含「接口面」｜三锚字面（正锚/负锚/消费者锚）冻结｜已勾叶无台账凭据（台账存在时）
+□ 归档级联（实测）：`openspec archive` CLI 只合**一级** delta，二级域 delta 须人工转正主 spec（原字节搬运，禁 `## ADDED` 直写）；转正后主 spec **首次进入** spec-hygiene/doc-links/doc-budget 扫描集 ⇒ 归档提交前预跑 `check-openspec.sh`＋`check_spec_hygiene.py`＋`check_doc_budget.py`（规格转正的结构增长走 raises 具名登记）；hygiene 是变异门 control，红则 mutations 作废并连坐 required/preflight。归档目录冻结：F 勾选须在 archive **之前**完成，否则凭据只能记在 PR/commit（只附勘误不改写）
+
+```
+scripts/validate.sh top|sub|orch|sub/orch|review <dir> # 规划结构；sub/orch 传顶层目录
+scripts/validate.sh r-ids references/anti-patterns.md  # R 定义唯一+max（回写守追加）
+scripts/validate.sh claims <change-dir> <s5|f>     # 承诺登记表机判：spec [Cn] 双向闭合 / 非空转 / red-green 真实 / 首日红日志 / require-forbid / 变异击杀
+scripts/validate.sh closure <change-dir>              # 产品叶覆盖 / Go 声明 / 内部入口生产引用 / E2E 入口引用 / 三态 / 恢复 / 派生闭合
+scripts/validate.sh verify <change-dir> <s5|f>     # 独立验证报告机判：轮次/字段/末轮 frontier 空+verdict 放行
+scripts/validate.sh runtime-evidence <manifest.tsv> # 真机证据绑定 source/artifact/installed SHA-256
+scripts/validate.sh selftest                           # 检查器改规则必跑（正反样例内嵌）
+scripts/after-write.sh <file> <anchor>                 # 写后三连：wc⊢; tail3⊢; 锚grep⊢
+scripts/validate.sh leaf ready <change> | done <域目录> <叶号> [--cwd DIR] | status <change> | guard <域目录>   # 叶生命周期：完成只由脚本在验证 exit 0 后写入，凭据入 acceptance/ledger.tsv
+```
+
+□ CLI 备忘：schema 列表用 `openspec schemas`；建变更用 `openspec new change <name>`；status/instructions 需 artifact 齐全，缺则报 blocked ⊘ 硬调
+
+例：`bash scripts/validate.sh closure openspec/changes/<top>`；域级可传 `openspec/changes/<top>/changes/<domain>`。被依赖代码在仓外时，用 `CLOSURE_EXTRA_ROOTS=<绝对路径1>:<绝对路径2>` 追加扫描根（entry_file/evidence_file 相对路径依次在各根下解析；不设则该行为与旧版一致）。
+产品域建 `acceptance/closure.tsv`（TAB 分列）：`leaf_id entry_file entry_symbol e2e_anchor failure_anchor post_disk post_memory post_retry recovery_anchor derived`；派生结构另建 `acceptance/derived.tsv`：`structure authority invalidated_by rebuilt_by evidence_file`。小写内部 func/method 必须有生产代码引用（去掉声明后仍出现符号），不得只由测试直调；导出公共入口可无仓内生产调用，但 E2E 必须真实引用它。
+
+## 五 R 守卫索引
+
+✗R# 语义名与全案实证 → [references/anti-patterns.md](references/anti-patterns.md) 头部守卫索引表（R#→状态机挂点）；追加性 ⚙r-ids
+
+## 六 读取地图+旧锚映射
+
+S5→[review-checklist.md](review-checklist.md)｜S6/M'/M''→[apply-orchestration.md](apply-orchestration.md)｜复盘/回写/R 实证→[references/anti-patterns.md](references/anti-patterns.md)
+旧锚：六阶段↦t1–t7｜六条最易忘↦转移表卫列｜「收尾 F 任务」↦t7
