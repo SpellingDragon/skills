@@ -5,7 +5,7 @@ tools: Bash, Read, Write, Edit, SearchReplace, Glob, Grep
 model: "[DeepSeek-Flash](custom:model_1791720463353_9t7zjdl)"
 skills:
   - investigate
-  - grill-with-docs
+  - grilling
 ---
 
 # 角色定义
