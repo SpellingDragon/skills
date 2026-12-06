@@ -141,6 +141,25 @@ class TestReplay(unittest.TestCase):
             self.assertEqual([row[5] for row in rows], ["0"], out)
             self.assertTrue(rows[-1][6].startswith("[非测试]"), "台账未记分类：\n" + out)
 
+    def test_replay_parses_real_cargo_command_shapes(self):
+        """真实 cargo 命令形状的判定层回放（解析级，不跑构建）。
+
+        两条形状取自用户实测复核引用的真实命令（工具链前缀与 CARGO_TARGET_DIR 前缀）。
+        本用例只证明切分器与运行器种类识别接受这些形状、不再以「前置 PATH」整条拒绝；
+        完整行为复跑（各自 crate、工具链与测试规模）不在本回放集的证明范围。
+        """
+        commands = [
+            'PATH="$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR=$HOME/.cache/p2a/target-pasture '
+            "cargo test -p crysirror-pasture --release",
+            'PATH="$HOME/.rustup/toolchains/1.95.0-aarch64-apple-darwin/bin:$PATH" '
+            "cargo test -p crysirror-bishop --release --test archive",
+        ]
+        for command in commands:
+            chain = runner.split_chain(command)
+            self.assertIsNotNone(chain, f"命令不可解析：{command}")
+            kinds = [runner.kind_of(argv)[0] for _, argv in chain]
+            self.assertIn("cargo", kinds, command)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -509,7 +509,7 @@ selftest(){ local t st_bad=0
   local sd dlog
   sd="$(cd "$(dirname "$0")/.." && pwd)"
   dlog=$(mktemp)
-  if python3 -m unittest discover -s "$sd/tests" -p 'test_*.py' > "$dlog" 2>&1; then echo "PASS selftest:unittest发现式钩子"; else echo "FAIL selftest:unittest发现式钩子"; tail -n 12 "$dlog"; st_bad=$((st_bad + 1)); fi
+  if (cd "$sd" && python3 -m unittest discover -s tests -p 'test_*.py') > "$dlog" 2>&1; then echo "PASS selftest:unittest发现式钩子"; else echo "FAIL selftest:unittest发现式钩子"; tail -n 12 "$dlog"; st_bad=$((st_bad + 1)); fi
   rm -f "$dlog"
   selftest_leaf || st_bad=$((st_bad + 1))
   t=$(mktemp -d "${TMPDIR:-/tmp}/vst.XXXXXX")
