@@ -1,3 +1,9 @@
 [submodule "mattpocock-skills"]
 	path = mattpocock-skills
 	url = https://github.com/mattpocock/skills.git
+[submodule "x-api-skill"]
+	path = x-api-skill
+	url = https://github.com/jarrodwatts/x-api-skill.git
+[submodule "cursor-plugins"]
+	path = cursor-plugins
+	url = https://github.com/cursor/plugins.git
