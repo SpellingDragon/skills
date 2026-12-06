@@ -1,0 +1,11 @@
+--- a/scripts/leaf.py
++++ b/scripts/leaf.py
+@@ -213,7 +213,7 @@
+         if key not in current:
+             current[key] = tree_hash(cwd)
+         tree = row[7] if len(row) > 7 else ""
+-        if not rerun and tree == current[key] and tree != "nogit":
++        if not rerun:
+             if row[5] != "0":
+                 failed += fail(fails, f"leaf:已勾叶在当前树验证未过 {leaf_id}（上次 exit={row[5]}，树未再变）",
+                                "leaf:复跑未过")

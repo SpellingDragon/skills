@@ -1,0 +1,142 @@
+test_h1_envelope_pointer_resolves_next_to_report (tests.test_hardening.TestHardeningAnchors.test_h1_envelope_pointer_resolves_next_to_report) ... FAIL
+test_h2_heading_ends_the_command_block (tests.test_hardening.TestHardeningAnchors.test_h2_heading_ends_the_command_block) ... FAIL
+test_h3_top_row_referencing_changes_is_not_a_leaf (tests.test_hardening.TestHardeningAnchors.test_h3_top_row_referencing_changes_is_not_a_leaf) ... FAIL
+test_h4_legacy_leaf_rows_gain_inline_anchors (tests.test_hardening.TestHardeningAnchors.test_h4_legacy_leaf_rows_gain_inline_anchors) ... FAIL
+test_h5_prepended_fake_runner_is_not_trusted (tests.test_hardening.TestHardeningAnchors.test_h5_prepended_fake_runner_is_not_trusted) ... FAIL
+test_h6_guard_reruns_leaf_whose_tree_changed (tests.test_hardening.TestHardeningAnchors.test_h6_guard_reruns_leaf_whose_tree_changed) ... FAIL
+test_h7_unregistered_verdicts_are_flagged (tests.test_hardening.TestHardeningAnchors.test_h7_unregistered_verdicts_are_flagged) ... FAIL
+test_h8_idle_command_is_not_a_verification (tests.test_hardening.TestHardeningAnchors.test_h8_idle_command_is_not_a_verification) ... FAIL
+
+======================================================================
+FAIL: test_h1_envelope_pointer_resolves_next_to_report (tests.test_hardening.TestHardeningAnchors.test_h1_envelope_pointer_resolves_next_to_report)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_hardening.py", line 50, in test_h1_envelope_pointer_resolves_next_to_report
+    self.assertEqual(code, 0, "包络指针相对报告目录被判不可读：\n" + out)
+AssertionError: 1 != 0 : 包络指针相对报告目录被判不可读：
+PASS verify:轮次编号唯一
+PASS verify:r1 有字段 verifier
+PASS verify:r1 有字段 scope
+PASS verify:r1 有字段 inputs
+PASS verify:r1 有字段 not-given
+PASS verify:r1 有字段 commands
+PASS verify:r1 有字段 frontier
+PASS verify:r1 有字段 verdict
+PASS verify:r1 有字段 envelope
+PASS verify:r1 有字段 observations
+PASS verify:r1 有字段 convergence
+PASS verify:r1 verifier 独立
+PASS verify:r1 scope 非空
+PASS verify:r1 inputs 非空
+PASS verify:r1 not-given 非空
+PASS verify:r1 verdict 非空
+PASS verify:r1 commands 均记 exit
+FAIL verify:r1 包络不可读 envelope-1.md
+PASS verify:r1 observations 已记录
+PASS verify:r1 convergence 完整
+
+
+======================================================================
+FAIL: test_h2_heading_ends_the_command_block (tests.test_hardening.TestHardeningAnchors.test_h2_heading_ends_the_command_block)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_hardening.py", line 61, in test_h2_heading_ends_the_command_block
+    self.assertEqual(code, 0, "标题行被算进了命令块：\n" + out)
+AssertionError: 1 != 0 : 标题行被算进了命令块：
+PASS verify:轮次编号唯一
+PASS verify:r1 有字段 verifier
+PASS verify:r1 有字段 scope
+PASS verify:r1 有字段 inputs
+PASS verify:r1 有字段 not-given
+PASS verify:r1 有字段 commands
+PASS verify:r1 有字段 frontier
+PASS verify:r1 有字段 verdict
+PASS verify:r1 有字段 envelope
+PASS verify:r1 有字段 observations
+PASS verify:r1 有字段 convergence
+PASS verify:r1 verifier 独立
+PASS verify:r1 scope 非空
+PASS verify:r1 inputs 非空
+PASS verify:r1 not-given 非空
+PASS verify:r1 verdict 非空
+FAIL verify:r1 commands 有 2 行缺 exit
+PASS verify:r1 包络五键齐全
+PASS verify:r1 不变量均有凭据 1 条
+PASS verify:r1 observations 已记录
+PASS verify:r1 convergence 完整
+
+
+======================================================================
+FAIL: test_h3_top_row_referencing_changes_is_not_a_leaf (tests.test_hardening.TestHardeningAnchors.test_h3_top_row_referencing_changes_is_not_a_leaf)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_hardening.py", line 70, in test_h3_top_row_referencing_changes_is_not_a_leaf
+    self.assertEqual(code, 0, "带 changes/ 引用的一级清单行被判成叶形行：\n" + out)
+AssertionError: 1 != 0 : 带 changes/ 引用的一级清单行被判成叶形行：
+FAIL anchors:1.1 一级 tasks 混入叶形行
+
+
+======================================================================
+FAIL: test_h4_legacy_leaf_rows_gain_inline_anchors (tests.test_hardening.TestHardeningAnchors.test_h4_legacy_leaf_rows_gain_inline_anchors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_hardening.py", line 85, in test_h4_legacy_leaf_rows_gain_inline_anchors
+    self.assertEqual(code, 0, "补锚脚本未能补齐：\n" + out)
+AssertionError: 2 != 0 : 补锚脚本未能补齐：
+$HOME/miniconda3/bin/python3: can't open file '$HOME/codes/skills/openspec-multilevel-planning/scripts/backfill-anchors.py': [Errno 2] No such file or directory
+
+
+======================================================================
+FAIL: test_h5_prepended_fake_runner_is_not_trusted (tests.test_hardening.TestHardeningAnchors.test_h5_prepended_fake_runner_is_not_trusted)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_hardening.py", line 99, in test_h5_prepended_fake_runner_is_not_trusted
+    self.assertEqual((verdict["passed"], verdict["failed"]), (0, 0),
+AssertionError: Tuples differ: (1, 0) != (0, 0)
+
+First differing element 0:
+1
+0
+
+- (1, 0)
+?  ^
+
++ (0, 0)
+?  ^
+ : 前置 PATH 的假运行器被采信：{'rc': 0, 'passed': 1, 'failed': 0, 'declared': True, 'problem': None}
+
+======================================================================
+FAIL: test_h6_guard_reruns_leaf_whose_tree_changed (tests.test_hardening.TestHardeningAnchors.test_h6_guard_reruns_leaf_whose_tree_changed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_hardening.py", line 120, in test_h6_guard_reruns_leaf_whose_tree_changed
+    self.assertEqual(code, 1, "树已变而验证命令不通过，守卫仍未判红：\n" + out)
+AssertionError: 0 != 1 : 树已变而验证命令不通过，守卫仍未判红：
+PASS leaf:已勾叶均有凭据
+
+
+======================================================================
+FAIL: test_h7_unregistered_verdicts_are_flagged (tests.test_hardening.TestHardeningAnchors.test_h7_unregistered_verdicts_are_flagged)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_hardening.py", line 134, in test_h7_unregistered_verdicts_are_flagged
+    self.assertNotEqual(code, 0, "未入表模块里的未登记判决没有被判红：\n" + out)
+AssertionError: 0 == 0 : 未入表模块里的未登记判决没有被判红：
+PASS checkcov:降级未被测出 降级被测出
+PASS checkcov:判决未登记 降级被测出
+
+
+======================================================================
+FAIL: test_h8_idle_command_is_not_a_verification (tests.test_hardening.TestHardeningAnchors.test_h8_idle_command_is_not_a_verification)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_hardening.py", line 145, in test_h8_idle_command_is_not_a_verification
+    self.assertEqual(code, 1, "空转命令通过了逐叶锚判定：\n" + out)
+AssertionError: 0 != 1 : 空转命令通过了逐叶锚判定：
+PASS anchors:1.1 锚齐
+
+
+----------------------------------------------------------------------
+Ran 8 tests in 1.371s
+
+FAILED (failures=8)

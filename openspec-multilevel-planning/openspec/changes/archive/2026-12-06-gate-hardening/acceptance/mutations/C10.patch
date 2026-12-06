@@ -1,0 +1,12 @@
+--- a/scripts/verify.py
++++ b/scripts/verify.py
+@@ -46,9 +46,6 @@
+     """
+     fields, current = {}, None
+     for line in text.split("\n"):
+-        if HEADING.match(line):
+-            current = None
+-            continue
+         match = FIELD.match(line)
+         key = match.group(1) if match else ""
+         if key in BASE + LATEST + LEGACY:

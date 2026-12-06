@@ -1,0 +1,33 @@
+test_registry_flow_clean_run_passes (tests.test_registry_flow.TestRegistryFlow.test_registry_flow_clean_run_passes)
+夹具里全部判决已登记：降级探针测出、无未登记判决，exit 0。 ... ok
+test_registry_flow_recovers_after_registration (tests.test_registry_flow.TestRegistryFlow.test_registry_flow_recovers_after_registration)
+从表里删掉该行判红，登记回去恢复 exit 0。 ... FAIL
+test_registry_flow_flags_unregistered_rule (tests.test_registry_flow.TestRegistryFlow.test_registry_flow_flags_unregistered_rule)
+引入一个引用出口而未入表的模块：判「判决未登记」红并点名该规则。 ... FAIL
+test_registry_flow_requires_rule (tests.test_registry_flow.TestRegistryFlow.test_registry_flow_requires_rule)
+没有规则号的判决无从登记：判「判决未登记」红并点名「判决无规则号」。 ... ok
+
+======================================================================
+FAIL: test_registry_flow_recovers_after_registration (tests.test_registry_flow.TestRegistryFlow.test_registry_flow_recovers_after_registration)
+从表里删掉该行判红，登记回去恢复 exit 0。
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_registry_flow.py", line 242, in test_registry_flow_recovers_after_registration
+    self.assertEqual(code, 1, out.getvalue())
+AssertionError: 0 != 1 : PASS checkcov:无登记规则 [checkcov:无登记规则]
+
+
+======================================================================
+FAIL: test_registry_flow_flags_unregistered_rule (tests.test_registry_flow.TestRegistryFlow.test_registry_flow_flags_unregistered_rule)
+引入一个引用出口而未入表的模块：判「判决未登记」红并点名该规则。
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_registry_flow.py", line 258, in test_registry_flow_flags_unregistered_rule
+    self.assertEqual(code, 1, out.getvalue())
+AssertionError: 0 != 1 : PASS fake:夹具之规 降级被测出 [checkcov:降级未被测出]
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.262s
+
+FAILED (failures=2)

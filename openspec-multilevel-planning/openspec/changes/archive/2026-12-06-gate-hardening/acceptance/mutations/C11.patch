@@ -1,0 +1,11 @@
+--- a/scripts/anchors.py
++++ b/scripts/anchors.py
+@@ -177,7 +177,7 @@
+         bad += fail(lines, f"anchors:{os.path.basename(os.path.abspath(target))} tasks.md 缺失",
+                     "anchors:tasks缺失")
+         return emit(lines, bad)
+-    rows = [(tag, rest) for tag, rest in leaf_rows(path) if "changes/" not in rest]
++    rows = [(tag, rest) for tag, rest in leaf_rows(path)]
+     if not rows:
+         ok(lines, "anchors:无叶行", "anchors:无叶行")
+     for tag, _ in rows:

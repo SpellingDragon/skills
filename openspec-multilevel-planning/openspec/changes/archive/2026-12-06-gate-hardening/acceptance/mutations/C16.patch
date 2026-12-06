@@ -1,0 +1,11 @@
+--- a/scripts/backfill-anchors.py
++++ b/scripts/backfill-anchors.py
+@@ -143,7 +143,7 @@
+     if not have["负锚"]:
+         pieces.append(f"；负锚：{row[1]}")
+         touched.add("负锚")
+-    specs = consumers.get(leaf, [])
++    specs = consumers.get(leaf) or next(iter(consumers.values()), [])
+     if not have["消费者锚"]:
+         if specs:
+             pieces.append("；消费者锚：" + "、".join(specs))

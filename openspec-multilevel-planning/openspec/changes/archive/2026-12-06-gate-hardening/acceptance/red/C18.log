@@ -1,0 +1,26 @@
+test_consumer_resolves_through_extra_roots (tests.test_anchors.TestAnchors.test_consumer_resolves_through_extra_roots) ... FAIL
+test_consumer_rejects_without_extra_roots (tests.test_anchors.TestAnchors.test_consumer_rejects_without_extra_roots) ... ok
+test_consumer_extra_root_recovers_after_env_set (tests.test_anchors.TestAnchors.test_consumer_extra_root_recovers_after_env_set) ... FAIL
+
+======================================================================
+FAIL: test_consumer_resolves_through_extra_roots (tests.test_anchors.TestAnchors.test_consumer_resolves_through_extra_roots)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_anchors.py", line 229, in test_consumer_resolves_through_extra_roots
+    self.assertEqual(code, 0, out.getvalue())
+AssertionError: 1 != 0 : FAIL anchors:1.1 消费者锚 crates/x/src/a.rs#symbol 路径不存在（尝试 1 个根） [anchors:消费者锚路径不存在]
+
+
+======================================================================
+FAIL: test_consumer_extra_root_recovers_after_env_set (tests.test_anchors.TestAnchors.test_consumer_extra_root_recovers_after_env_set)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_anchors.py", line 259, in test_consumer_extra_root_recovers_after_env_set
+    self.assertEqual(after, 0, out.getvalue())
+AssertionError: 1 != 0 : FAIL anchors:1.1 消费者锚 crates/x/src/a.rs#symbol 路径不存在（尝试 1 个根） [anchors:消费者锚路径不存在]
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.005s
+
+FAILED (failures=2)

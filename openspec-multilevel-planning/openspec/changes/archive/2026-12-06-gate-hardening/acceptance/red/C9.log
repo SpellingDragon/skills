@@ -1,0 +1,39 @@
+test_verify_resolves_envelope_next_to_report (tests.test_verify.TestVerify.test_verify_resolves_envelope_next_to_report) ... FAIL
+test_verify_stops_commands_at_heading (tests.test_verify.TestVerify.test_verify_stops_commands_at_heading) ... ok
+test_verify_rejects_missing_envelope (tests.test_verify.TestVerify.test_verify_rejects_missing_envelope) ... ok
+
+======================================================================
+FAIL: test_verify_resolves_envelope_next_to_report (tests.test_verify.TestVerify.test_verify_resolves_envelope_next_to_report)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_verify.py", line 155, in test_verify_resolves_envelope_next_to_report
+    self.assertEqual(code, 0, run.out.getvalue())
+AssertionError: 1 != 0 : PASS verify:轮次编号唯一 [verify:轮次唯一]
+PASS verify:r1 有字段 verifier [verify:字段在场]
+PASS verify:r1 有字段 scope [verify:字段在场]
+PASS verify:r1 有字段 inputs [verify:字段在场]
+PASS verify:r1 有字段 not-given [verify:字段在场]
+PASS verify:r1 有字段 commands [verify:字段在场]
+PASS verify:r1 有字段 frontier [verify:字段在场]
+PASS verify:r1 有字段 verdict [verify:字段在场]
+PASS verify:r1 有字段 envelope [verify:字段在场]
+PASS verify:r1 有字段 observations [verify:字段在场]
+PASS verify:r1 有字段 convergence [verify:字段在场]
+PASS verify:r1 verifier 独立 [verify:verifier独立]
+PASS verify:r1 scope 非空 [verify:字段非空]
+PASS verify:r1 inputs 非空 [verify:字段非空]
+PASS verify:r1 not-given 非空 [verify:字段非空]
+PASS verify:r1 verdict 非空 [verify:字段非空]
+PASS verify:r1 commands 均记 exit [verify:命令均记exit]
+FAIL verify:r1 包络不可读 envelope-1.md（尝试 2 个基准） [verify:包络不可读]
+PASS verify:r1 observations 已记录 [verify:observations已记录]
+PASS verify:r1 convergence 完整 [verify:convergence完整]
+PASS verify:r1（末轮）frontier 空 [verify:末轮frontier空]
+PASS verify:r1（末轮）verdict 放行 [verify:末轮verdict放行]
+PASS verify:r1（末轮）收敛条件满足 [verify:末轮收敛满足]
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.005s
+
+FAILED (failures=1)

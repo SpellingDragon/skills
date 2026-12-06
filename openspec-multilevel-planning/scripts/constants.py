@@ -12,7 +12,8 @@
   2. 值长度不小于 2 时，除该定义行以外的任何行把该值作为完整的 token 序列包含即报
      “字面值在定义点以外出现”；“30”不匹配“300”，“30s”不匹配“130s”。
   3. 全目录无 [K<n>] 标签时只报“无契约常数”。
-判定经 verdict.py 的 fail 与 ok；任一 FAIL 落 exit 1，用法错误 exit 2。
+判定经 verdict.py 的 fail 与 ok，带显式规则号「constants:<短名>」并入 rules.tsv；
+任一 FAIL 落 exit 1，用法错误 exit 2。
 """
 import os
 import re
@@ -85,18 +86,18 @@ def main():
     defs, seen = split(rows)
     lines, bad = [], 0
     if not seen:
-        ok(lines, "constants:无契约常数")
+        ok(lines, "constants:无契约常数", "constants:无契约常数")
         print("\n".join(lines))
         return 0
     for tag in sorted(seen, key=order):
         found = defs.get(tag, [])
         if not found:
-            bad += fail(lines, f"constants:{tag} 未定义引用")
+            bad += fail(lines, f"constants:{tag} 未定义引用", "constants:未定义引用")
             for path, number in seen[tag]:
                 lines.append(f"INFO constants:{tag} 引用于 {os.path.relpath(path, root)}:{number}")
             continue
         if len(found) > 1:
-            bad += fail(lines, f"constants:{tag} 重复定义")
+            bad += fail(lines, f"constants:{tag} 重复定义", "constants:重复定义")
             for path, number, _ in found:
                 lines.append(f"INFO constants:{tag} 定义于 {os.path.relpath(path, root)}:{number}")
             continue
@@ -105,12 +106,12 @@ def main():
             hits = [(path, number) for path, number, line in rows
                     if (path, number) != (path0, number0) and mentions(line, value)]
             if hits:
-                bad += fail(lines, f"constants:{tag} 字面值在定义点以外出现")
+                bad += fail(lines, f"constants:{tag} 字面值在定义点以外出现", "constants:字面值外泄")
                 for path, number in hits:
                     lines.append(f"INFO constants:{tag} 字面值「{value}」另见于 "
                                  f"{os.path.relpath(path, root)}:{number}")
                 continue
-        ok(lines, f"constants:{tag} 唯一定义")
+        ok(lines, f"constants:{tag} 唯一定义", "constants:唯一定义")
     print("\n".join(lines))
     return 1 if bad else 0
 

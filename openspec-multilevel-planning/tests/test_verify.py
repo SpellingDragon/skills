@@ -144,6 +144,37 @@ b：凭据行写在报告里，不在包络里
             self.assertNotEqual(code, 0, run.out.getvalue())
             self.assertIn("observations", run.out.getvalue())
 
+    def test_verify_resolves_envelope_next_to_report(self):
+        # 包络与报告同目录，指针相对报告目录，变更目录下无同名文件
+        report = REPORT.replace("envelope: acceptance/verification/envelope-1.md",
+                                "envelope: envelope-1.md")
+        with tempfile.TemporaryDirectory() as tmp:
+            change = fixture(tmp, report=report)
+            with Run(change) as run, contextlib.redirect_stdout(run.out):
+                code = verify.main()
+            self.assertEqual(code, 0, run.out.getvalue())
+
+    def test_verify_stops_commands_at_heading(self):
+        # 命令块后紧跟标题与不含 exit 的正文，二者都不该归入命令块
+        report = REPORT.replace("frontier: 空\n",
+                                "## 备注\n这是一段备注，不是命令。\n\nfrontier: 空\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            change = fixture(tmp, report=report)
+            with Run(change) as run, contextlib.redirect_stdout(run.out):
+                code = verify.main()
+            self.assertEqual(code, 0, run.out.getvalue())
+
+    def test_verify_rejects_missing_envelope(self):
+        # 指针按三个基准都找不到
+        report = REPORT.replace("envelope: acceptance/verification/envelope-1.md",
+                                "envelope: absent-envelope-9.md")
+        with tempfile.TemporaryDirectory() as tmp:
+            change = fixture(tmp, report=report, envelope=None)
+            with Run(change) as run, contextlib.redirect_stdout(run.out):
+                code = verify.main()
+            self.assertEqual(code, 1, run.out.getvalue())
+            self.assertIn("包络不可读", run.out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

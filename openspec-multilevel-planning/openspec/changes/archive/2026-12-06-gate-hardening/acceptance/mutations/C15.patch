@@ -1,0 +1,11 @@
+--- a/scripts/anchors.py
++++ b/scripts/anchors.py
+@@ -112,8 +112,6 @@
+     if chain is None:
+         return fail(lines, f"anchors:{tag} 验证命令空转（无测试运行器进程）：命令语法不支持",
+                     "anchors:验证命令不支持")
+-    if all(kind_of(argv)[0] in (None, "cd") for _, argv in chain):
+-        return fail(lines, f"anchors:{tag} 验证命令空转（无测试运行器进程）", "anchors:验证命令空转")
+     return 0
+ 
+ 

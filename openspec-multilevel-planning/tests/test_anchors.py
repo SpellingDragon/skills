@@ -1,10 +1,12 @@
 """逐叶锚判定的回归测试：直接调用 anchors.main()，不经 subprocess。"""
 import contextlib
 import io
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -14,6 +16,8 @@ import anchors  # noqa: E402
 COMMAND = ("python3 -m unittest tests.test_x.TestX.test_ok tests.test_x.TestX.test_bad"
            " tests.test_x.TestX.test_worse -v")
 MARKS = "（正锚：test_ok）；负锚：test_bad、test_worse；消费者锚：src/app.py#handler"
+CROSS_COMMAND = "python3 -m unittest tests.test_ok tests.test_bad -v"
+CROSS_MARKS = "（正锚：test_ok）；负锚：test_bad；消费者锚：crates/x/src/a.rs#symbol"
 
 
 def write(path, text):
@@ -47,6 +51,32 @@ def domain_of(root):
     return domain
 
 
+def cross_root_fixture(repo, extra):
+    """跨根夹具：域 repo/openspec/changes/t/changes/01-demo，消费者锚的生产文件只在扩展根 extra 下。"""
+    domain = repo / "openspec" / "changes" / "t" / "changes" / "01-demo"
+    domain.mkdir(parents=True, exist_ok=True)
+    write(domain / "tasks.md", leaf(CROSS_MARKS, command=CROSS_COMMAND))
+    write(extra / "crates/x/src/a.rs", "pub fn symbol() -> u8 {\n    1\n}\n")
+    return domain
+
+
+def extra_roots_env(value):
+    """设（None 为清除）CLOSURE_EXTRA_ROOTS 并返回还原闭包，交给 addCleanup。"""
+    saved = os.environ.get("CLOSURE_EXTRA_ROOTS")
+
+    def restore():
+        if saved is None:
+            os.environ.pop("CLOSURE_EXTRA_ROOTS", None)
+        else:
+            os.environ["CLOSURE_EXTRA_ROOTS"] = saved
+
+    if value is None:
+        os.environ.pop("CLOSURE_EXTRA_ROOTS", None)
+    else:
+        os.environ["CLOSURE_EXTRA_ROOTS"] = str(value)
+    return restore
+
+
 class TestAnchors(unittest.TestCase):
     def test_anchors_accepts_complete_leaf(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -62,6 +92,37 @@ class TestAnchors(unittest.TestCase):
                 sys.argv = saved
             self.assertEqual(code, 0, out.getvalue())
             self.assertIn("anchors:1.1 锚齐", out.getvalue())
+
+    def test_anchors_rejects_idle_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            domain = domain_of(Path(tmp))
+            marks = "（正锚：test_ok）；负锚：test_bad；消费者锚：src/app.py#handler"
+            write(domain / "tasks.md", leaf(marks, command="echo test_ok test_bad"))
+            out, saved = io.StringIO(), sys.argv
+            sys.argv = ["anchors.py", "domain", str(domain)]
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = anchors.main()
+            finally:
+                sys.argv = saved
+            self.assertNotEqual(code, 0, out.getvalue())
+            self.assertIn("空转", out.getvalue())
+
+    def test_anchors_accepts_command_with_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            domain = domain_of(Path(tmp))
+            marks = "（正锚：test_ok）；负锚：test_bad；消费者锚：src/app.py#handler"
+            runner_command = "python3 -m unittest tests.test_ok tests.test_bad -v"
+            write(domain / "tasks.md", leaf(marks, command=runner_command))
+            out, saved = io.StringIO(), sys.argv
+            sys.argv = ["anchors.py", "domain", str(domain)]
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = anchors.main()
+            finally:
+                sys.argv = saved
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn("锚齐", out.getvalue())
 
     def test_anchors_rejects_token_only_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -95,6 +156,20 @@ class TestAnchors(unittest.TestCase):
             code, out = run("top", str(change))
             self.assertEqual(code, 0, out)
             self.assertIn("无叶行", out)
+
+    def test_anchors_top_ignores_rows_referencing_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            change = Path(tmp) / "openspec" / "changes" / "demo"
+            write(change / "tasks.md",
+                  "- [ ] 1.1 changes/01-demo/ 某域的引用行 —— 验证：bash validate.sh sub changes/01-demo\n")
+            out, saved = io.StringIO(), sys.argv
+            sys.argv = ["anchors.py", "top", str(change)]
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = anchors.main()
+            finally:
+                sys.argv = saved
+            self.assertEqual(code, 0, out.getvalue())
 
     def test_anchors_rejects_unresolved_consumer_anchor(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,6 +217,47 @@ class TestAnchors(unittest.TestCase):
             fixed, out = run("domain", str(domain))
             self.assertEqual(fixed, 0, out)
             self.assertIn("锚齐", out)
+
+    def test_consumer_resolves_through_extra_roots(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            domain = cross_root_fixture(Path(tmp), Path(outside))
+            self.addCleanup(extra_roots_env(outside))
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["anchors.py", "domain", str(domain)]):
+                with contextlib.redirect_stdout(out):
+                    code = anchors.main()
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn("锚齐", out.getvalue())
+
+    def test_consumer_rejects_without_extra_roots(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            domain = cross_root_fixture(Path(tmp), Path(outside))
+            self.addCleanup(extra_roots_env(None))
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["anchors.py", "domain", str(domain)]):
+                with contextlib.redirect_stdout(out):
+                    code = anchors.main()
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("路径不存在", out.getvalue())
+            self.assertIn("（尝试 1 个根）", out.getvalue())
+
+    def test_consumer_extra_root_recovers_after_env_set(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            domain = cross_root_fixture(Path(tmp), Path(outside))
+            self.addCleanup(extra_roots_env(None))
+            argv = ["anchors.py", "domain", str(domain)]
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", argv):
+                with contextlib.redirect_stdout(out):
+                    before = anchors.main()
+            self.assertEqual(before, 1, out.getvalue())
+            self.addCleanup(extra_roots_env(outside))
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", argv):
+                with contextlib.redirect_stdout(out):
+                    after = anchors.main()
+            self.assertEqual(after, 0, out.getvalue())
+            self.assertIn("锚齐", out.getvalue())
 
 
 if __name__ == "__main__":

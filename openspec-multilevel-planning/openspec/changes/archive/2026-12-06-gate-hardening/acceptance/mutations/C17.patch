@@ -1,0 +1,15 @@
+--- a/scripts/runner.py
++++ b/scripts/runner.py
+@@ -114,11 +114,7 @@
+             index += 1
+             continue
+         if char == "|":
+-            elements.append("".join(current))
+-            operators.append(char)
+-            current = []
+-            index += 1
+-            continue
++            return None
+         if char == "&":
+             return None
+         if char in "<>":

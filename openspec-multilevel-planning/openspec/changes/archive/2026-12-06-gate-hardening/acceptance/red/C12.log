@@ -1,0 +1,25 @@
+test_run_claim_accepts_real_unittest (tests.test_runner.TestRunner.test_run_claim_accepts_real_unittest) ... ok
+test_run_chain_keeps_appended_path_assignment (tests.test_runner.TestRunner.test_run_chain_keeps_appended_path_assignment) ... ok
+test_run_claim_rejects_prepended_path (tests.test_runner.TestRunner.test_run_claim_rejects_prepended_path) ... FAIL
+test_run_claim_rejects_forged_runner_by_path (tests.test_runner.TestRunner.test_run_claim_rejects_forged_runner_by_path) ... FAIL
+
+======================================================================
+FAIL: test_run_claim_rejects_prepended_path (tests.test_runner.TestRunner.test_run_claim_rejects_prepended_path)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 80, in test_run_claim_rejects_prepended_path
+    self.assertTrue(verdict["problem"], verdict)
+AssertionError: None is not true : {'rc': 0, 'passed': 1, 'failed': 0, 'declared': True, 'problem': None}
+
+======================================================================
+FAIL: test_run_claim_rejects_forged_runner_by_path (tests.test_runner.TestRunner.test_run_claim_rejects_forged_runner_by_path)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 98, in test_run_claim_rejects_forged_runner_by_path
+    self.assertTrue(verdict["problem"], verdict)
+AssertionError: None is not true : {'rc': 0, 'passed': 1, 'failed': 0, 'declared': True, 'problem': None}
+
+----------------------------------------------------------------------
+Ran 4 tests in 1.392s
+
+FAILED (failures=2)

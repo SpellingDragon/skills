@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -12,18 +13,17 @@ import runner  # noqa: E402
 
 
 def fake_runner(root, name, body):
-    """在 root/bin 下写入名为 name 的假运行器，返回可挂在命令前的 PATH 前缀。
+    """在 root/bin 下写入名为 name 的假运行器，返回前置了该目录的 PATH 值。
 
-    body 按参数打印预设事件并以指定退出码结束，排在真运行器之前。
-    PATH 取真实值的展开形式；`PATH=<bin>:$PATH` 字面形式由 split_chain 保留每段原文支持，
-    另有一条用例覆盖。
+    body 按参数打印预设事件并以指定退出码结束。运行器身份按调用时进程的 PATH 解析，
+    所以假运行器靠 patch.dict(os.environ, {"PATH": ...}) 临时前置，命令里不再写 PATH 赋值。
     """
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
     path = bin_dir / name
     path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     path.chmod(0o755)
-    return f"PATH={bin_dir}:{os.environ['PATH']}"
+    return f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
 
 
 class TestRunner(unittest.TestCase):
@@ -66,6 +66,38 @@ class TestRunner(unittest.TestCase):
             self.assertIsNone(mixed["problem"])
             self.assertEqual((mixed["passed"], mixed["failed"]), (1, 0))
 
+    def test_run_claim_rejects_prepended_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_ok.py").write_text(
+                "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertTrue(True)\n", encoding="utf-8")
+            ran = root / "ran"
+            verdict = runner.run_claim(
+                f"PATH={root / 'bin'}:$PATH touch {ran} && python3 -m unittest tests.test_ok -v",
+                "test_ok", str(root))
+            self.assertTrue(verdict["problem"], verdict)
+            self.assertIn("前置 PATH", verdict["problem"])
+            self.assertEqual((verdict["passed"], verdict["failed"]), (0, 0))
+            self.assertFalse(ran.exists(), "前置 PATH 被拒后仍执行了命令段")
+
+    def test_run_claim_rejects_forged_runner_by_path(self):
+        forged = "test_ok (tests.test_ok.T.test_ok) ... ok"
+        # 这段文本出自运行器进程时会被认成一条通过事件；被拒只因该进程不是被解析的运行器
+        self.assertEqual(runner.events("unittest", forged), [("tests.test_ok.T.test_ok", True)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_ok.py").write_text(
+                "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertTrue(True)\n", encoding="utf-8")
+            fake_runner(root, "python3", f"printf '%s\\n' '{forged}'\nexit 0\n")
+            verdict = runner.run_claim(
+                f"PATH={root / 'bin'}:$PATH python3 -m unittest tests.test_ok -v", "test_ok", str(root))
+            self.assertTrue(verdict["problem"], verdict)
+            self.assertEqual((verdict["passed"], verdict["failed"]), (0, 0))
+
     def test_run_claim_rejects_undeclared_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -93,16 +125,17 @@ class TestRunner(unittest.TestCase):
                 "#[cfg(test)]\nmod tests {\n"
                 "    #[test]\n    fn it_works() {\n        assert!(true);\n    }\n\n"
                 "    #[test]\n    #[ignore]\n    fn skipped_case() {}\n}\n", encoding="utf-8")
-            prefix = fake_runner(root, "cargo", cargo)
-            verdict = runner.run_claim(f"{prefix} cargo test -p demo", "it_works", tmp)
-            self.assertIsNone(verdict["problem"])
-            self.assertEqual(verdict["rc"], 1)
-            self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
-            self.assertTrue(verdict["declared"])
-            bare = runner.run_claim(f"{prefix} cargo test", "it_works", tmp)
-            self.assertEqual(bare["passed"], 1)
-            self.assertIsNotNone(bare["problem"])
-            self.assertIn("-p", bare["problem"])
+            fake_path = fake_runner(root, "cargo", cargo)
+            with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                verdict = runner.run_claim("cargo test -p demo", "it_works", tmp)
+                self.assertIsNone(verdict["problem"])
+                self.assertEqual(verdict["rc"], 1)
+                self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
+                self.assertTrue(verdict["declared"])
+                bare = runner.run_claim("cargo test", "it_works", tmp)
+                self.assertEqual(bare["passed"], 1)
+                self.assertIsNotNone(bare["problem"])
+                self.assertIn("-p", bare["problem"])
 
     def test_run_claim_reads_vitest_events_and_declaration(self):
         vitest = ('case " $* " in\n'
@@ -120,15 +153,16 @@ class TestRunner(unittest.TestCase):
             (root / "tests/add.test.ts").write_text(
                 "import { expect, test } from 'vitest'\n\n"
                 "test('adds numbers', () => {\n  expect(1 + 1).toBe(2)\n})\n", encoding="utf-8")
-            prefix = fake_runner(root, "vitest", vitest)
-            verdict = runner.run_claim(
-                f"{prefix} vitest run --reporter=verbose tests/add.test.ts", "adds numbers", tmp)
-            self.assertIsNone(verdict["problem"])
-            self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
-            self.assertTrue(verdict["declared"])
-            bare = runner.run_claim(f"{prefix} vitest run tests/add.test.ts", "adds numbers", tmp)
-            self.assertIsNotNone(bare["problem"])
-            self.assertIn("--reporter=verbose", bare["problem"])
+            fake_path = fake_runner(root, "vitest", vitest)
+            with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                verdict = runner.run_claim(
+                    "vitest run --reporter=verbose tests/add.test.ts", "adds numbers", tmp)
+                self.assertIsNone(verdict["problem"])
+                self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
+                self.assertTrue(verdict["declared"])
+                bare = runner.run_claim("vitest run tests/add.test.ts", "adds numbers", tmp)
+                self.assertIsNotNone(bare["problem"])
+                self.assertIn("--reporter=verbose", bare["problem"])
 
     def test_run_claim_reads_pytest_events_and_declaration(self):
         pytest_script = ('case " $* " in\n'
@@ -145,14 +179,15 @@ class TestRunner(unittest.TestCase):
             (root / "tests/test_demo.py").write_text(
                 "def test_add():\n    assert 1 + 1 == 2\n\n\ndef test_boom():\n    assert False\n",
                 encoding="utf-8")
-            prefix = fake_runner(root, "pytest", pytest_script)
-            verdict = runner.run_claim(f"{prefix} pytest -v tests/test_demo.py", "test_add", tmp)
-            self.assertIsNone(verdict["problem"])
-            self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
-            self.assertTrue(verdict["declared"])
-            bare = runner.run_claim(f"{prefix} pytest tests/test_demo.py", "test_add", tmp)
-            self.assertIsNotNone(bare["problem"])
-            self.assertIn("-v", bare["problem"])
+            fake_path = fake_runner(root, "pytest", pytest_script)
+            with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                verdict = runner.run_claim("pytest -v tests/test_demo.py", "test_add", tmp)
+                self.assertIsNone(verdict["problem"])
+                self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
+                self.assertTrue(verdict["declared"])
+                bare = runner.run_claim("pytest tests/test_demo.py", "test_add", tmp)
+                self.assertIsNotNone(bare["problem"])
+                self.assertIn("-v", bare["problem"])
 
     def test_run_claim_reads_go_events_and_declaration(self):
         go = ('case " $* " in\n'
@@ -170,26 +205,44 @@ class TestRunner(unittest.TestCase):
             (root / "pkg/lib_test.go").write_text(
                 'package pkg\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) {}\n',
                 encoding="utf-8")
-            prefix = fake_runner(root, "go", go)
-            verdict = runner.run_claim(f"{prefix} go test -v ./pkg", "TestAdd", tmp)
-            self.assertIsNone(verdict["problem"])
-            self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
-            self.assertTrue(verdict["declared"])
-            bare = runner.run_claim(f"{prefix} go test ./pkg", "TestAdd", tmp)
-            self.assertIsNotNone(bare["problem"])
-            self.assertIn("-v", bare["problem"])
+            fake_path = fake_runner(root, "go", go)
+            with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                verdict = runner.run_claim("go test -v ./pkg", "TestAdd", tmp)
+                self.assertIsNone(verdict["problem"])
+                self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
+                self.assertTrue(verdict["declared"])
+                bare = runner.run_claim("go test ./pkg", "TestAdd", tmp)
+                self.assertIsNotNone(bare["problem"])
+                self.assertIn("-v", bare["problem"])
 
 
     def test_run_chain_keeps_dollar_path_assignment(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            fake_runner(root, "pytest", "printf 'tests/test_x.py::test_ok PASSED\\n'\n")
+            fake_path = fake_runner(root, "pytest", "printf 'tests/test_x.py::test_ok PASSED\\n'\n")
             (root / "tests").mkdir()
             (root / "tests/test_x.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
-            prefix = f"PATH={root / 'bin'}:$PATH"
-            verdict = runner.run_claim(f"{prefix} pytest tests/test_x.py::test_ok", "test_ok", str(root))
+            with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                verdict = runner.run_claim(
+                    f"PATH=$PATH:{root / 'bin'} pytest tests/test_x.py::test_ok", "test_ok", str(root))
             self.assertIsNone(verdict["problem"], verdict)
             self.assertEqual(verdict["passed"], 1)
+
+    def test_run_chain_keeps_appended_path_assignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_ok.py").write_text(
+                "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertTrue(True)\n", encoding="utf-8")
+            extra = root / "extra"
+            extra.mkdir()
+            verdict = runner.run_claim(
+                f"PATH=$PATH:{extra} python3 -m unittest tests.test_ok -v", "test_ok", str(root))
+            self.assertIsNone(verdict["problem"], verdict)
+            self.assertEqual(verdict["rc"], 0)
+            self.assertEqual(verdict["passed"], 1)
+            self.assertTrue(verdict["declared"])
 
     def test_run_claim_ignores_sibling_test_in_module_named_like_target(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,6 +278,95 @@ class TestRunner(unittest.TestCase):
                                       "tests.test_q.TestQ.test_a", str(root))
             self.assertIsNone(verdict["problem"], verdict)
             self.assertEqual(verdict["passed"], 1)
+            self.assertTrue(verdict["declared"])
+    def test_run_claim_keeps_events_through_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_ok.py").write_text(
+                "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertTrue(True)\n", encoding="utf-8")
+            plain = runner.run_claim("python3 -m unittest tests.test_ok -v", "test_ok", str(root))
+            self.assertIsNone(plain["problem"], plain)
+            # 下游把每个 ok 改写成 FAILED：事件只取运行器原始输出，判定不受改写影响
+            piped = runner.run_claim(
+                "python3 -m unittest tests.test_ok -v 2>&1 | sed 's/ok/FAILED/g' | tail -1",
+                "test_ok", str(root))
+            self.assertIsNone(piped["problem"], piped)
+            self.assertEqual((piped["passed"], piped["failed"]), (1, 0))
+            self.assertEqual((piped["rc"], piped["passed"], piped["failed"]),
+                             (plain["rc"], plain["passed"], plain["failed"]))
+
+    def test_run_claim_preserves_pipeline_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_demo.py").write_text("def test_add():\n    pass\n", encoding="utf-8")
+            fake_path = fake_runner(
+                root, "pytest", "printf 'tests/test_demo.py::test_add PASSED\\n'\nexit 1\n")
+            marker = root / "marker"
+            with mock.patch.dict(os.environ, {"PATH": fake_path}):
+                # 管道取末段退出码：运行器通过也拦不住下游失败
+                piped = runner.run_claim(
+                    "pytest -v tests/test_demo.py | false", "test_add", str(root))
+                self.assertNotEqual(piped["rc"], 0, piped)
+                self.assertEqual((piped["passed"], piped["failed"]), (1, 0))
+                # 分号不短路：运行器失败，整条命令仍按末段 true 记 0
+                joined = runner.run_claim(
+                    "pytest -v tests/test_demo.py; true", "test_add", str(root))
+                self.assertEqual(joined["rc"], 0, joined)
+                self.assertEqual((joined["passed"], joined["failed"]), (1, 0))
+                # && 短路：运行器失败即中止，后续元素不执行
+                shorted = runner.run_claim(
+                    f"pytest -v tests/test_demo.py && touch {marker}", "test_add", str(root))
+                self.assertNotEqual(shorted["rc"], 0, shorted)
+            self.assertFalse(marker.exists(), "&& 短路失败后仍执行了后续元素")
+
+    def test_run_claim_rejects_prepended_path_in_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_ok.py").write_text(
+                "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertTrue(True)\n", encoding="utf-8")
+            ran = root / "ran"
+            verdict = runner.run_claim(
+                f"PATH={root / 'bin'}:$PATH touch {ran} && "
+                "python3 -m unittest tests.test_ok -v | tail -1",
+                "test_ok", str(root))
+            self.assertTrue(verdict["problem"], verdict)
+            self.assertIn("前置 PATH", verdict["problem"])
+            self.assertEqual((verdict["passed"], verdict["failed"]), (0, 0))
+            self.assertFalse(ran.exists(), "管道形态下前置 PATH 被拒后仍执行了命令段")
+
+    def test_events_pairs_docstring_lines_with_test_names(self):
+        out = "\n".join(["test_x (t.T.test_x)", "文档串首行 ... ok",
+                         "test_y (t.T.test_y) ... FAIL"])
+        self.assertEqual(runner.events("unittest", out),
+                         [("t.T.test_x", True), ("t.T.test_y", False)])
+
+    def test_events_ignores_docstring_text_without_status(self):
+        out = "\n".join(["test_x (t.T.test_x)", "文档串首行", "test_z (t.T.test_z) ... ok"])
+        self.assertEqual(runner.events("unittest", out), [("t.T.test_z", True)])
+
+    def test_run_claim_parses_docstring_style_unittest_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_doc_case.py").write_text(
+                "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                "    def test_passes(self):\n"
+                '        """文档串首行"""\n'
+                "        self.assertTrue(True)\n", encoding="utf-8")
+            # discover 形态下 unittest 声明检查取命令里第一个非旗标参数，即 discover
+            # 本身；cwd 下的 discover.py 须声明该用例，声明核对才可解析
+            (root / "discover.py").write_text(
+                "def test_passes():\n    pass\n", encoding="utf-8")
+            verdict = runner.run_claim(
+                "python3 -m unittest discover -s tests -p 'test_*.py' -v",
+                "test_passes", str(root))
+            self.assertIsNone(verdict["problem"], verdict)
+            self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
             self.assertTrue(verdict["declared"])
 
 

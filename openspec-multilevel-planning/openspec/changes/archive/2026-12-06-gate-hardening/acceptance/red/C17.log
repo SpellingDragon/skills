@@ -1,0 +1,43 @@
+test_run_claim_keeps_events_through_pipeline (tests.test_runner.TestRunner.test_run_claim_keeps_events_through_pipeline) ... FAIL
+test_run_claim_preserves_pipeline_exit_code (tests.test_runner.TestRunner.test_run_claim_preserves_pipeline_exit_code) ... FAIL
+test_run_claim_rejects_prepended_path_in_pipeline (tests.test_runner.TestRunner.test_run_claim_rejects_prepended_path_in_pipeline) ... FAIL
+
+======================================================================
+FAIL: test_run_claim_keeps_events_through_pipeline (tests.test_runner.TestRunner.test_run_claim_keeps_events_through_pipeline)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 295, in test_run_claim_keeps_events_through_pipeline
+    self.assertIsNone(piped["problem"], piped)
+AssertionError: '命令语法不支持（只接受 cd、环境变量前缀、; && || | 链与简单重定向）' is not None : {'rc': None, 'passed': 0, 'failed': 0, 'declared': False, 'problem': '命令语法不支持（只接受 cd、环境变量前缀、; && || | 链与简单重定向）'}
+
+======================================================================
+FAIL: test_run_claim_preserves_pipeline_exit_code (tests.test_runner.TestRunner.test_run_claim_preserves_pipeline_exit_code)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 313, in test_run_claim_preserves_pipeline_exit_code
+    self.assertEqual((piped["passed"], piped["failed"]), (1, 0))
+AssertionError: Tuples differ: (0, 0) != (1, 0)
+
+First differing element 0:
+0
+1
+
+- (0, 0)
+?  ^
+
++ (1, 0)
+?  ^
+
+
+======================================================================
+FAIL: test_run_claim_rejects_prepended_path_in_pipeline (tests.test_runner.TestRunner.test_run_claim_rejects_prepended_path_in_pipeline)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 338, in test_run_claim_rejects_prepended_path_in_pipeline
+    self.assertIn("前置 PATH", verdict["problem"])
+AssertionError: '前置 PATH' not found in '命令语法不支持（只接受 cd、环境变量前缀、; && || | 链与简单重定向）'
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.059s
+
+FAILED (failures=3)

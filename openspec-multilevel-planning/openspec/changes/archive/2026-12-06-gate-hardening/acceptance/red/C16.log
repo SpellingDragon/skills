@@ -1,0 +1,21 @@
+test_backfill_fills_missing_anchors (tests.test_backfill.TestBackfill.test_backfill_fills_missing_anchors) ... ok
+test_backfill_leaves_complete_rows_untouched (tests.test_backfill.TestBackfill.test_backfill_leaves_complete_rows_untouched) ... ok
+test_backfill_never_writes_consumer_outside_table (tests.test_backfill.TestBackfill.test_backfill_never_writes_consumer_outside_table) ... FAIL
+test_backfill_flags_unresolved_consumer (tests.test_backfill.TestBackfill.test_backfill_flags_unresolved_consumer) ... ok
+
+======================================================================
+FAIL: test_backfill_never_writes_consumer_outside_table (tests.test_backfill.TestBackfill.test_backfill_never_writes_consumer_outside_table)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_backfill.py", line 247, in test_backfill_never_writes_consumer_outside_table
+    self.assertEqual(code, 1, text)
+AssertionError: 0 != 1 : PASS backfill:1.1 已补 （正锚：test_ok）；负锚：test_bad；消费者锚：src/app.py#handler [backfill:已补]
+PASS backfill:1.2 已补 （正锚：test_ok）；负锚：test_bad；消费者锚：src/app.py#handler [backfill:已补]
+INFO backfill:demo 叶行=2 缺锚=2 将补正负锚=2 缺消费者锚=0 闭包外=0 锚名不在命令=0
+INFO backfill:将改动 2 个叶行，原文备份 /var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/tmpspsxmp_r/backup/demo-tasks.before.md
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.049s
+
+FAILED (failures=1)

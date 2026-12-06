@@ -1,0 +1,4 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+05.1	scripts/checkcov.py	main	test_checkcov_flags_bad_usage	test_checkcov_kills_degraded_rule	降级只在内存，不写模块文件	进程结束即还原	重跑结果相同	test_checkcov_recovers_after_registration	
+05.2	scripts/verify.py	main	test_registry_gates_clean_run_passes	test_registry_gates_flags_unregistered_rule	只读源码与规则表，不写文件	无驻留状态	重跑结果相同	test_registry_gates_recovers_after_registration	
+05.3	scripts/verdict.py	fail	test_verdict_prints_rule_suffix	test_registry_flow_requires_rule	只读源码与规则表，不写文件	降级只在子进程环境	重跑结果相同	test_registry_flow_recovers_after_registration	

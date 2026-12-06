@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+04.1	scripts/leaf.py	main	test_guard_reruns_and_renews_stale_ledger_row	test_guard_rejects_leaf_failing_after_tree_change	只追加台账行，不改其他文件	无驻留状态	重跑结果相同	test_guard_reruns_and_renews_stale_ledger_row	

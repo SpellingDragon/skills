@@ -1,0 +1,17 @@
+test_anchors_top_ignores_rows_referencing_changes (tests.test_anchors.TestAnchors.test_anchors_top_ignores_rows_referencing_changes) ... FAIL
+test_anchors_accepts_command_with_runner (tests.test_anchors.TestAnchors.test_anchors_accepts_command_with_runner) ... ok
+test_anchors_rejects_idle_command (tests.test_anchors.TestAnchors.test_anchors_rejects_idle_command) ... ok
+
+======================================================================
+FAIL: test_anchors_top_ignores_rows_referencing_changes (tests.test_anchors.TestAnchors.test_anchors_top_ignores_rows_referencing_changes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_anchors.py", line 172, in test_anchors_top_ignores_rows_referencing_changes
+    self.assertEqual(code, 0, out.getvalue())
+AssertionError: 1 != 0 : FAIL anchors:1.1 一级 tasks 混入叶形行 [anchors:顶层混入叶行]
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.004s
+
+FAILED (failures=1)

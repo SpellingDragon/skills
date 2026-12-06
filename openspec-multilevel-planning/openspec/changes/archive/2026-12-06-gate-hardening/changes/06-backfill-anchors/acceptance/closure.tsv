@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+06.1	scripts/backfill-anchors.py	main	test_backfill_fills_missing_anchors	test_backfill_never_writes_consumer_outside_table	带 --write 才改 tasks.md，否则只报告	无驻留状态	重跑结果相同	test_backfill_fills_missing_anchors	

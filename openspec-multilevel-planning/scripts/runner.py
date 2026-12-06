@@ -8,7 +8,13 @@
   rc / passed / failed  运行器进程退出码；与 test 匹配的通过、失败事件数
   declared              test 是否在测试文件中声明
   problem               非空即不可判：命令语法不支持、无运行器、事件流不可解析、测试文件不可解析
-命令语法：只接受 cd、环境变量前缀与 &&；管道、分号、重定向、命令替换不支持。
+命令语法：接受 cd、环境变量前缀与未加引号的 ;、&&、||、| 与简单重定向（2>&1、2>file、
+>file、<file）；引号内的字符不参与切分；命令替换不支持。
+命令段内的 PATH 只接受追加形式（PATH=$PATH:...）；前置形式整条命令不执行。
+运行器按调用时进程的 PATH 解析为绝对路径；承载运行器的元素替换为转发器调用——转发器
+以绝对路径执行真实运行器，把标准输出与标准错误分别存盘再原样重放，最后以运行器退出码
+退出。整条命令仍交 shell 执行，故 ;、&&、||、| 的短路与退出码语义、重定向与下游进程
+都照旧；事件只读转发器存下的原始输出，下游对输出的改写不影响判定。
 运行器：unittest、cargo test、vitest、pytest、go test，各配一个声明适配器。
 """
 import ast
@@ -16,13 +22,40 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import sys
+import tempfile
 import tomllib
 
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-BAD_CHARS = set(";|<>&`")
+COMMAND_TIP = "命令语法不支持（只接受 cd、环境变量前缀、; && || | 链与简单重定向）"
+# 转发器：argv = 暂存的标准输出、暂存的标准错误、真实运行器绝对路径、运行器参数
+RELAY = """\
+import os
+import subprocess
+import sys
+
+out_path, err_path, program = sys.argv[1], sys.argv[2], sys.argv[3]
+proc = subprocess.run([program, *sys.argv[4:]], capture_output=True)
+for path, data in ((out_path, proc.stdout), (err_path, proc.stderr)):
+    with open(path, "wb") as handle:
+        handle.write(data)
+for stream, data in ((sys.stdout.buffer, proc.stdout), (sys.stderr.buffer, proc.stderr)):
+    try:
+        stream.write(data)
+        stream.flush()
+    except (BrokenPipeError, ValueError):
+        pass
+code = proc.returncode
+os._exit((code if code >= 0 else 128 - code) & 0xFF)
+"""
 UNITTEST_HEAD = re.compile(r"\(([\w.]+)\)\s*\.\.\.")
 UNITTEST_SUMMARY = re.compile(r"^(FAIL|ERROR): \S+ \(([\w.]+)\)")
+# 带文档串的用例把状态另起一行：首行光秃秃写作 `test_x (mod.Cls.test_x)`，
+# 次行行尾才是 `<文档串首行> ... ok|FAIL|ERROR`
+UNITTEST_NAME = re.compile(r"^([\w.]+) \(([\w.]+)\)$")
+UNITTEST_TAIL = re.compile(r"\s+(ok|FAIL|ERROR)$")
 # 找 Cargo.toml、走测试目录时都不进这三类目录
 SKIP_DIRS = {"target", "node_modules", ".git"}
 # 事件流无具名用例时给出的补救办法（各运行器打印逐用例结果的开关）
@@ -40,37 +73,143 @@ NO_DECL_TIP = {
 }
 
 
-def split_chain(command):
-    """按未加引号的 && 把命令拆成进程链，每段保留原文；含不支持的 shell 语法返回 None。"""
-    segments, current, quote, index = [], [], None, 0
+def lex_command(command):
+    """按未加引号的 ; && || | 把命令切成元素原文与元素间操作符；含不支持的语法返回 None。
+
+    重定向留在元素原文里，交给 shell 处理；引号内的字符不参与切分。
+    """
+    if "`" in command or "$(" in command:
+        return None
+    elements, operators, current = [], [], []
+    quote, index = None, 0
     while index < len(command):
         char = command[index]
         if quote:
-            if char == quote:
-                quote = None
             current.append(char)
-        elif char in "'\"":
+            if char == "\\" and quote == '"' and index + 1 < len(command):
+                index += 1
+                current.append(command[index])
+            elif char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in "'\"":
             quote = char
             current.append(char)
-        elif command.startswith("&&", index):
-            segments.append("".join(current))
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(command):
+            current.append(command[index:index + 2])
+            index += 2
+            continue
+        pair = command[index:index + 2]
+        if pair in ("&&", "||"):
+            elements.append("".join(current))
+            operators.append(pair)
+            current = []
+            index += 2
+            continue
+        if char == ";":
+            if command.startswith(";;", index):
+                return None
+            elements.append("".join(current))
+            operators.append(char)
             current = []
             index += 1
-        else:
-            current.append(char)
-        index += 1
-    segments.append("".join(current))
-    chain = []
-    for raw in segments:
-        if not raw.strip():
+            continue
+        if char == "|":
+            elements.append("".join(current))
+            operators.append(char)
+            current = []
+            index += 1
+            continue
+        if char == "&":
             return None
+        if char in "<>":
+            following = command[index + 1] if index + 1 < len(command) else ""
+            if following in ("(", "<", ">"):
+                return None
+            if following == "&":
+                if char == "<" or not command[index + 2:index + 3].isdigit():
+                    return None
+                current.append(command[index:index + 3])
+                index += 3
+                continue
+            current.append(char)
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    if quote:
+        return None
+    elements.append("".join(current))
+    return elements, operators
+
+
+def word_spans(text):
+    """引号外空白分隔的词在原文中的区间；与 shlex.split 同一套引号与转义规则。"""
+    spans, index, size = [], 0, len(text)
+    while index < size:
+        while index < size and text[index] in " \t":
+            index += 1
+        if index >= size:
+            break
+        start, quote = index, None
+        while index < size:
+            char = text[index]
+            if quote:
+                if char == "\\" and quote == '"' and index + 1 < size:
+                    index += 2
+                    continue
+                if char == quote:
+                    quote = None
+                index += 1
+                continue
+            if char in "'\"":
+                quote = char
+                index += 1
+                continue
+            if char == "\\":
+                index += 2
+                continue
+            if char in " \t":
+                break
+            index += 1
+        spans.append((start, min(index, size)))
+    return spans
+
+
+def head_span(text):
+    """元素原文里第一个非环境赋值的词（命令名）的区间；没有则 None。"""
+    for start, end in word_spans(text):
         try:
-            argv = shlex.split(raw, posix=True)
+            tokens = shlex.split(text[start:end], posix=True)
         except ValueError:
             return None
-        if any(not ASSIGN.match(token) and BAD_CHARS & set(token) for token in argv):
+        token = tokens[0] if tokens else text[start:end]
+        if not ASSIGN.match(token):
+            return start, end
+    return None
+
+
+def split_chain(command):
+    """按未加引号的 ; && || | 把命令切成元素序列，每段保留原文；含不支持的语法返回 None。"""
+    lexed = lex_command(command)
+    if lexed is None:
+        return None
+    elements, _ = lexed
+    chain = []
+    for raw in elements:
+        text = raw.strip()
+        if not text:
             return None
-        chain.append((raw.strip(), argv))
+        try:
+            argv = shlex.split(text, posix=True)
+        except ValueError:
+            return None
+        if not argv:
+            return None
+        chain.append((text, argv))
     return chain or None
 
 
@@ -94,28 +233,100 @@ def kind_of(argv):
     return None, body
 
 
+def unquote(value):
+    """去掉值两侧成对的引号。"""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return value
+
+
+def path_assignment(argv):
+    """段内 PATH 赋值去引号后的值；没有 PATH 赋值返回 None。"""
+    for token in argv:
+        if token.startswith("PATH="):
+            return unquote(token[len("PATH="):])
+    return None
+
+
+def staged_output(path):
+    """转发器存下的原始输出；文件缺失按空串。"""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def relay_call(workspace, seat, program, path):
+    """元素里替换命令名的那段转发器调用与该元素原始输出的暂存路径。"""
+    interpreter = sys.executable or shutil.which("python3", path=path)
+    if not interpreter:
+        return None, None
+    out_path = os.path.join(workspace, f"run{seat}.out")
+    err_path = os.path.join(workspace, f"run{seat}.err")
+    parts = [interpreter, os.path.join(workspace, "relay.py"), out_path, err_path, program]
+    return " ".join(shlex.quote(part) for part in parts), (out_path, err_path)
+
+
 def run_chain(command, cwd):
-    chain = split_chain(command)
-    if chain is None:
-        return None, "命令语法不支持（只接受 cd、环境变量前缀与 &&）"
-    seen, cwd_now = None, cwd
-    for raw, argv in chain:
-        kind, body = kind_of(argv)
-        if kind == "cd":
-            if len(body) != 2:
-                return None, "cd 须带单一目录"
-            cwd_now = body[1] if os.path.isabs(body[1]) else os.path.join(cwd_now, body[1])
-            continue
-        proc = subprocess.run(raw, shell=True, cwd=cwd_now, capture_output=True, text=True)
-        if kind:
-            if seen is not None:
-                return None, "命令含多个运行器进程"
-            seen = (kind, body, proc.returncode, proc.stdout + proc.stderr)
-        if proc.returncode != 0:
-            break
-    if seen is None:
-        return None, "命令无测试运行器进程"
-    return (seen[0], seen[1], seen[2], seen[3], cwd_now), None
+    lexed = lex_command(command)
+    if lexed is None:
+        return None, COMMAND_TIP
+    elements, operators = lexed
+    chain = []
+    for raw in elements:
+        text = raw.strip()
+        if not text:
+            return None, COMMAND_TIP
+        try:
+            argv = shlex.split(text, posix=True)
+        except ValueError:
+            return None, COMMAND_TIP
+        if not argv:
+            return None, COMMAND_TIP
+        chain.append((text, argv))
+    # 运行器身份只看调用时的进程 PATH：命令里前置 PATH 会换掉被解析的可执行文件
+    path = os.environ.get("PATH", "")
+    for _, argv in chain:
+        value = path_assignment(argv)
+        if value is not None and not value.startswith("$PATH"):
+            return None, "命令前置 PATH，运行器身份不可信"
+    workspace = tempfile.mkdtemp(prefix="runner-")
+    try:
+        with open(os.path.join(workspace, "relay.py"), "w", encoding="utf-8") as handle:
+            handle.write(RELAY)
+        replaced, runs = list(elements), []
+        for at, (text, argv) in enumerate(chain):
+            kind, body = kind_of(argv)
+            # cd 与非运行器元素原样交 shell：它们照常执行，输出不计入事件
+            if kind in (None, "cd"):
+                continue
+            program = shutil.which(body[0], path=path)
+            if program is None:
+                return None, f"运行器不在原始 PATH：{body[0]}"
+            span = head_span(elements[at])
+            call, staged = relay_call(workspace, len(runs), program, path)
+            if span is None or call is None:
+                return None, COMMAND_TIP
+            raw = elements[at]
+            replaced[at] = raw[:span[0]] + call + raw[span[1]:]
+            runs.append((staged[0], staged[1], kind, body))
+        parts = [replaced[0]]
+        for at, operator in enumerate(operators):
+            parts += [operator, replaced[at + 1]]
+        cwd_file = os.path.join(workspace, "cwd")
+        script = ("".join(parts)
+                  + f"\n__runner_rc=$?\npwd > {shlex.quote(cwd_file)}\nexit $__runner_rc\n")
+        proc = subprocess.run(script, shell=True, cwd=cwd, capture_output=True)
+        cwd_now = staged_output(cwd_file).strip() or cwd
+        if not runs:
+            return None, "命令无测试运行器进程"
+        # 事件只取转发器存下的原始输出：标准输出后接标准错误，多个运行器按出现次序拼接
+        collected = [(kind, body, staged_output(out_path) + staged_output(err_path))
+                     for out_path, err_path, kind, body in runs]
+        return (collected, proc.returncode, cwd_now), None
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
 
 
 def events(kind, out):
@@ -131,9 +342,17 @@ def events(kind, out):
             continue
         match = UNITTEST_HEAD.search(line)
         if not match:
-            # 警告或回溯夹在“...”与状态之间时，状态独占后续某一行
-            if pending and line in ("ok", "FAIL", "ERROR"):
-                found.append((pending, line == "ok"))
+            # 带文档串的用例首行没有 `...`，只有用例名：状态在后续行的行尾
+            name = UNITTEST_NAME.match(line)
+            if name:
+                pending = name.group(2)
+                continue
+            # 警告或回溯夹在“...”与状态之间时，状态独占后续某一行；带文档串的
+            # 用例则把状态缀在文档串行行尾（`<文档串首行> ... ok`），一并归到 pending
+            suffix = UNITTEST_TAIL.search(line)
+            status = line if line in ("ok", "FAIL", "ERROR") else (suffix.group(1) if suffix else None)
+            if pending and status is not None:
+                found.append((pending, status == "ok"))
                 pending = None
             continue
         tail = line[match.end():].strip()
@@ -474,21 +693,22 @@ def run_claim(command, test, cwd):
     if problem:
         result["problem"] = problem
         return result
-    kind, argv, rc, out, cwd_now = seen
+    runs, rc, cwd_now = seen
     result["rc"] = rc
-    found = case_events(kind, out)
+    found = [(kind, name, ok, counted)
+             for kind, _, out in runs for name, ok, counted in case_events(kind, out)]
     if not found:
-        tip = NO_EVENT_TIP.get(kind)
+        tip = NO_EVENT_TIP.get(runs[0][0])
         result["problem"] = "运行器事件流无具名用例" + (f"：{tip}" if tip else "")
         return result
-    result["passed"] = sum(1 for name, ok, counted in found
+    result["passed"] = sum(1 for kind, name, ok, counted in found
                            if counted and ok and hits(kind, name, test))
-    result["failed"] = sum(1 for name, ok, counted in found
+    result["failed"] = sum(1 for kind, name, ok, counted in found
                            if counted and not ok and hits(kind, name, test))
-    is_declared = declared(kind, argv, cwd_now, test)
-    if is_declared is None:
-        tip = NO_DECL_TIP.get(kind)
+    flags = [declared(kind, argv, cwd_now, test) for kind, argv, _ in runs]
+    if all(flag is None for flag in flags):
+        tip = NO_DECL_TIP.get(runs[0][0])
         result["problem"] = "测试文件不可解析，无法核对声明" + (f"：{tip}" if tip else "")
         return result
-    result["declared"] = is_declared
+    result["declared"] = any(flag is True for flag in flags)
     return result

@@ -1,0 +1,11 @@
+--- a/scripts/anchors.py
++++ b/scripts/anchors.py
+@@ -87,7 +87,7 @@
+     path, separator, token = spec.partition("#")
+     if not separator or not path or not token:
+         return fail(lines, f"anchors:{tag} 消费者锚 {spec} 非 路径#记号", "anchors:消费者锚格式")
+-    roots = [repo] + extra_roots()
++    roots = [repo]
+     full = None
+     for root in roots:
+         candidate = os.path.join(root, path)

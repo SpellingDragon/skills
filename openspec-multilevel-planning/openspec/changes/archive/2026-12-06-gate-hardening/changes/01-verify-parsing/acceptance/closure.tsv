@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+01.1	scripts/verify.py	main	test_verify_resolves_envelope_next_to_report	test_verify_rejects_missing_envelope	只读报告与包络，不写文件	无驻留状态，进程即退	重跑结果相同	test_verify_recovers_after_envelope_fix	

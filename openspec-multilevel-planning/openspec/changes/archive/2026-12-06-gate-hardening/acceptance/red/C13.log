@@ -1,0 +1,40 @@
+test_guard_reruns_and_renews_stale_ledger_row (tests.test_freshness.TestFreshness.test_guard_reruns_and_renews_stale_ledger_row) ... FAIL
+test_guard_rerun_rechecks_matching_hash (tests.test_freshness.TestFreshness.test_guard_rerun_rechecks_matching_hash) ... ok
+test_tree_hash_is_stable_on_a_dirty_tree (tests.test_freshness.TestFreshness.test_tree_hash_is_stable_on_a_dirty_tree) ... ok
+test_guard_rejects_leaf_failing_after_tree_change (tests.test_freshness.TestFreshness.test_guard_rejects_leaf_failing_after_tree_change) ... FAIL
+test_guard_rejects_forged_row_after_tree_change (tests.test_freshness.TestFreshness.test_guard_rejects_forged_row_after_tree_change) ... FAIL
+
+======================================================================
+FAIL: test_guard_reruns_and_renews_stale_ledger_row (tests.test_freshness.TestFreshness.test_guard_reruns_and_renews_stale_ledger_row)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_freshness.py", line 96, in test_guard_reruns_and_renews_stale_ledger_row
+    self.assertEqual(len(rows), len(before) + 1, "过期凭据的复跑未追加恰一行：\n" + out.getvalue())
+AssertionError: 1 != 2 : 过期凭据的复跑未追加恰一行：
+PASS leaf:已勾叶均有凭据 [leaf:凭据齐]
+
+
+======================================================================
+FAIL: test_guard_rejects_leaf_failing_after_tree_change (tests.test_freshness.TestFreshness.test_guard_rejects_leaf_failing_after_tree_change)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_freshness.py", line 148, in test_guard_rejects_leaf_failing_after_tree_change
+    self.assertEqual(code, 1, "树已变而验证命令不通过，守卫仍未判红：\n" + out.getvalue())
+AssertionError: 0 != 1 : 树已变而验证命令不通过，守卫仍未判红：
+PASS leaf:已勾叶均有凭据 [leaf:凭据齐]
+
+
+======================================================================
+FAIL: test_guard_rejects_forged_row_after_tree_change (tests.test_freshness.TestFreshness.test_guard_rejects_forged_row_after_tree_change)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_freshness.py", line 163, in test_guard_rejects_forged_row_after_tree_change
+    self.assertEqual(code, 1, "缺 tree 列的手写通过凭据蒙混过守卫：\n" + out.getvalue())
+AssertionError: 0 != 1 : 缺 tree 列的手写通过凭据蒙混过守卫：
+PASS leaf:已勾叶均有凭据 [leaf:凭据齐]
+
+
+----------------------------------------------------------------------
+Ran 5 tests in 3.413s
+
+FAILED (failures=3)

@@ -6,12 +6,17 @@
 多根: 环境变量 CLOSURE_EXTRA_ROOTS（os.pathsep 分隔的绝对目录）在主仓根之后追加扫描根，
     entry_file/evidence_file 相对路径依次在各根下解析。
 机判只判声明、引用与证据项在场；语义正确性由 S5/M''/独立审计判定。
+判决: 每条 FAIL 与 PASS 都经 verdict.py 的 fail 与 ok 并带显式规则号，行尾附「 [规则号]」。
 """
 import ast
 import os
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from verdict import fail, ok  # noqa: E402
 
 CLOSURE_FIELDS = (
     "leaf_id", "entry_file", "entry_symbol", "e2e_anchor", "failure_anchor",
@@ -499,16 +504,16 @@ def read_table(path, fields, lines, label):
         return None, 0
     raw_lines = read_text(path).splitlines()
     if not raw_lines or raw_lines[0].split("\t") != list(fields):
-        lines.append(f"FAIL closure:{label} 表头须为 {' | '.join(fields)}")
-        return None, 1
+        errors = fail(lines, f"closure:{label} 表头须为 {' | '.join(fields)}", "closure:表头")
+        return None, errors
     rows, errors = [], 0
     for number, raw in enumerate(raw_lines[1:], 2):
         if not raw or raw.startswith("#"):
             continue
         cells = raw.split("\t")
         if len(cells) != len(fields):
-            lines.append(f"FAIL closure:{label}:{number} 列数 {len(cells)}≠{len(fields)}")
-            errors += 1
+            errors += fail(lines, f"closure:{label}:{number} 列数 {len(cells)}≠{len(fields)}",
+                           "closure:列数")
             continue
         rows.append(dict(zip(fields, cells)))
     return rows, errors
@@ -616,19 +621,12 @@ def main():
         print("usage: closure.py <change-dir>")
         return 2
     change = Path(sys.argv[1]).resolve()
+    lines, bad = [], 0
     repo = repo_for(change)
     if repo is None:
-        print("FAIL closure:change-dir 须位于 <repo>/openspec/changes/ 下")
+        bad = fail(lines, "closure:change-dir 须位于 <repo>/openspec/changes/ 下", "closure:位置不合")
+        print("\n".join(lines))
         return 1
-    lines, bad = [], 0
-
-    def ok(message):
-        lines.append(f"PASS closure:{message}")
-
-    def no(message):
-        nonlocal bad
-        bad += 1
-        lines.append(f"FAIL closure:{message}")
 
     task_files = []
     top_tasks = os.path.join(change, "tasks.md")
@@ -639,7 +637,7 @@ def main():
         task_files.extend(sorted(os.path.join(domains, name, "tasks.md") for name in os.listdir(domains)
                                  if os.path.isfile(os.path.join(domains, name, "tasks.md"))))
     if not task_files:
-        no("缺 tasks.md")
+        bad += fail(lines, "closure:缺 tasks.md", "closure:tasks缺失")
         print("\n".join(lines))
         return 1
 
@@ -655,9 +653,9 @@ def main():
             leaves.setdefault(leaf_id, []).append((relative, line))
     duplicate_leaves = sorted(leaf_id for leaf_id, count in counts.items() if count > 1)
     if duplicate_leaves:
-        no(f"leaf_id 不唯一 {duplicate_leaves}")
+        bad += fail(lines, f"closure:leaf_id 不唯一 {duplicate_leaves}", "closure:叶号重复")
     else:
-        ok("leaf_id 唯一")
+        ok(lines, "closure:leaf_id 唯一", "closure:叶号唯一")
     product_leaves = {leaf_id: entries[0] for leaf_id, entries in leaves.items()
                       if len(entries) == 1 and product_go_leaf(entries[0][1])}
 
@@ -670,19 +668,19 @@ def main():
     for row in closure_rows:
         leaf_id = row["leaf_id"]
         if leaf_id not in leaves:
-            no(f"{leaf_id or '<空>'} leaf_id 不存在")
+            bad += fail(lines, f"closure:{leaf_id or '<空>'} leaf_id 不存在", "closure:叶号不存在")
         if leaf_id in by_leaf:
-            no(f"{leaf_id or '<空>'} closure 条重复")
+            bad += fail(lines, f"closure:{leaf_id or '<空>'} closure 条重复", "closure:条重复")
         else:
             by_leaf[leaf_id] = row
     missing = sorted(set(product_leaves) - set(by_leaf))
     for leaf_id in missing:
         relative, _ = product_leaves[leaf_id]
-        no(f"产品叶缺账 {leaf_id} ({relative})")
+        bad += fail(lines, f"closure:产品叶缺账 {leaf_id} ({relative})", "closure:产品叶缺账")
     if not missing and product_leaves:
-        ok(f"产品叶覆盖 {len(product_leaves)}")
+        ok(lines, f"closure:产品叶覆盖 {len(product_leaves)}", "closure:产品叶覆盖")
     elif not product_leaves:
-        ok("无产品 Go 叶")
+        ok(lines, "closure:无产品 Go 叶", "closure:无产品叶")
 
     roots = [os.fspath(repo)] + extra_roots()
 
@@ -726,39 +724,43 @@ def main():
     for row in derived_rows:
         structure = row["structure"].strip()
         if not structure:
-            no("derived structure 为空")
+            bad += fail(lines, "closure:derived structure 为空", "closure:派生结构为空")
             continue
         if structure in derived:
-            no(f"derived:{structure} 条重复")
+            bad += fail(lines, f"closure:derived:{structure} 条重复", "closure:派生重复")
         authority = row["authority"].strip()
         if not authority:
-            no(f"derived:{structure} authority 为空")
+            bad += fail(lines, f"closure:derived:{structure} authority 为空", "closure:权威为空")
         elif authority in authorities:
-            no(f"derived:{structure} authority 重复 {authority}")
+            bad += fail(lines, f"closure:derived:{structure} authority 重复 {authority}", "closure:权威重复")
         else:
             authorities[authority] = structure
         evidence = row["evidence_file"].strip()
         path = repo_file(roots, evidence)
         if path is None or not os.path.isfile(path) or not evidence.endswith((".go", ".py", ".rs")):
-            no(f"derived:{structure} evidence_file 缺失或非 Go/Py/Rs {evidence}")
+            bad += fail(lines, f"closure:derived:{structure} evidence_file 缺失或非 Go/Py/Rs {evidence}",
+                        "closure:证据文件缺失")
             symbols = None
         else:
             symbols = symbols_in(evidence)
         for field in ("invalidated_by", "rebuilt_by"):
             symbol = row[field].strip()
             if not present(symbol):
-                no(f"derived:{structure} {field} 为空")
+                bad += fail(lines, f"closure:derived:{structure} {field} 为空", "closure:派生字段为空")
             elif symbols is not None and symbol not in symbols:
-                no(f"derived:{structure} {field} 未声明 {symbol}")
+                bad += fail(lines, f"closure:derived:{structure} {field} 未声明 {symbol}",
+                            "closure:派生字段未声明")
         if structure not in derived:
             derived[structure] = row
     if derived_rows and not bad:
-        ok(f"derived 登记 {len(derived)}")
+        ok(lines, f"closure:derived 登记 {len(derived)}", "closure:派生登记")
 
     def unique_test(anchor, label):
+        nonlocal bad
         matches = tests.get(anchor, [])
         if len(matches) != 1:
-            no(f"{label} {'缺失' if not matches else '不唯一'} {anchor or '<空>'}")
+            bad += fail(lines, f"closure:{label} {'缺失' if not matches else '不唯一'} {anchor or '<空>'}",
+                        "closure:锚不唯一")
             return None
         return matches[0]
 
@@ -769,17 +771,17 @@ def main():
         normalized_entry = entry[2:] if entry.startswith("./") else entry
         if entry.endswith("_test.go") or (entry.endswith(".py") and py_test_path(normalized_entry)) \
                 or (entry.endswith(".rs") and rs_test_path(normalized_entry)):
-            no(f"{leaf_id} entry_file 指测试文件 {entry}")
+            bad += fail(lines, f"closure:{leaf_id} entry_file 指测试文件 {entry}", "closure:入口指测试")
         elif not entry.endswith((".go", ".py", ".rs")):
-            no(f"{leaf_id} entry_file 非 Go/Py/Rs {entry or '<空>'}")
+            bad += fail(lines, f"closure:{leaf_id} entry_file 非 Go/Py/Rs {entry or '<空>'}", "closure:入口非源码")
         elif entry_path is None or not os.path.isfile(entry_path):
-            no(f"{leaf_id} entry_file 缺失 {entry}")
+            bad += fail(lines, f"closure:{leaf_id} entry_file 缺失 {entry}", "closure:入口缺失")
         symbol = row["entry_symbol"].strip()
         symbols = symbols_in(entry) if entry_path is not None and os.path.isfile(entry_path) else None
         if not present(symbol):
-            no(f"{leaf_id} entry_symbol 为空")
+            bad += fail(lines, f"closure:{leaf_id} entry_symbol 为空", "closure:入口符号为空")
         elif symbols is not None and symbol not in symbols:
-            no(f"{leaf_id} entry_symbol 未声明 {symbol}")
+            bad += fail(lines, f"closure:{leaf_id} entry_symbol 未声明 {symbol}", "closure:入口符号未声明")
         is_internal = False
         if present(symbol):
             if entry.endswith(".py"):
@@ -811,30 +813,31 @@ def main():
                     elif path.endswith(".py") and not py_test_path(relative_of(path)):
                         references += py_function_references(text, symbol)
                 if references == 0:
-                    no(f"{leaf_id} entry_symbol 仅测试可达，无生产引用 {symbol}")
+                    bad += fail(lines, f"closure:{leaf_id} entry_symbol 仅测试可达，无生产引用 {symbol}",
+                                "closure:入口仅测试可达")
         e2e = row["e2e_anchor"].strip()
         e2e_test = unique_test(e2e, f"{leaf_id} e2e_anchor")
         if e2e_test is not None and present(symbol):
             _, body = e2e_test
             if re.search(rf"\b{re.escape(symbol)}\b", body) is None:
-                no(f"{leaf_id} e2e 未引用 entry_symbol {symbol}")
+                bad += fail(lines, f"closure:{leaf_id} e2e 未引用 entry_symbol {symbol}", "closure:e2e未引用")
         failure = row["failure_anchor"].strip()
         unique_test(failure, f"{leaf_id} failure_anchor")
         for field in ("post_disk", "post_memory", "post_retry"):
             if not present(row[field]):
-                no(f"{leaf_id} {field} 为空")
+                bad += fail(lines, f"closure:{leaf_id} {field} 为空", "closure:后置为空")
         recovery = row["recovery_anchor"].strip()
         if not present(recovery):
-            no(f"{leaf_id} recovery_anchor 为空")
+            bad += fail(lines, f"closure:{leaf_id} recovery_anchor 为空", "closure:恢复锚为空")
         elif recovery not in tests and recovery not in production:
-            no(f"{leaf_id} recovery_anchor 缺失 {recovery}")
+            bad += fail(lines, f"closure:{leaf_id} recovery_anchor 缺失 {recovery}", "closure:恢复锚缺失")
         names = [name.strip() for name in row["derived"].split(",") if name.strip()]
         for name in names:
             if name not in derived:
-                no(f"{leaf_id} derived 未登记 {name}")
+                bad += fail(lines, f"closure:{leaf_id} derived 未登记 {name}", "closure:派生未登记")
 
     if not bad:
-        ok("全部账项在场")
+        ok(lines, "closure:全部账项在场", "closure:全部账项在场")
     print("\n".join(lines))
     return 1 if bad else 0
 
@@ -843,5 +846,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError) as error:
-        print(f"FAIL closure:{error}")
+        lines = []
+        fail(lines, f"closure:{error}", "closure:异常")
+        print("\n".join(lines))
         sys.exit(1)

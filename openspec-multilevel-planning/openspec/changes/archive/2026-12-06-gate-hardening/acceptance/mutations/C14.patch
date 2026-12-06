@@ -1,0 +1,11 @@
+--- a/scripts/checkcov.py
++++ b/scripts/checkcov.py
+@@ -160,7 +160,7 @@
+     """扫描表所在目录下所有引用判决出口的模块：表外规则号与无规则号的判决判红。"""
+     bad = 0
+     registered = {rule for rule, _, _ in rows}
+-    for path in source_modules(scripts_dir):
++    for path in [os.path.join(scripts_dir, module) for _, module, _ in rows]:
+         module = os.path.basename(path)
+         try:
+             with open(path, encoding="utf-8") as handle:

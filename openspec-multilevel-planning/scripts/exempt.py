@@ -16,8 +16,9 @@
 
 check 返回 {叶号: [问题, …]}，只列有问题的叶；tasks.md 缺失时以域名为键记一条。
 valid 判某叶行是否带有指向某规则且无问题的豁免。仓库根取域目录之上最近的 openspec 的
-上一级，与 anchors.py 同法；git 只读。判决一律经 verdict.py，OSMP_DEGRADE 命中该规则时
-按降级放行；否则有 FAIL 落 exit 1，用法错误 exit 2，没有豁免指令时只报一行 PASS。
+上一级，与 anchors.py 同法；git 只读。判决带显式规则号「exempt:<短名>」并入 rules.tsv，
+一律经 verdict.py，OSMP_DEGRADE 命中该规则时按降级放行；否则有 FAIL 落 exit 1，
+用法错误 exit 2，没有豁免指令时只报一行 PASS。
 """
 import datetime
 import os
@@ -120,19 +121,23 @@ def author_of(repo, relative, number):
     return name, mail
 
 
-def inspect(directive, day, who):
-    """单条指令的问题尾巴（不含 exempt: 前缀与叶号）；空清单即无问题。"""
-    tails = []
+def inspect(lines, tag, directive, day, who):
+    """单条指令的四判：逐判经出口出声，返回（问题尾巴清单, FAIL 数）；尾巴不含 exempt: 前缀与叶号。"""
+    tails, bad = [], 0
     days = (as_date(directive["until"]) - day).days
     if days < 0:
         tails.append(f"到期日 {directive['until']} 已过期")
+        bad += fail(lines, f"exempt:{tag} {tails[-1]}", "exempt:已过期")
     elif days > HORIZON:
         tails.append(f"期限 {days} 天 超过 30 天")
+        bad += fail(lines, f"exempt:{tag} {tails[-1]}", "exempt:期限超过上限")
     if who is None:
         tails.append(NO_AUTHOR)
+        bad += fail(lines, f"exempt:{tag} {NO_AUTHOR}", "exempt:签发人无法核对")
     elif directive["by"] in who:
         tails.append(f"签发人 {directive['by']} 即作者")
-    return tails
+        bad += fail(lines, f"exempt:{tag} {tails[-1]}", "exempt:签发人即作者")
+    return tails, bad
 
 
 def survey(domain_dir, today=None):
@@ -145,25 +150,25 @@ def survey(domain_dir, today=None):
     if not os.path.isfile(path):
         message = f"exempt:{name} tasks.md 缺失"
         problems[name] = [message]
-        return problems, lines, fail(lines, message)
+        return problems, lines, fail(lines, message, "exempt:tasks缺失")
     found = rows(path)
     if not found:
-        return problems, lines, ok(lines, "exempt:无豁免指令")
+        return problems, lines, ok(lines, "exempt:无豁免指令", "exempt:无豁免指令")
     repo = repo_of(domain)
     relative = os.path.relpath(path, repo)
     for number, tag, text in found:
         directive = find(text)
         if directive is None:
             messages = [f"exempt:{tag} 指令格式不合"]
+            bad += fail(lines, messages[0], "exempt:指令格式不合")
         else:
-            messages = [f"exempt:{tag} {tail}" for tail in
-                        inspect(directive, day, author_of(repo, relative, number))]
+            tails, faults = inspect(lines, tag, directive, day,
+                                    author_of(repo, relative, number))
+            messages = [f"exempt:{tag} {tail}" for tail in tails]
+            bad += faults
         problems.setdefault(tag, []).extend(messages)
-        if messages:
-            for message in messages:
-                bad += fail(lines, message)
-        else:
-            ok(lines, f"exempt:{tag} 豁免有效")
+        if not messages:
+            ok(lines, f"exempt:{tag} 豁免有效", "exempt:豁免有效")
     return {tag: value for tag, value in problems.items() if value}, lines, bad
 
 
@@ -187,7 +192,8 @@ def valid(domain_dir, leaf_id, rule, today=None):
         directive = find(text)
         if directive is None or directive["rule"] != rule:
             return False
-        return not inspect(directive, day, author_of(repo, relative, number))
+        tails, _ = inspect([], tag, directive, day, author_of(repo, relative, number))
+        return not tails
     return False
 
 
