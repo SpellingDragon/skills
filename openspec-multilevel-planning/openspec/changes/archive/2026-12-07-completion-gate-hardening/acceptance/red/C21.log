@@ -1,0 +1,16 @@
+test_run_claim_accepts_toolchain_path_prefix (tests.test_runner.TestRunner.test_run_claim_accepts_toolchain_path_prefix) ... ok
+test_run_claim_ignores_forged_runner_in_prefixed_path (tests.test_runner.TestRunner.test_run_claim_ignores_forged_runner_in_prefixed_path) ... ok
+test_run_claim_declares_test_in_second_module (tests.test_runner.TestRunner.test_run_claim_declares_test_in_second_module) ... FAIL
+
+======================================================================
+FAIL: test_run_claim_declares_test_in_second_module (tests.test_runner.TestRunner.test_run_claim_declares_test_in_second_module)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 162, in test_run_claim_declares_test_in_second_module
+    self.assertTrue(verdict["declared"], verdict)
+AssertionError: False is not true : {'rc': 0, 'passed': 1, 'failed': 0, 'declared': False, 'problem': None}
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.954s
+
+FAILED (failures=1)

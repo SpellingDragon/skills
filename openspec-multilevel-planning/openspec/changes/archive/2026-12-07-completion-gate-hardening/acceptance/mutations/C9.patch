@@ -1,0 +1,11 @@
+--- a/scripts/verify.py
++++ b/scripts/verify.py
+@@ -150,7 +150,7 @@
+ def envelope_paths(change, report_path, ref):
+     """包络指针的候选路径：变更目录、报告所在目录、指针原样；去重保序。"""
+     paths = []
+-    for base in (change, os.path.dirname(report_path), ""):
++    for base in (change,):
+         path = os.path.join(base, ref) if base else ref
+         if path not in paths:
+             paths.append(path)

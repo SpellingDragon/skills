@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+01.1	scripts/leaf.py	command_of	test_leaf_command_of_tells_the_two_marks_apart	test_leaf_done_rejects_non_test_command_without_marker	失败不改叶行、不写通过凭据；成功追加台账行	无驻留状态	重跑结果相同	test_leaf_guard_rechecks_with_runner	

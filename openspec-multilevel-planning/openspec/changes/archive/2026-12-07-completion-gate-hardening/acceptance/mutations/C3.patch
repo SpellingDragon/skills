@@ -1,0 +1,10 @@
+--- a/scripts/verify.py
++++ b/scripts/verify.py
+@@ -198,7 +198,6 @@
+                 bad += fail(lines, f"verify:r{num} 包络不可读 {ref}（尝试 {len(paths)} 个基准）",
+                             "verify:包络不可读")
+             else:
+-                bad += judge_hash(lines, path, expected, num)
+                 bad += judge_envelope(lines, found, evidence(text), num)
+     if "observations" in fields:
+         value = first_value(fields, "observations")

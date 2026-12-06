@@ -1,0 +1,23 @@
+test_run_claim_accepts_toolchain_path_prefix (tests.test_runner.TestRunner.test_run_claim_accepts_toolchain_path_prefix) ... ok
+test_run_claim_ignores_forged_runner_in_prefixed_path (tests.test_runner.TestRunner.test_run_claim_ignores_forged_runner_in_prefixed_path) ... FAIL
+test_run_claim_declares_test_in_second_module (tests.test_runner.TestRunner.test_run_claim_declares_test_in_second_module) ... ok
+
+======================================================================
+FAIL: test_run_claim_ignores_forged_runner_in_prefixed_path (tests.test_runner.TestRunner.test_run_claim_ignores_forged_runner_in_prefixed_path)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 105, in test_run_claim_ignores_forged_runner_in_prefixed_path
+    self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0))
+AssertionError: Tuples differ: (0, 1) != (1, 0)
+
+First differing element 0:
+0
+1
+
+- (0, 1)
++ (1, 0)
+
+----------------------------------------------------------------------
+Ran 3 tests in 1.970s
+
+FAILED (failures=1)

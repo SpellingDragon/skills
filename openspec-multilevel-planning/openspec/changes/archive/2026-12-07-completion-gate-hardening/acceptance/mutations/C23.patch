@@ -1,0 +1,11 @@
+--- a/scripts/leaf.py
++++ b/scripts/leaf.py
+@@ -93,7 +93,7 @@
+ 
+ def is_non_test(rest):
+     """叶行是否显式标了「验证（非测试）：」分类。"""
+-    return marker_of(rest)[0] == NON_TEST_MARK
++    return False
+ 
+ 
+ def tree_hash(cwd):

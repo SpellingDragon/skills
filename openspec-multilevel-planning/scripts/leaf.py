@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""叶生命周期脚本（⚙ leaf）。完成只在此处发生：验证命令 exit 0 才勾选并留凭据。
+"""叶生命周期脚本（⚙ leaf）。完成只在此处发生：验证判定通过才勾选并留凭据。
 
 用法: leaf.py ready <change-dir>                     # 列未勾叶（只读；不判前置）
-      leaf.py done <domain-dir> <叶号> [--cwd DIR]   # 跑叶行「验证：」命令；exit 0 才勾并写台账
+      leaf.py done <domain-dir> <叶号> [--cwd DIR]   # 判定叶行验证命令；通过才勾并写台账
       leaf.py status <change-dir>                    # 叶状态派生视图（只读；含一级清单行引用的域）
-      leaf.py guard <domain-dir> [--rerun]           # 台账存在时：已勾叶须有当前树的 exit 0 凭据
+      leaf.py guard <domain-dir> [--rerun]           # 台账存在时：已勾叶须有当前树的通过凭据
 台账: <change>/acceptance/ledger.tsv，制表符分列
       time  domain  leaf  cwd  command  exit  summary  tree
 口径:
-  - 命令取叶行最后一个「验证：」之后的部分，截掉「；负锚／；消费者锚／；正锚／（正锚」起的面注。
+  - 叶行两种验证标记：「—— 验证：命令」为测试类，「—— 验证（非测试）：命令」为显式分类；
+    命令取行内最后一处标记之后的部分，截掉「；负锚／；消费者锚／；正锚／（正锚」起的面注。
+  - 测试类叶行交 runner.run_all 取运行器事件流：问题非空判 leaf:判定不可核；事件为空判
+    leaf:空转；任一事件未在测试文件中声明判 leaf:用例未声明；退出码非 0 或存在失败事件判
+    leaf:验证未过。全部通过才勾选或续凭据。
+  - 非测试分类叶行交 shell 照跑、按退出码判（未过复用 leaf:验证未过），不要求运行器事件与
+    声明；标非测试而命令含测试运行器段判 leaf:分类冲突，命令语法不可切段者判 leaf:判定不可核
+    （无从排除运行器段）。台账 summary 记「[非测试]」前缀；无前缀的旧行按测试类解释。
+  - exit 列「0」只表示通过凭据：判红而无非 0 退出码可记时记 1。
   - --cwd 缺省为仓库根（<repo>/openspec/changes/<change> 的 <repo>）；需要别的目录的命令自行带 cd。
   - 台账文件存在 = 该变更启用了本协议；不存在时 guard 静默（存量变更不追溯）。
   - tree 是凭据写下时的树哈希：cwd 下 git stash create 有输出取该提交号（已跟踪文件的未提交改动计入），
@@ -26,6 +34,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from runner import kind_of, run_all, split_chain  # noqa: E402
 from verdict import fail, ok  # noqa: E402
 
 LEAF = re.compile(r"^- \[([ x])\] (\d+(?:\.\d+)+[A-Za-z]?)(.*)$")
@@ -33,6 +42,9 @@ REF = re.compile(r"changes/([A-Za-z0-9._-]+)/")
 TOP = re.compile(r"^- \[([ x])\] (\S+) (.*)$")
 HEAD = ["time", "domain", "leaf", "cwd", "command", "exit", "summary", "tree"]
 TAIL_MARKS = ("；负锚", "；消费者锚", "；正锚", "（正锚")
+TEST_MARK = "验证："
+NON_TEST_MARK = "验证（非测试）："
+NON_TEST_TAG = "[非测试]"
 
 
 def change_of(domain):
@@ -58,11 +70,30 @@ def leaves(path):
     return rows
 
 
+def marker_of(rest):
+    """验证标记的种类与位置：取行余部里最靠后的一处，返回 (标记, 下标)，无标记返回 ("", -1)。
+
+    「验证（非测试）：」不含「验证：」，两种标记按出现位置取靠后者即可。
+    """
+    at_test, at_non = rest.rfind(TEST_MARK), rest.rfind(NON_TEST_MARK)
+    if at_non > at_test:
+        return NON_TEST_MARK, at_non
+    return (TEST_MARK, at_test) if at_test >= 0 else ("", -1)
+
+
 def command_of(rest):
-    command = rest.rsplit("验证：", 1)[-1].strip() if "验证：" in rest else ""
-    for mark in TAIL_MARKS:
-        command = command.split(mark, 1)[0].strip()
+    mark, at = marker_of(rest)
+    if not mark:
+        return ""
+    command = rest[at + len(mark):].strip()
+    for tail in TAIL_MARKS:
+        command = command.split(tail, 1)[0].strip()
     return command
+
+
+def is_non_test(rest):
+    """叶行是否显式标了「验证（非测试）：」分类。"""
+    return marker_of(rest)[0] == NON_TEST_MARK
 
 
 def tree_hash(cwd):
@@ -90,9 +121,11 @@ def read_ledger(change):
     return rows
 
 
-def record(change, domain, leaf_id, cwd, command, returncode, text, tree):
-    """追加一条凭据行：末尾第 8 列记写下时的树哈希。"""
+def record(change, domain, leaf_id, cwd, command, returncode, text, tree, tag=""):
+    """追加一条凭据行：末尾第 8 列记写下时的树哈希；非测试分类在 summary 前缀记「[非测试]」。"""
     summary = " ⏎ ".join([line for line in text.split("\n") if line.strip()][-3:])[:300]
+    if tag:
+        summary = f"{tag} {summary}"[:300]
     stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     ledger = os.path.join(change, "acceptance", "ledger.tsv")
     os.makedirs(os.path.dirname(ledger), exist_ok=True)
@@ -101,6 +134,56 @@ def record(change, domain, leaf_id, cwd, command, returncode, text, tree):
             handle.write("\t".join(HEAD) + "\n")
         handle.write("\t".join([stamp, domain, leaf_id, cwd, command, str(returncode), summary, tree]) + "\n")
     return ledger
+
+
+def judge(command, cwd, non_test):
+    """判定叶行验证命令：返回 (是否通过, 规则号, 判红理由, 台账 exit 值, 证据文本)。
+
+    测试类交 runner.run_all，判据按不可核、空转、未声明、未过的次序逐条取首个不满足者；
+    非测试类先查分类自封（不得含测试运行器段、语法须可切段），再交 shell 照跑按退出码判。
+    判红时 exit 值一律非 0：「0」在本协议里只表示通过凭据，无退出码可记时记 1。
+    """
+    if not non_test:
+        result = run_all(command, cwd)
+        rc = result["rc"]
+        if result["problem"]:
+            return False, "leaf:判定不可核", f"验证命令不可核（{result['problem']}）", 1, result["problem"]
+        found = result["events"]
+        if not found:
+            return False, "leaf:空转", "运行器事件流为空（命令未跑出具名用例）", 1, "（运行器事件流无具名用例）"
+        evidence = "\n".join(f"{'ok' if state else 'FAIL'} {name}" for name, state, _ in found)
+        undeclared = [name for name, _, declared in found if declared is not True]
+        if undeclared:
+            return (False, "leaf:用例未声明",
+                    f"用例未在测试文件中声明（{'、'.join(undeclared[:4])}）", rc or 1, evidence)
+        failed = [name for name, state, _ in found if not state]
+        if rc != 0 or failed:
+            return False, "leaf:验证未过", f"验证未过（exit={rc}，失败事件={len(failed)}）", rc or 1, evidence
+        return True, "", "", 0, evidence
+    chain = split_chain(command)
+    if chain is None:
+        return (False, "leaf:判定不可核",
+                "验证命令不可核（命令语法不支持，无法排除测试运行器段）", 1, "")
+    if any(kind_of(argv)[0] not in (None, "cd") for _, argv in chain):
+        return False, "leaf:分类冲突", "标「验证（非测试）：」而命令含测试运行器段", 1, ""
+    proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True)
+    text = (proc.stdout + proc.stderr).replace("\t", " ")
+    if proc.returncode != 0:
+        return False, "leaf:验证未过", f"验证未过（exit={proc.returncode}）", proc.returncode, text
+    return True, "", "", 0, text
+
+
+def report_fail(lines, message, rule):
+    """按规则号出声：规则号须是字面量，checkcov 的未登记扫描才取得到。"""
+    if rule == "leaf:判定不可核":
+        return fail(lines, message, "leaf:判定不可核")
+    if rule == "leaf:空转":
+        return fail(lines, message, "leaf:空转")
+    if rule == "leaf:用例未声明":
+        return fail(lines, message, "leaf:用例未声明")
+    if rule == "leaf:分类冲突":
+        return fail(lines, message, "leaf:分类冲突")
+    return fail(lines, message, "leaf:验证未过")
 
 
 def domains_of(change):
@@ -171,12 +254,12 @@ def cmd_done(domain, leaf_id, cwd):
     if not command:
         fail(lines, f"leaf:{leaf_id} 叶行无验证命令", "leaf:无验证命令")
         return emit(lines, 1)
-    proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True)
-    text = (proc.stdout + proc.stderr).replace("\t", " ")
+    non_test = is_non_test(rest)
+    passed, rule, why, code, text = judge(command, cwd, non_test)
     ledger = record(change, os.path.basename(os.path.abspath(domain)), leaf_id, cwd, command,
-                    proc.returncode, text, tree_hash(cwd))
-    if proc.returncode != 0:
-        fail(lines, f"leaf:{leaf_id} 验证未过 (exit={proc.returncode})，未勾选", "leaf:验证未过")
+                    code, text, tree_hash(cwd), NON_TEST_TAG if non_test else "")
+    if not passed:
+        report_fail(lines, f"leaf:{leaf_id} {why}，未勾选", rule)
         lines.extend([line for line in text.split("\n") if line.strip()][-4:])
         return emit(lines, 1)
     with open(path, "w", encoding="utf-8") as handle:
@@ -218,14 +301,14 @@ def cmd_guard(domain, rerun=False):
                 failed += fail(fails, f"leaf:已勾叶在当前树验证未过 {leaf_id}（上次 exit={row[5]}，树未再变）",
                                "leaf:复跑未过")
             continue
-        proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True)
-        text = (proc.stdout + proc.stderr).replace("\t", " ")
-        record(change, name, leaf_id, cwd, command, proc.returncode, text, current[key])
-        if proc.returncode == 0:
+        non_test = is_non_test(rest)
+        passed, _verdict, why, code, text = judge(command, cwd, non_test)
+        record(change, name, leaf_id, cwd, command, code, text, current[key],
+               NON_TEST_TAG if non_test else "")
+        if passed:
             notes.append(f"INFO leaf:复跑通过并续凭据 {leaf_id}")
         else:
-            failed += fail(fails, f"leaf:已勾叶在当前树验证未过 {leaf_id}（复跑 exit={proc.returncode}）",
-                           "leaf:复跑未过")
+            failed += fail(fails, f"leaf:已勾叶在当前树验证未过 {leaf_id}（{why}）", "leaf:复跑未过")
     passes = []
     if not failed:
         ok(passes, "leaf:已勾叶均有凭据", "leaf:凭据齐")

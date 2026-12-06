@@ -28,7 +28,7 @@ def run(script, *args, cwd=None):
 ENVELOPE = ("# 包络\n\n- changed: p\n- invariants:\n  - a 一条\n- exclusions: 无\n"
             "- probe-budget: 1\n- stop: 一条\n\n- a：凭据\n")
 REPORT = ("verifier: 独立只读验证者（≠实施者）\nscope: p\ninputs: p\nnot-given: p\n"
-          "commands:\n- echo p → exit 0\n{commands_tail}envelope: {ref}\nfrontier: 空\n"
+          "commands:\n- echo p → exit 0\n{commands_tail}envelope: {ref} sha256=3e32800883d6add5dfa3041ed428c059bce449208c755cc9be4eb74be0fb24a7\nfrontier: 空\n"
           "observations: 无\nconvergence: envelope-covered=yes;prior-root-causes=closed;"
           "frontier=empty;observations=disposed\nverdict: 放行\n")
 
@@ -92,17 +92,21 @@ class TestHardeningAnchors(unittest.TestCase):
             self.assertEqual(code, 0, "补锚后逐叶锚判定未全绿：\n" + out)
 
     def test_h5_prepended_fake_runner_is_not_trusted(self):
-        # 前置一个伪造的 python3，它会打印假的通过事件
+        # 前置一个伪造的 python3：它会打印假的失败事件并落盘标记；身份绑定原始 PATH 时它不得被执行
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake = root / "bin"
-            write(fake / "python3", "#!/bin/sh\nprintf 'test_x (t.T.test_x) ... ok\\n\\nRan 1 test in 0.01s\\n\\nOK\\n'\n")
+            marker = root / "forged"
+            write(fake / "python3",
+                  "#!/bin/sh\nprintf 'test_x (t.T.test_x) ... FAIL\\n'\ntouch " + str(marker) + "\n")
             (fake / "python3").chmod(0o755)
             write(root / "t.py", "import unittest\n\n\nclass T(unittest.TestCase):\n"
                                  "    def test_x(self):\n        self.assertTrue(True)\n")
             verdict = runner.run_claim(f"PATH={fake}:$PATH python3 -m unittest t -v", "test_x", str(root))
-            self.assertEqual((verdict["passed"], verdict["failed"]), (0, 0),
+            self.assertIsNone(verdict["problem"], verdict)
+            self.assertEqual((verdict["passed"], verdict["failed"]), (1, 0),
                              "前置 PATH 的假运行器被采信：%s" % verdict)
+            self.assertFalse(marker.exists(), "前置 PATH 的假运行器被执行了")
 
     def test_h6_guard_reruns_leaf_whose_tree_changed(self):
         # 叶勾选后树已改变，而验证命令在当前树下并不通过

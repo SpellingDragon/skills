@@ -1,0 +1,15 @@
+--- a/scripts/leaf.py
++++ b/scripts/leaf.py
+@@ -254,8 +254,10 @@
+     if not command:
+         fail(lines, f"leaf:{leaf_id} 叶行无验证命令", "leaf:无验证命令")
+         return emit(lines, 1)
+-    non_test = is_non_test(rest)
+-    passed, rule, why, code, text = judge(command, cwd, non_test)
++    proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True)
++    non_test = False
++    passed, rule, why, code, text = (proc.returncode == 0, "", "", proc.returncode,
++                                     proc.stdout + proc.stderr)
+     ledger = record(change, os.path.basename(os.path.abspath(domain)), leaf_id, cwd, command,
+                     code, text, tree_hash(cwd), NON_TEST_TAG if non_test else "")
+     if not passed:

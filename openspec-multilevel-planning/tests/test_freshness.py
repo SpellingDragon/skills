@@ -1,4 +1,8 @@
-"""叶凭据的新鲜度：树哈希与复跑（04.1）。凭据的 tree 落后于当前树时守卫才复跑。"""
+"""叶凭据的新鲜度：树哈希与复跑（04.1）。凭据的 tree 落后于当前树时守卫才复跑。
+
+夹具的验证命令一律标「验证（非测试）：」：本文件判的是树哈希与复跑时机，
+命令分类由 tests/test_leaf_gate.py 判，此处不让两件事互相牵扯。
+"""
 import contextlib
 import io
 import os
@@ -79,7 +83,7 @@ class TestFreshness(unittest.TestCase):
     def test_guard_reruns_and_renews_stale_ledger_row(self):
         # 凭据的哈希落后于当前树，而验证命令在当前树下通过：复跑后追加一行新凭据
         with tempfile.TemporaryDirectory() as tmp:
-            repo, domain, ledger = self.fixture(tmp, "- [x] 1.1 写 X —— 验证：test -f ok\n", ["ok"])
+            repo, domain, ledger = self.fixture(tmp, "- [x] 1.1 写 X —— 验证（非测试）：test -f ok\n", ["ok"])
             commit(repo, "v1")
             stale = head_tree(repo)
             write(ledger, HEAD_NEW + ledger_row(repo, "1.1", "test -f ok", 0, stale))
@@ -100,7 +104,7 @@ class TestFreshness(unittest.TestCase):
     def test_guard_rerun_rechecks_matching_hash(self):
         # 凭据自带当前哈希而命令并不通过：按哈希放行，--rerun 才识破
         with tempfile.TemporaryDirectory() as tmp:
-            repo, domain, ledger = self.fixture(tmp, "- [x] 1.1 写 X —— 验证：test -f absent\n", ["marker"])
+            repo, domain, ledger = self.fixture(tmp, "- [x] 1.1 写 X —— 验证（非测试）：test -f absent\n", ["marker"])
             commit(repo, "v1")
             current = head_tree(repo)
             write(ledger, HEAD_NEW + ledger_row(repo, "1.1", "test -f absent", 0, current))
@@ -136,7 +140,7 @@ class TestFreshness(unittest.TestCase):
     def test_guard_rejects_leaf_failing_after_tree_change(self):
         # 叶勾选后树已改变，而验证命令在当前树下并不通过：判红并点名该叶
         with tempfile.TemporaryDirectory() as tmp:
-            repo, domain, ledger = self.fixture(tmp, "- [x] 1.1 写 X —— 验证：test -f ok\n", ["ok"])
+            repo, domain, ledger = self.fixture(tmp, "- [x] 1.1 写 X —— 验证（非测试）：test -f ok\n", ["ok"])
             commit(repo, "v1")
             write(ledger, HEAD_NEW + ledger_row(repo, "1.1", "test -f ok", 0, head_tree(repo)))
             (repo / "ok").unlink()
@@ -151,7 +155,7 @@ class TestFreshness(unittest.TestCase):
     def test_guard_rejects_forged_row_after_tree_change(self):
         # 手写一行没有哈希的通过凭据，而命令在当前树下失败：判红
         with tempfile.TemporaryDirectory() as tmp:
-            repo, domain, ledger = self.fixture(tmp, "- [x] 1.1 写 X —— 验证：test -f ok\n", ["ok"])
+            repo, domain, ledger = self.fixture(tmp, "- [x] 1.1 写 X —— 验证（非测试）：test -f ok\n", ["ok"])
             write(ledger, HEAD_OLD + ledger_row(repo, "1.1", "test -f ok", 0))
             commit(repo, "v1")
             (repo / "ok").unlink()

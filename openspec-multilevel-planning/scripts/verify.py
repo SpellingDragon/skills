@@ -9,16 +9,19 @@
 每轮必备: verifier（含“独立”与“实施者”）、scope、inputs、not-given、commands、frontier、
           verdict；scope、inputs、not-given、verdict 非空且不含尖括号。
           commands 只查末轮：去掉围栏代码栏后，非空行须含 exit。
-末轮另需: envelope 指向存在且可解析的包络（⚙ envelope），指针依次按变更目录、报告所在目录、
+末轮另需: envelope 指向存在且可解析的包络（⚙ envelope），指针形如「<路径> sha256=<hex>」：
+          末段 sha256= 前缀的十六进制串为期望哈希，其余部分依次按变更目录、报告所在目录、
           指针原样（绝对路径）三个基准解析，取首个存在的文件；五键齐全（invariants 非空才算齐全），
           每条不变量在报告或包络里有非空的凭据行；observations 非空且不含尖括号；
           convergence 含 envelope-covered、prior-root-causes、frontier、observations 四键。
+          包络内容的 SHA-256 与期望不等、或指针末段缺哈希，判「verify:包络哈希不符」（视同包络不可读）。
 f 阶段末轮: frontier 为“空”、verdict 为“放行”、convergence 四值依次 yes/closed/empty/disposed。
-s5 阶段允许无报告；有报告只查结构。
+s5 阶段允许无报告；有报告只查结构（含末轮包络与其内容哈希，与 f 同判）。
 判定经 verdict.py 的 fail 与 ok，每条判决带显式规则号「verify:<短名>」并入 rules.tsv；
 任一 FAIL 落 exit 1，用法错误 exit 2。
 """
 import glob
+import hashlib
 import os
 import re
 import sys
@@ -37,6 +40,7 @@ FENCE = re.compile(r"^(?:```|~~~)")
 HEADING = re.compile(r"^#{1,6}\s")
 EVIDENCE = re.compile(r"^(?:-\s+)?([A-Za-z][A-Za-z0-9]*)\s*[:：]\s*(.*)$")
 ROUND = re.compile(r"round-(\d+)\.md$")
+TAG = "sha256="
 
 
 def blocks(text):
@@ -153,6 +157,31 @@ def envelope_paths(change, report_path, ref):
     return paths
 
 
+def pointer_of(ref):
+    """包络指针 `<路径> sha256=<hex>` → (路径, 期望哈希)；末段无 sha256= 时期望哈希为空串。"""
+    parts = ref.rsplit(None, 1)
+    if len(parts) == 2 and parts[1].startswith(TAG):
+        return parts[0], parts[1][len(TAG):]
+    return ref, ""
+
+
+def judge_hash(lines, path, expected, num):
+    """包络内容哈希：指针缺哈希或与文件内容不等判「包络哈希不符」，同一规则号覆盖两类消息。"""
+    try:
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        digest = ""
+    shown = digest or "不可读"
+    if not expected:
+        return fail(lines, f"verify:r{num} 包络哈希不符：指针缺 sha256= 绑定（实算 {shown}）",
+                    "verify:包络哈希不符")
+    if expected.lower() != digest:
+        return fail(lines, f"verify:r{num} 包络哈希不符：期望 {expected} 实算 {shown}",
+                    "verify:包络哈希不符")
+    return ok(lines, f"verify:r{num} 包络哈希相符 {digest[:12]}", "verify:包络哈希相符")
+
+
 def judge_latest(lines, fields, text, num, change, report_path):
     """末轮另需：包络文件、observations、convergence。"""
     bad = 0
@@ -161,13 +190,15 @@ def judge_latest(lines, fields, text, num, change, report_path):
         if not ref:
             bad += fail(lines, f"verify:r{num} envelope 为空", "verify:包络指针为空")
         else:
-            paths = envelope_paths(change, report_path, ref)
+            pointer, expected = pointer_of(ref)
+            paths = envelope_paths(change, report_path, pointer)
             path = next((item for item in paths if os.path.isfile(item)), "")
             found = envelope.parse(path) if path else None
             if found is None:
                 bad += fail(lines, f"verify:r{num} 包络不可读 {ref}（尝试 {len(paths)} 个基准）",
                             "verify:包络不可读")
             else:
+                bad += judge_hash(lines, path, expected, num)
                 bad += judge_envelope(lines, found, evidence(text), num)
     if "observations" in fields:
         value = first_value(fields, "observations")

@@ -1,0 +1,50 @@
+test_leaf_done_rejects_non_test_command_without_marker (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_non_test_command_without_marker) ... FAIL
+test_leaf_done_accepts_marked_non_test_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_accepts_marked_non_test_command) ... FAIL
+test_leaf_done_rejects_idle_runner_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_idle_runner_command) ... FAIL
+test_leaf_guard_rechecks_with_runner (tests.test_leaf_gate.TestLeafGate.test_leaf_guard_rechecks_with_runner) ... ok
+test_leaf_done_rejects_marked_test_runner_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_marked_test_runner_command) ... FAIL
+
+======================================================================
+FAIL: test_leaf_done_rejects_non_test_command_without_marker (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_non_test_command_without_marker)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_leaf_gate.py", line 105, in test_leaf_done_rejects_non_test_command_without_marker
+    self.assertNotEqual(code, 0, out)
+AssertionError: 0 == 0 : PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+
+
+======================================================================
+FAIL: test_leaf_done_accepts_marked_non_test_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_accepts_marked_non_test_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_leaf_gate.py", line 121, in test_leaf_done_accepts_marked_non_test_command
+    self.assertTrue(rows[-1][6].startswith("[非测试]"), "台账未记分类：\n" + out)
+AssertionError: False is not true : 台账未记分类：
+PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+
+
+======================================================================
+FAIL: test_leaf_done_rejects_idle_runner_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_idle_runner_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_leaf_gate.py", line 140, in test_leaf_done_rejects_idle_runner_command
+    self.assertEqual(len(fail_lines(out, "leaf:空转")), 1, out)
+AssertionError: 0 != 1 : FAIL leaf:1.1 ，未勾选 [leaf:验证未过]
+----------------------------------------------------------------------
+Ran 0 tests in 0.000s
+NO TESTS RAN
+
+
+======================================================================
+FAIL: test_leaf_done_rejects_marked_test_runner_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_marked_test_runner_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_leaf_gate.py", line 151, in test_leaf_done_rejects_marked_test_runner_command
+    self.assertNotEqual(code, 0, out)
+AssertionError: 0 == 0 : PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+
+
+----------------------------------------------------------------------
+Ran 5 tests in 1.945s
+
+FAILED (failures=4)

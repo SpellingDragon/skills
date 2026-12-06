@@ -1,0 +1,11 @@
+--- a/scripts/runner.py
++++ b/scripts/runner.py
+@@ -620,7 +620,7 @@
+     """命令点名的全部目标模块里声明的名字；全部目标都不可解析返回 None。"""
+     targets = [token for token in argv[3:] if not token.startswith("-")]
+     names, resolved = set(), False
+-    for target in targets:
++    for target in targets[:1]:
+         parts = target.split(".")
+         path, size = None, 0
+         for at in range(len(parts), 0, -1):

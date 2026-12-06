@@ -845,7 +845,7 @@ class TestRegistryFlow(unittest.TestCase):
     def test_registry_flow_leaf_flags_failed_verification(self):
         """验证命令非 0：判「验证未过」红并留失败凭据。"""
         with tempfile.TemporaryDirectory() as tmp:
-            change, domain = leaf_fixture(Path(tmp), "- [ ] 1.1 A —— 验证：test -f absent.txt\n")
+            change, domain = leaf_fixture(Path(tmp), "- [ ] 1.1 A —— 验证（非测试）：test -f absent.txt\n")
             code, out = run_main(leaf, "done", str(domain), "1.1", "--cwd", tmp)
             self.assertEqual(code, 1, out)
             self.assertEqual(len(fail_lines(out, "leaf:验证未过")), 1, out)

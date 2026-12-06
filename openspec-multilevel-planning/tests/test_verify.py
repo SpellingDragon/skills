@@ -1,5 +1,6 @@
-"""包络文件校验的回归测试（01.1）：verify 只认独立包络文件，且解析与字段顺序无关。"""
+"""包络文件校验的回归测试（01.1；03.1 追加包络内容哈希）：verify 只认独立包络文件，且解析与字段顺序无关。"""
 import contextlib
+import hashlib
 import io
 import sys
 import tempfile
@@ -45,6 +46,14 @@ ENVELOPE = """# 审核包络 r1
 
 UNCOVERED = "- b：逐项凭据在场\n"
 
+POINTER = "envelope: acceptance/verification/envelope-1.md"
+
+
+def report_for(envelope=ENVELOPE, report=REPORT, pointer=POINTER):
+    """把报告里的 envelope 行改写成带该包络内容 sha256 绑定的指针；REPORT 常量本身不动。"""
+    digest = hashlib.sha256(envelope.encode("utf-8")).hexdigest()
+    return report.replace(pointer, f"{pointer} sha256={digest}")
+
 
 class Run:
     """把 argv 换成 verify.py 的调用形态，供用例直接调 verify.main()。"""
@@ -77,15 +86,16 @@ def fixture(root, report=REPORT, envelope=ENVELOPE):
 class TestVerify(unittest.TestCase):
     def test_verify_accepts_envelope_file_report(self):
         with tempfile.TemporaryDirectory() as tmp:
-            change = fixture(tmp)
+            change = fixture(tmp, report=report_for())
             with Run(change) as run, contextlib.redirect_stdout(run.out):
                 code = verify.main()
             self.assertEqual(code, 0, run.out.getvalue())
 
     def test_verify_rejects_envelope_without_invariants(self):
         with tempfile.TemporaryDirectory() as tmp:
-            change = fixture(tmp, envelope=ENVELOPE.replace(
-                "- invariants:\n  - a 五键齐全\n  - b 每条不变量有凭据\n", ""))
+            envelope = ENVELOPE.replace(
+                "- invariants:\n  - a 五键齐全\n  - b 每条不变量有凭据\n", "")
+            change = fixture(tmp, report=report_for(envelope), envelope=envelope)
             with Run(change) as run, contextlib.redirect_stdout(run.out):
                 code = verify.main()
             self.assertNotEqual(code, 0, run.out.getvalue())
@@ -93,7 +103,8 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_rejects_uncovered_invariant(self):
         with tempfile.TemporaryDirectory() as tmp:
-            change = fixture(tmp, envelope=ENVELOPE.replace(UNCOVERED, ""))
+            envelope = ENVELOPE.replace(UNCOVERED, "")
+            change = fixture(tmp, report=report_for(envelope), envelope=envelope)
             with Run(change) as run, contextlib.redirect_stdout(run.out):
                 code = verify.main()
             self.assertNotEqual(code, 0, run.out.getvalue())
@@ -101,12 +112,16 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_recovers_after_envelope_fix(self):
         with tempfile.TemporaryDirectory() as tmp:
-            change = fixture(tmp, envelope=ENVELOPE.replace(UNCOVERED, ""))
+            where = Path(tmp) / "openspec" / "changes" / "demo" / "acceptance" / "verification"
+            broken = ENVELOPE.replace(UNCOVERED, "")
+            change = fixture(tmp, report=report_for(broken), envelope=broken)
             with Run(change) as run, contextlib.redirect_stdout(run.out):
                 self.assertNotEqual(verify.main(), 0, run.out.getvalue())
-            path = change / "acceptance" / "verification" / "envelope-1.md"
-            path.write_text(path.read_text(encoding="utf-8") + "- b：补记的凭据行\n",
-                            encoding="utf-8")
+            path = where / "envelope-1.md"
+            fixed = path.read_text(encoding="utf-8") + "- b：补记的凭据行\n"
+            path.write_text(fixed, encoding="utf-8")
+            # 包络已改，报告须同步续上新的内容哈希，才只剩「已修复」这层差异
+            (where / "round-1.md").write_text(report_for(fixed), encoding="utf-8")
             with Run(change) as run, contextlib.redirect_stdout(run.out):
                 self.assertEqual(verify.main(), 0, run.out.getvalue())
 
@@ -131,14 +146,15 @@ verifier: 独立只读验证者（≠实施者）
 b：凭据行写在报告里，不在包络里
 """
         with tempfile.TemporaryDirectory() as tmp:
-            change = fixture(tmp, report=shuffled, envelope=ENVELOPE.replace(UNCOVERED, ""))
+            envelope = ENVELOPE.replace(UNCOVERED, "")
+            change = fixture(tmp, report=report_for(envelope, report=shuffled), envelope=envelope)
             with Run(change) as run, contextlib.redirect_stdout(run.out):
                 code = verify.main()
             self.assertEqual(code, 0, run.out.getvalue())
 
     def test_verify_rejects_missing_observations(self):
         with tempfile.TemporaryDirectory() as tmp:
-            change = fixture(tmp, report=REPORT.replace("observations: 无\n", ""))
+            change = fixture(tmp, report=report_for().replace("observations: 无\n", ""))
             with Run(change) as run, contextlib.redirect_stdout(run.out):
                 code = verify.main()
             self.assertNotEqual(code, 0, run.out.getvalue())
@@ -146,8 +162,8 @@ b：凭据行写在报告里，不在包络里
 
     def test_verify_resolves_envelope_next_to_report(self):
         # 包络与报告同目录，指针相对报告目录，变更目录下无同名文件
-        report = REPORT.replace("envelope: acceptance/verification/envelope-1.md",
-                                "envelope: envelope-1.md")
+        report = report_for(report=REPORT.replace(POINTER, "envelope: envelope-1.md"),
+                            pointer="envelope: envelope-1.md")
         with tempfile.TemporaryDirectory() as tmp:
             change = fixture(tmp, report=report)
             with Run(change) as run, contextlib.redirect_stdout(run.out):
@@ -156,8 +172,8 @@ b：凭据行写在报告里，不在包络里
 
     def test_verify_stops_commands_at_heading(self):
         # 命令块后紧跟标题与不含 exit 的正文，二者都不该归入命令块
-        report = REPORT.replace("frontier: 空\n",
-                                "## 备注\n这是一段备注，不是命令。\n\nfrontier: 空\n")
+        report = report_for().replace("frontier: 空\n",
+                                      "## 备注\n这是一段备注，不是命令。\n\nfrontier: 空\n")
         with tempfile.TemporaryDirectory() as tmp:
             change = fixture(tmp, report=report)
             with Run(change) as run, contextlib.redirect_stdout(run.out):
@@ -166,14 +182,39 @@ b：凭据行写在报告里，不在包络里
 
     def test_verify_rejects_missing_envelope(self):
         # 指针按三个基准都找不到
-        report = REPORT.replace("envelope: acceptance/verification/envelope-1.md",
-                                "envelope: absent-envelope-9.md")
+        report = REPORT.replace(POINTER, "envelope: absent-envelope-9.md")
         with tempfile.TemporaryDirectory() as tmp:
             change = fixture(tmp, report=report, envelope=None)
             with Run(change) as run, contextlib.redirect_stdout(run.out):
                 code = verify.main()
             self.assertEqual(code, 1, run.out.getvalue())
             self.assertIn("包络不可读", run.out.getvalue())
+
+    def test_verify_accepts_hashed_envelope(self):
+        # 报告带正确的 sha256 内容绑定：末轮包络校验整体通过
+        with tempfile.TemporaryDirectory() as tmp:
+            change = fixture(tmp, report=report_for())
+            with Run(change) as run, contextlib.redirect_stdout(run.out):
+                code = verify.main()
+            self.assertEqual(code, 0, run.out.getvalue())
+            self.assertIn("包络哈希相符", run.out.getvalue())
+
+    def test_verify_rejects_envelope_hash_mismatch(self):
+        # 哈希绑定被破坏：报告写错哈希、包络被改一字节、指针缺哈希，三种都须判红并点名哈希
+        cases = [
+            (REPORT.replace(POINTER, f"{POINTER} sha256={'0' * 64}"), ENVELOPE),
+            (report_for(), ENVELOPE.replace("probe-budget: 3", "probe-budget: 4")),
+            (REPORT, ENVELOPE),
+        ]
+        for report, envelope in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                change = fixture(tmp, report=report, envelope=envelope)
+                with Run(change) as run, contextlib.redirect_stdout(run.out):
+                    code = verify.main()
+                out = run.out.getvalue()
+                self.assertEqual(code, 1, out)
+                self.assertIn("包络哈希不符", out)
+                self.assertIn("哈希", out)
 
 
 if __name__ == "__main__":

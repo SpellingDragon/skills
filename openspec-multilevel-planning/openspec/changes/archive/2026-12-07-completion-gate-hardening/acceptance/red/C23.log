@@ -1,0 +1,29 @@
+test_replay_accepts_archived_unittest_commands (tests.test_replay.TestReplay.test_replay_accepts_archived_unittest_commands) ... ok
+test_replay_accepts_real_command_shapes (tests.test_replay.TestReplay.test_replay_accepts_real_command_shapes) ... FAIL
+test_replay_bypasses_forged_runner_shape (tests.test_replay.TestReplay.test_replay_bypasses_forged_runner_shape) ... ok
+test_replay_classified_non_test_leaf_completes (tests.test_replay.TestReplay.test_replay_classified_non_test_leaf_completes) ... FAIL
+
+======================================================================
+FAIL: test_replay_accepts_real_command_shapes (tests.test_replay.TestReplay.test_replay_accepts_real_command_shapes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_replay.py", line 108, in test_replay_accepts_real_command_shapes
+    self.assertEqual(code, 0, out)
+AssertionError: 1 != 0 : FAIL leaf:4.1 验证命令不可核（命令无测试运行器进程），未勾选 [leaf:判定不可核]
+命令无测试运行器进程
+
+
+======================================================================
+FAIL: test_replay_classified_non_test_leaf_completes (tests.test_replay.TestReplay.test_replay_classified_non_test_leaf_completes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_replay.py", line 138, in test_replay_classified_non_test_leaf_completes
+    self.assertEqual(code, 0, out)
+AssertionError: 1 != 0 : FAIL leaf:4.1 验证命令不可核（命令无测试运行器进程），未勾选 [leaf:判定不可核]
+命令无测试运行器进程
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 4.605s
+
+FAILED (failures=2)

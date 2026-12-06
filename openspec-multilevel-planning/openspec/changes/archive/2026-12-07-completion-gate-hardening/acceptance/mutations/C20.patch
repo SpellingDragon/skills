@@ -1,0 +1,11 @@
+--- a/scripts/runner.py
++++ b/scripts/runner.py
+@@ -261,6 +261,8 @@
+     lexed = lex_command(command)
+     if lexed is None:
+         return None, COMMAND_TIP
++    if re.search(r"(^|\s)PATH=", command):
++        return None, "命令语法不支持（PATH 赋值整条拒绝）"
+     elements, operators = lexed
+     chain = []
+     for raw in elements:

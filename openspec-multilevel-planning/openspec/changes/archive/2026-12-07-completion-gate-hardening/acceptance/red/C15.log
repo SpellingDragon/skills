@@ -1,0 +1,19 @@
+test_leaf_done_rejects_non_test_command_without_marker (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_non_test_command_without_marker) ... ok
+test_leaf_done_accepts_marked_non_test_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_accepts_marked_non_test_command) ... ok
+test_leaf_done_rejects_idle_runner_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_idle_runner_command) ... FAIL
+test_leaf_guard_rechecks_with_runner (tests.test_leaf_gate.TestLeafGate.test_leaf_guard_rechecks_with_runner) ... ok
+test_leaf_done_rejects_marked_test_runner_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_marked_test_runner_command) ... ok
+
+======================================================================
+FAIL: test_leaf_done_rejects_idle_runner_command (tests.test_leaf_gate.TestLeafGate.test_leaf_done_rejects_idle_runner_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_leaf_gate.py", line 139, in test_leaf_done_rejects_idle_runner_command
+    self.assertNotEqual(code, 0, out)
+AssertionError: 0 == 0 : PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+
+
+----------------------------------------------------------------------
+Ran 5 tests in 2.825s
+
+FAILED (failures=1)

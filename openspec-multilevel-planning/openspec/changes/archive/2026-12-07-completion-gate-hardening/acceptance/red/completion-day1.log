@@ -1,0 +1,84 @@
+test_l1_done_rejects_unmarked_non_test_command (tests.test_completion.TestCompletion.test_l1_done_rejects_unmarked_non_test_command) ... FAIL
+test_l2_done_accepts_classified_non_test_command (tests.test_completion.TestCompletion.test_l2_done_accepts_classified_non_test_command) ... FAIL
+test_p1_real_command_shapes_replay_as_positive (tests.test_completion.TestCompletion.test_p1_real_command_shapes_replay_as_positive) ... FAIL
+test_r1_toolchain_path_prefix_is_accepted (tests.test_completion.TestCompletion.test_r1_toolchain_path_prefix_is_accepted) ... FAIL
+test_r2_multi_module_declaration_is_recognised (tests.test_completion.TestCompletion.test_r2_multi_module_declaration_is_recognised) ... FAIL
+test_v1_envelope_hash_mismatch_is_rejected (tests.test_completion.TestCompletion.test_v1_envelope_hash_mismatch_is_rejected) ... FAIL
+
+======================================================================
+FAIL: test_l1_done_rejects_unmarked_non_test_command (tests.test_completion.TestCompletion.test_l1_done_rejects_unmarked_non_test_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_completion.py", line 50, in test_l1_done_rejects_unmarked_non_test_command
+    self.assertNotEqual(code, 0, out)
+AssertionError: 0 == 0 : PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+
+
+======================================================================
+FAIL: test_l2_done_accepts_classified_non_test_command (tests.test_completion.TestCompletion.test_l2_done_accepts_classified_non_test_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_completion.py", line 64, in test_l2_done_accepts_classified_non_test_command
+    self.assertEqual(code, 0, out)
+AssertionError: 1 != 0 : FAIL leaf:1.1 叶行无验证命令 [leaf:无验证命令]
+
+
+======================================================================
+FAIL: test_p1_real_command_shapes_replay_as_positive (tests.test_completion.TestCompletion.test_p1_real_command_shapes_replay_as_positive)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_completion.py", line 122, in test_p1_real_command_shapes_replay_as_positive
+    self.assertIsNone(result["problem"], result)
+AssertionError: '命令前置 PATH，运行器身份不可信' is not None : {'rc': None, 'passed': 0, 'failed': 0, 'declared': False, 'problem': '命令前置 PATH，运行器身份不可信'}
+
+======================================================================
+FAIL: test_r1_toolchain_path_prefix_is_accepted (tests.test_completion.TestCompletion.test_r1_toolchain_path_prefix_is_accepted)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_completion.py", line 73, in test_r1_toolchain_path_prefix_is_accepted
+    self.assertIsNone(result["problem"], result)
+AssertionError: '命令前置 PATH，运行器身份不可信' is not None : {'rc': None, 'passed': 0, 'failed': 0, 'declared': False, 'problem': '命令前置 PATH，运行器身份不可信'}
+
+======================================================================
+FAIL: test_r2_multi_module_declaration_is_recognised (tests.test_completion.TestCompletion.test_r2_multi_module_declaration_is_recognised)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_completion.py", line 81, in test_r2_multi_module_declaration_is_recognised
+    self.assertTrue(result["declared"], result)
+AssertionError: False is not true : {'rc': 0, 'passed': 1, 'failed': 0, 'declared': False, 'problem': None}
+
+======================================================================
+FAIL: test_v1_envelope_hash_mismatch_is_rejected (tests.test_completion.TestCompletion.test_v1_envelope_hash_mismatch_is_rejected)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_completion.py", line 95, in test_v1_envelope_hash_mismatch_is_rejected
+    self.assertIn("哈希", text, "包络哈希不符未被点名：" + text)
+AssertionError: '哈希' not found in 'PASS verify:轮次编号唯一 [verify:轮次唯一]\nPASS verify:r1 有字段 verifier [verify:字段在场]\nPASS verify:r1 有字段 scope [verify:字段在场]\nPASS verify:r1 有字段 inputs [verify:字段在场]\nPASS verify:r1 有字段 not-given [verify:字段在场]\nPASS verify:r1 有字段 commands [verify:字段在场]\nPASS verify:r1 有字段 frontier [verify:字段在场]\nPASS verify:r1 有字段 verdict [verify:字段在场]\nPASS verify:r1 有字段 envelope [verify:字段在场]\nPASS verify:r1 有字段 observations [verify:字段在场]\nPASS verify:r1 有字段 convergence [verify:字段在场]\nPASS verify:r1 verifier 独立 [verify:verifier独立]\nPASS verify:r1 scope 非空 [verify:字段非空]\nPASS verify:r1 inputs 非空 [verify:字段非空]\nPASS verify:r1 not-given 非空 [verify:字段非空]\nPASS verify:r1 verdict 非空 [verify:字段非空]\nPASS verify:r1 commands 均记 exit [verify:命令均记exit]\nFAIL verify:r1 包络不可读 acceptance/verification/envelope-1.md sha256=0123456789abcdef（尝试 3 个基准） [verify:包络不可读]\nPASS verify:r1 observations 已记录 [verify:observations已记录]\nPASS verify:r1 convergence 完整 [verify:convergence完整]\nPASS verify:r1（末轮）frontier 空 [verify:末轮frontier空]\nPASS verify:r1（末轮）verdict 放行 [verify:末轮verdict放行]\nPASS verify:r1（末轮）收敛条件满足 [verify:末轮收敛满足]\n' : 包络哈希不符未被点名：PASS verify:轮次编号唯一 [verify:轮次唯一]
+PASS verify:r1 有字段 verifier [verify:字段在场]
+PASS verify:r1 有字段 scope [verify:字段在场]
+PASS verify:r1 有字段 inputs [verify:字段在场]
+PASS verify:r1 有字段 not-given [verify:字段在场]
+PASS verify:r1 有字段 commands [verify:字段在场]
+PASS verify:r1 有字段 frontier [verify:字段在场]
+PASS verify:r1 有字段 verdict [verify:字段在场]
+PASS verify:r1 有字段 envelope [verify:字段在场]
+PASS verify:r1 有字段 observations [verify:字段在场]
+PASS verify:r1 有字段 convergence [verify:字段在场]
+PASS verify:r1 verifier 独立 [verify:verifier独立]
+PASS verify:r1 scope 非空 [verify:字段非空]
+PASS verify:r1 inputs 非空 [verify:字段非空]
+PASS verify:r1 not-given 非空 [verify:字段非空]
+PASS verify:r1 verdict 非空 [verify:字段非空]
+PASS verify:r1 commands 均记 exit [verify:命令均记exit]
+FAIL verify:r1 包络不可读 acceptance/verification/envelope-1.md sha256=0123456789abcdef（尝试 3 个基准） [verify:包络不可读]
+PASS verify:r1 observations 已记录 [verify:observations已记录]
+PASS verify:r1 convergence 完整 [verify:convergence完整]
+PASS verify:r1（末轮）frontier 空 [verify:末轮frontier空]
+PASS verify:r1（末轮）verdict 放行 [verify:末轮verdict放行]
+PASS verify:r1（末轮）收敛条件满足 [verify:末轮收敛满足]
+
+
+----------------------------------------------------------------------
+Ran 6 tests in 1.054s
+
+FAILED (failures=6)

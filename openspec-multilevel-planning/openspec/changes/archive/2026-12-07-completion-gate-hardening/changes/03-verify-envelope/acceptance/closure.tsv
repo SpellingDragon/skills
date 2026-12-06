@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+03.1	scripts/verify.py	main	test_verify_accepts_hashed_envelope	test_verify_rejects_envelope_hash_mismatch	只读报告与包络，不改状态	无驻留状态	重跑结果相同	test_verify_accepts_hashed_envelope	

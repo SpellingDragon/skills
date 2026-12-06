@@ -43,7 +43,7 @@ class TestSymptomAnchors(unittest.TestCase):
             # observations 与 convergence 是实质要求而非字形问题，缺它们的报告不该通过
             report = ("# round-1\nverifier: 独立只读验证者（≠实施者）\nscope: changes/01-gates\n"
                       "inputs: design 与 spec 原文\nnot-given: 上轮报告与 Ω 假设\n"
-                      "envelope: acceptance/verification/envelope-1.md\n\ncommands:\n```\n"
+                      "envelope: acceptance/verification/envelope-1.md sha256=40f7e6f441d1b316a306e8b95c37910e69128ae564e0c26227adae9b95790be1\n\ncommands:\n```\n"
                       "bash validate.sh sub changes/01-gates → exit 0\n```\n\n"
                       "frontier: 空\n"
                       "observations: 无\n"

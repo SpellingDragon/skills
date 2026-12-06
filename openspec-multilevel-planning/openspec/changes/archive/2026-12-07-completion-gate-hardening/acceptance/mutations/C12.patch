@@ -1,0 +1,11 @@
+--- a/scripts/runner.py
++++ b/scripts/runner.py
+@@ -291,7 +291,7 @@
+             if program is None:
+                 return None, f"运行器不在原始 PATH：{body[0]}"
+             span = head_span(elements[at])
+-            call, staged = relay_call(workspace, len(runs), program, path)
++            call, staged = relay_call(workspace, len(runs), body[0], path)
+             if span is None or call is None:
+                 return None, COMMAND_TIP
+             raw = elements[at]

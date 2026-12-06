@@ -1,13 +1,12 @@
-# orchestration：gate-hardening
+# orchestration：completion-gate-hardening
 
 #### Scenario: 直译锚第一天红
-- 当在 S5 收口时运行 `python3 -m unittest tests.test_hardening -v`
-- 则 T1 至 T8 八条均失败，失败输出存入 `acceptance/red/hardening-day1.log`
+- 当在 S5 收口时运行 `python3 -m unittest tests.test_completion -v`
+- 则 L1、L2、R1、R2、V1、P1 六条直译锚均失败，失败输出存入 `acceptance/red/completion-day1.log`
 
-#### Scenario: 叶完成只经脚本
-- 当任一叶完成时
-- 则 `validate.sh leaf done changes/<域> <叶号>` 退出 0，凭据入 `acceptance/ledger.tsv` 并带当时的工作树哈希
-- 且手改 checkbox 会使 `validate.sh sub changes/<域>` 转红；哈希已变的凭据须复跑通过才续命
+#### Scenario: 完成门经运行器
+- 当叶行验证命令是测试类且未标「验证（非测试）」
+- 则 `leaf done` 只在运行器事件非空、用例声明在案、退出码 0 且无失败时勾选并留凭据；合成命令、空转命令与未声明用例一律拒绝；guard 复跑同判
 
 #### Scenario: 收尾凭据齐备
 - 当全部叶 done

@@ -1,0 +1,14 @@
+test_run_claim_keeps_events_through_pipeline (tests.test_runner.TestRunner.test_run_claim_keeps_events_through_pipeline) ... FAIL
+
+======================================================================
+FAIL: test_run_claim_keeps_events_through_pipeline (tests.test_runner.TestRunner.test_run_claim_keeps_events_through_pipeline)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 353, in test_run_claim_keeps_events_through_pipeline
+    self.assertIsNone(plain["problem"], plain)
+AssertionError: '运行器事件流无具名用例' is not None : {'rc': 0, 'passed': 0, 'failed': 0, 'declared': False, 'problem': '运行器事件流无具名用例'}
+
+----------------------------------------------------------------------
+Ran 1 test in 0.349s
+
+FAILED (failures=1)

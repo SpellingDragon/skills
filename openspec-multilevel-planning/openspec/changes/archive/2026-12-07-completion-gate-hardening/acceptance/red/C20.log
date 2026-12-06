@@ -1,0 +1,24 @@
+test_run_claim_accepts_toolchain_path_prefix (tests.test_runner.TestRunner.test_run_claim_accepts_toolchain_path_prefix) ... FAIL
+test_run_claim_ignores_forged_runner_in_prefixed_path (tests.test_runner.TestRunner.test_run_claim_ignores_forged_runner_in_prefixed_path) ... FAIL
+test_run_claim_declares_test_in_second_module (tests.test_runner.TestRunner.test_run_claim_declares_test_in_second_module) ... ok
+
+======================================================================
+FAIL: test_run_claim_accepts_toolchain_path_prefix (tests.test_runner.TestRunner.test_run_claim_accepts_toolchain_path_prefix)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 83, in test_run_claim_accepts_toolchain_path_prefix
+    self.assertIsNone(verdict["problem"], verdict)
+AssertionError: '命令语法不支持（PATH 赋值整条拒绝）' is not None : {'rc': None, 'passed': 0, 'failed': 0, 'declared': False, 'problem': '命令语法不支持（PATH 赋值整条拒绝）'}
+
+======================================================================
+FAIL: test_run_claim_ignores_forged_runner_in_prefixed_path (tests.test_runner.TestRunner.test_run_claim_ignores_forged_runner_in_prefixed_path)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_runner.py", line 103, in test_run_claim_ignores_forged_runner_in_prefixed_path
+    self.assertIsNone(verdict["problem"], verdict)
+AssertionError: '命令语法不支持（PATH 赋值整条拒绝）' is not None : {'rc': None, 'passed': 0, 'failed': 0, 'declared': False, 'problem': '命令语法不支持（PATH 赋值整条拒绝）'}
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.396s
+
+FAILED (failures=2)

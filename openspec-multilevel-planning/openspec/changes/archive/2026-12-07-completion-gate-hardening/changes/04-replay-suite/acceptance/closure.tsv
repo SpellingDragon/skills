@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+04.1	scripts/runner.py	run_claim	test_replay_accepts_real_command_shapes	test_replay_bypasses_forged_runner_shape	只读归档与脚本，不写文件	无驻留状态	重跑结果相同	test_replay_accepts_archived_unittest_commands	

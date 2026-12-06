@@ -14,7 +14,8 @@ F 行与两位域号行不是叶形行。逐叶行五判，任一不过判红：
      仓库根下不存在时依 CLOSURE_EXTRA_ROOTS（os.pathsep 分隔的绝对目录，与 closure 门同款口径）
      依次在扩展根下解析，命中即用命中文件继续上面两项判定。
   5. 验证命令经 runner.split_chain 切段后须有非 cd 的测试运行器段；切段不支持或只有
-     非运行器段即按空转判红，命令本身不执行。
+     非运行器段即按空转判红，命令本身不执行。叶行显式标「验证（非测试）：」者不在此判
+     （与 leaf.py 同认一个分类）。
 无叶形行时只报一行「无叶行」。判决一律经 verdict.py 的 fail 与 ok，带显式规则号
 「anchors:<短名>」并入 rules.tsv；任一 FAIL 落 exit 1，用法错误 exit 2。
 """
@@ -24,7 +25,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from leaf import LEAF, command_of  # noqa: E402
+from leaf import LEAF, command_of, is_non_test  # noqa: E402
 from runner import kind_of, split_chain  # noqa: E402
 from verdict import fail, ok  # noqa: E402
 
@@ -118,12 +119,12 @@ def judge_runner(lines, tag, command):
 
 
 def judge_leaf(lines, tag, rest, repo):
-    """单个叶行：五判逐条落判决，返回 FAIL 数。"""
+    """单个叶行：五判逐条落判决，返回 FAIL 数。非测试分类叶行跳过第五判。"""
     bad = 0
     command = command_of(rest)
     if not command:
         bad += fail(lines, f"anchors:{tag} 验证命令为空", "anchors:验证命令为空")
-    else:
+    elif not is_non_test(rest):
         bad += judge_runner(lines, tag, command)
     # 正负锚各一条规则号，故不按标签循环取值：规则号须是字面量，元门才取得到
     positives = values(rest, "正锚")

@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+02.1	scripts/runner.py	run_claim	test_run_claim_accepts_toolchain_path_prefix	test_run_claim_ignores_forged_runner_in_prefixed_path	只在临时目录存运行器输出，跑完即删	无驻留状态	重跑结果相同	test_run_claim_declares_test_in_second_module	

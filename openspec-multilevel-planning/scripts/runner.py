@@ -8,9 +8,13 @@
   rc / passed / failed  运行器进程退出码；与 test 匹配的通过、失败事件数
   declared              test 是否在测试文件中声明
   problem               非空即不可判：命令语法不支持、无运行器、事件流不可解析、测试文件不可解析
+批量事件（供完成门调用）: run_all(command, cwd) -> dict
+  rc                    整条命令的退出码
+  events                全部具名事件 (名字, 是否通过, 是否声明)；事件为空照实返回
+  problem               非空即不可核：命令语法不支持、无测试运行器进程、运行器不在原始 PATH
 命令语法：接受 cd、环境变量前缀与未加引号的 ;、&&、||、| 与简单重定向（2>&1、2>file、
 >file、<file）；引号内的字符不参与切分；命令替换不支持。
-命令段内的 PATH 只接受追加形式（PATH=$PATH:...）；前置形式整条命令不执行。
+命令段内的 PATH 赋值（前置 ...:$PATH 与追加 $PATH:...）只作子进程环境交给 shell。
 运行器按调用时进程的 PATH 解析为绝对路径；承载运行器的元素替换为转发器调用——转发器
 以绝对路径执行真实运行器，把标准输出与标准错误分别存盘再原样重放，最后以运行器退出码
 退出。整条命令仍交 shell 执行，故 ;、&&、||、| 的短路与退出码语义、重定向与下游进程
@@ -233,21 +237,6 @@ def kind_of(argv):
     return None, body
 
 
-def unquote(value):
-    """去掉值两侧成对的引号。"""
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        return value[1:-1]
-    return value
-
-
-def path_assignment(argv):
-    """段内 PATH 赋值去引号后的值；没有 PATH 赋值返回 None。"""
-    for token in argv:
-        if token.startswith("PATH="):
-            return unquote(token[len("PATH="):])
-    return None
-
-
 def staged_output(path):
     """转发器存下的原始输出；文件缺失按空串。"""
     try:
@@ -285,12 +274,9 @@ def run_chain(command, cwd):
         if not argv:
             return None, COMMAND_TIP
         chain.append((text, argv))
-    # 运行器身份只看调用时的进程 PATH：命令里前置 PATH 会换掉被解析的可执行文件
+    # 运行器身份只看调用时的进程 PATH：命令里前置 PATH 只作子进程环境，
+    # 承载运行器的元素换成以绝对路径执行真实运行器的转发器，前置的同名假运行器不会被执行
     path = os.environ.get("PATH", "")
-    for _, argv in chain:
-        value = path_assignment(argv)
-        if value is not None and not value.startswith("$PATH"):
-            return None, "命令前置 PATH，运行器身份不可信"
     workspace = tempfile.mkdtemp(prefix="runner-")
     try:
         with open(os.path.join(workspace, "relay.py"), "w", encoding="utf-8") as handle:
@@ -630,6 +616,40 @@ def pytest_declared(argv, cwd, test):
     return False
 
 
+def unittest_names(argv, cwd):
+    """命令点名的全部目标模块里声明的名字；全部目标都不可解析返回 None。"""
+    targets = [token for token in argv[3:] if not token.startswith("-")]
+    names, resolved = set(), False
+    for target in targets:
+        parts = target.split(".")
+        path, size = None, 0
+        for at in range(len(parts), 0, -1):
+            candidate = os.path.join(cwd, *parts[:at]) + ".py"
+            if os.path.isfile(candidate):
+                path, size = candidate, at
+                break
+        if path is None:
+            continue
+        try:
+            with open(path, encoding="utf-8") as handle:
+                tree = ast.parse(handle.read())
+        except SyntaxError:
+            continue
+        resolved = True
+        names.add(".".join(parts[:size]))
+        module = os.path.relpath(path, cwd)[:-3].replace(os.sep, ".")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                names.add(node.name)
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name.startswith("test_"):
+                        names.add(f"{module}.{node.name}.{item.name}")
+            elif isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                names.add(node.name)
+                names.add(f"{module}.{node.name}")
+    return names if resolved else None
+
+
 def declared(kind, argv, cwd, test):
     if kind == "cargo":
         return cargo_declared(argv, cwd, test)
@@ -641,35 +661,8 @@ def declared(kind, argv, cwd, test):
         return go_declared(argv, cwd, test)
     if kind != "unittest":
         return None
-    targets = [token for token in argv[3:] if not token.startswith("-")]
-    if not targets:
-        return None
-    parts = targets[0].split(".")
-    path = None
-    for size in range(len(parts), 0, -1):
-        candidate = os.path.join(cwd, *parts[:size]) + ".py"
-        if os.path.isfile(candidate):
-            path = candidate
-            break
-    if path is None:
-        return None
-    try:
-        with open(path, encoding="utf-8") as handle:
-            tree = ast.parse(handle.read())
-    except SyntaxError:
-        return None
-    names = set()
-    module = os.path.relpath(path, cwd)[:-3].replace(os.sep, ".")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef):
-            names.add(node.name)
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name.startswith("test_"):
-                    names.add(f"{module}.{node.name}.{item.name}")
-        elif isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
-            names.add(node.name)
-            names.add(f"{module}.{node.name}")
-    return test in names or test == ".".join(parts[:size])
+    names = unittest_names(argv, cwd)
+    return None if names is None else test in names
 
 
 def matches(event_id, test):
@@ -711,4 +704,24 @@ def run_claim(command, test, cwd):
         result["problem"] = "测试文件不可解析，无法核对声明" + (f"：{tip}" if tip else "")
         return result
     result["declared"] = any(flag is True for flag in flags)
+    return result
+
+
+def run_all(command, cwd):
+    """批量事件：与 run_claim 同一执行与转发器，返回全部具名事件及其声明状态。
+
+    problem 只表不可核（命令语法不支持、无测试运行器进程、运行器不在原始 PATH）；
+    事件为空照实返回，不折算为问题。事件与 run_claim 的计数口径一致：ignored 之类
+    不计入的具名行不在此列；事件对应模块全部不可解析时，其声明状态为 None（不可核）。
+    """
+    result = {"rc": None, "events": [], "problem": None}
+    seen, problem = run_chain(command, cwd)
+    if problem:
+        result["problem"] = problem
+        return result
+    runs, rc, cwd_now = seen
+    result["rc"] = rc
+    result["events"] = [(name, ok, declared(kind, argv, cwd_now, name))
+                        for kind, argv, out in runs
+                        for name, ok, counted in case_events(kind, out) if counted]
     return result

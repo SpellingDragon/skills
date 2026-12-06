@@ -488,7 +488,7 @@ selftest_leaf(){ local t bad=0 L
   dom="$ch/changes/01-dom"
   mkdir -p "$dom" "$t/repo"
   printf 'marker\n' > "$t/repo/marker.txt"
-  printf '%s\n' '- [ ] 1.1 写 X —— 验证：test -f marker.txt' '- [ ] 1.2 坏 Y —— 验证：test -f absent.txt' '- [ ] 1.2a 后缀叶 —— 验证：test -f marker.txt' '- [x] 1.3 手勾 Z —— 验证：test -f marker.txt' > "$dom/tasks.md"
+  printf '%s\n' '- [ ] 1.1 写 X —— 验证（非测试）：test -f marker.txt' '- [ ] 1.2 坏 Y —— 验证（非测试）：test -f absent.txt' '- [ ] 1.2a 后缀叶 —— 验证（非测试）：test -f marker.txt' '- [x] 1.3 手勾 Z —— 验证（非测试）：test -f marker.txt' > "$dom/tasks.md"
   if python3 "$L" done "$dom" 1.2 --cwd "$t/repo" > "$t/n.log" 2>&1; then echo "FAIL selftest:leaf 红叶被勾"; bad=$((bad + 1)); else echo "PASS selftest:leaf 红叶不勾"; fi
   grep -q '^- \[ \] 1.2 ' "$dom/tasks.md" && echo "PASS selftest:leaf 红叶行未改" || { echo "FAIL selftest:leaf 红叶行被改写"; bad=$((bad + 1)); }
   awk -F'\t' '$3=="1.2"&&$6=="1"' "$ch/acceptance/ledger.tsv" | grep -q . && echo "PASS selftest:leaf 红叶留 exit 1 凭据" || { echo "FAIL selftest:leaf 红叶凭据缺失"; bad=$((bad + 1)); }
@@ -577,7 +577,7 @@ verifier: subagent-double（独立，≠实施者，只读）
 scope: files A/B
 inputs: design/specs/claims.tsv
 not-given: 上轮报告与 Ω 假设均未提供
-envelope: acceptance/verification/envelope-1.md
+envelope: acceptance/verification/envelope-1.md sha256=93e76735ef1e1572887f8604cc15e2d5a9bcc57a8d2c13938ba0b76b84b3772f
 commands:
 - npx vitest run x -t y → exit 1
 - validate.sh claims vdemo s5 → exit 0
@@ -615,7 +615,7 @@ verdict: 放行'
   replace_once "$vc/acceptance/verification/envelope-1.md" '- b：覆盖矩阵逐项有 exit' ''
   if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify7.log" 2>&1; then echo "FAIL selftest:verify不变量无凭据未拦"; cat "$t/verify7.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:verify不变量无凭据"; fi
   printf '%s\n' "$envelope_good" > "$vc/acceptance/verification/envelope-1.md"
-  printf 'verdict: 放行\nconvergence: envelope-covered=yes;prior-root-causes=closed;frontier=empty;observations=disposed\nobservations: 无\nfrontier: 空\nenvelope: acceptance/verification/envelope-1.md\nnot-given: 上轮报告\ninputs: design\nscope: files A/B\ncommands:\n- npx vitest run x -t y → exit 1\nverifier: subagent-double（独立，≠实施者，只读）\n' > "$vr"
+  printf 'verdict: 放行\nconvergence: envelope-covered=yes;prior-root-causes=closed;frontier=empty;observations=disposed\nobservations: 无\nfrontier: 空\nenvelope: acceptance/verification/envelope-1.md sha256=93e76735ef1e1572887f8604cc15e2d5a9bcc57a8d2c13938ba0b76b84b3772f\nnot-given: 上轮报告\ninputs: design\nscope: files A/B\ncommands:\n- npx vitest run x -t y → exit 1\nverifier: subagent-double（独立，≠实施者，只读）\n' > "$vr"
   if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify8.log" 2>&1; then echo "PASS selftest:verify字段乱序"; else echo "FAIL selftest:verify字段乱序被拦"; cat "$t/verify8.log"; st_bad=$((st_bad + 1)); fi
   printf '%s\n' "$verify_good" > "$vr"
   replace_once "$vr" 'observations: 无' 'observations: <观察项>'

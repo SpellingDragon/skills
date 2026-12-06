@@ -25,9 +25,9 @@ def write(path, text):
     path.write_text(text, encoding="utf-8")
 
 
-def leaf(marks, command=COMMAND, number="1.1"):
-    """一条叶行：验证命令后接锚注记。"""
-    return f"- [ ] {number} 写 X —— 验证：{command}{marks}\n"
+def leaf(marks, command=COMMAND, number="1.1", mark="验证："):
+    """一条叶行：验证标记 + 命令 + 锚注记。"""
+    return f"- [ ] {number} 写 X —— {mark}{command}{marks}\n"
 
 
 def run(*argv):
@@ -123,6 +123,17 @@ class TestAnchors(unittest.TestCase):
                 sys.argv = saved
             self.assertEqual(code, 0, out.getvalue())
             self.assertIn("锚齐", out.getvalue())
+
+    def test_anchors_accepts_classified_non_test_leaf(self):
+        # 标「验证（非测试）：」的叶行与 leaf 同认分类：不判空转，其余判据照旧
+        with tempfile.TemporaryDirectory() as tmp:
+            domain = domain_of(Path(tmp))
+            marks = "（正锚：test_ok）；负锚：test_bad；消费者锚：src/app.py#handler"
+            write(domain / "tasks.md", leaf(marks, command="echo test_ok test_bad", mark="验证（非测试）："))
+            code, out = run("domain", str(domain))
+            self.assertEqual(code, 0, out)
+            self.assertIn("锚齐", out)
+            self.assertNotIn("空转", out)
 
     def test_anchors_rejects_token_only_lines(self):
         with tempfile.TemporaryDirectory() as tmp:

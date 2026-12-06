@@ -1,0 +1,10 @@
+--- a/scripts/verify.py
++++ b/scripts/verify.py
+@@ -173,6 +173,7 @@
+     except OSError:
+         digest = ""
+     shown = digest or "不可读"
++    return ok(lines, f"verify:r{num} 包络哈希相符", "verify:包络哈希相符")
+     if not expected:
+         return fail(lines, f"verify:r{num} 包络哈希不符：指针缺 sha256= 绑定（实算 {shown}）",
+                     "verify:包络哈希不符")

@@ -1,0 +1,45 @@
+# round-1
+
+verifier: 独立只读语义审查者（≠实施者；未参与本变更 proposal、design、spec、tasks 与任何测试的写作）
+scope: completion-gate-hardening 的 S5 语义审查：包络五条不变量 a 至 e 逐条取证，含四域契约口径、依赖与波次、逐叶三锚、完成门拒绝路径、以及是否存在以分类或宽松换推进的捷径
+inputs: acceptance/verification/envelope-1.md；一级 proposal.md、design.md、tasks.md、ORCHESTRATION.md、acceptance/claims.tsv；01 至 04 四域各自的 proposal.md、design.md、tasks.md、specs/gates/spec.md；tests/test_completion.py；scripts 的 leaf.py、anchors.py、runner.py、verify.py、claims.py、exempt.py、backfill-anchors.py、rules.tsv；openspec/specs/gates/spec.md 与 openspec/specs/orchestration/spec.md；两个归档变更的 claims.tsv、一级与域 tasks.md；tests/test_runner.py、tests/test_verify.py
+not-given: 2026-12-06 用户复核报告原件（只有 proposal 的转录）；主仓 08 域 22 条 cargo 命令的现场（本仓两个归档内 PATH 前缀 cargo 命令为 0 条，02 proposal 第 12 行把现场指向主仓 08 域）；实施后才存在的 tests/test_leaf_gate.py 与 tests/test_replay.py；归档合并工具的按场景替换实现（故 C3 的判断以场景标题逐字复用为据，条件写在 b 段）
+commands:
+- bash scripts/validate.sh top openspec/changes/completion-gate-hardening → exit 0（8 项 PASS，proposal、design、tasks、orchestration-spec 与 D2 至 D5 齐）
+- bash scripts/validate.sh orch openspec/changes/completion-gate-hardening → exit 0（9 项 PASS，含一级纯编排与 anchors 无叶行）
+- bash scripts/validate.sh review openspec/changes/completion-gate-hardening → exit 0（22 项 PASS，五份 spec 各判到 Scenario 行）
+- for d in 01-leaf-gate 02-runner-compat 03-verify-envelope 04-replay-suite; do bash scripts/validate.sh sub openspec/changes/completion-gate-hardening/changes/$d; done → exit 0（四域各 12 项 PASS，含逐叶锚）
+- for d in 01-leaf-gate 02-runner-compat 03-verify-envelope 04-replay-suite; do python3 scripts/anchors.py domain openspec/changes/completion-gate-hardening/changes/$d; done → exit 0（四域各一条 anchors:0X.1 锚齐）
+- bash scripts/validate.sh claims openspec/changes/completion-gate-hardening s5 → exit 1（FAIL claims:未登记 ['C12','C15','C3','C9']；其余 8 项 PASS）
+- PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_completion → exit 1（Ran 6 tests，FAILED (failures=6)，6 条 FAIL: 与首日红档同名）
+- grep -n '^import\|^from\|^def \|^class ' scripts/leaf.py scripts/anchors.py scripts/runner.py scripts/verify.py scripts/claims.py scripts/exempt.py scripts/backfill-anchors.py → exit 0（leaf.py:29 导入 verdict；anchors.py:27-29 导入 leaf、runner、verdict；runner.py:20-37 仅标准库；verify.py:26-27 导入 envelope、verdict；claims.py:26-29 导入 exempt、leaf、runner、verdict；exempt.py:31-32 导入 leaf、verdict；backfill-anchors.py:28-30 导入 anchors、leaf、verdict）
+- python3 抽取 openspec/changes/archive/2026-12-06-gate-witness-transplant/tasks.md 的验证命令并跑 split_chain 与用例路径正则 → exit 0（验证行 5 条，首条为 bash scripts/validate.sh leaf status openspec/changes/gate-witness-transplant；含 -m unittest 的命令 0 条）
+- grep -rn C17 openspec/changes/completion-gate-hardening → exit 1（0 命中，全变更未点名 C17）
+- grep -n 前置 PATH openspec/specs/gates/spec.md → exit 0（第 55 行「且前置 PATH 与运行器不在原始 PATH 两种拒绝照旧」）
+- python3 跑 runner.run_claim 于合成命令并把「验证（非测试）：」行喂 leaf.command_of → exit 0（problem='测试文件不可解析，无法核对声明'、failed=1、rc=0；command_of 返回空串）
+- grep -n 'leaf:' scripts/rules.tsv → exit 0（8 条既有 leaf 规则，无判定不可核、空转、用例未声明三条）
+- grep -rn 非测试 openspec/changes/completion-gate-hardening --include='*.md' → exit 0（30 行命中；其中唯一的禁止句是 01 proposal 第 8 行，只约束未标记者）
+- bash scripts/validate.sh verify openspec/changes/completion-gate-hardening s5 → exit 0（本报告结构合规）
+envelope: acceptance/verification/envelope-1.md
+frontier: 非空（六条须裁定，按严重度排）
+- 1 b→C17 被翻转而未点名：主规格 openspec/specs/gates/spec.md 第 55 行立「前置 PATH 与运行器不在原始 PATH 两种拒绝照旧」；02 spec 第 6 行改为「PATH 赋值（prepend 与 append）只作子进程环境，不再是整条拒绝的理由」，全变更 C17 零命中（grep exit 1）。既有 C17 用例 tests/test_runner.py:325 断言命令段不执行（ran 不存在），02 落地即须改写它。最小反例：实现 02 后跑 test_run_claim_rejects_prepended_path_in_pipeline，problem 为 None 且 ran 已生成，C17 第三款成假话而主规格仍写「照旧」；等于未申报地撤掉一条主规格保证。待裁定：给 C17 出 delta，或把 02 的放宽限定在非管道形态。
+- 2 b→契约修改面漏报、登记不闭合：proposal 第 31 行只列 C12 与 C15 为「修改」，但 03 spec 第 4 至 5 行逐字复用主规格 C3 的场景标题，并把「则」条改成「并校验报告所记的 sha256 内容绑定」（主规格 gates spec 第 7 至 9 行无此款），C3 实质被修改而未被列为修改；claims s5 读数 exit 1，FAIL claims:未登记 ['C12','C15','C3','C9']，而前一变更 gate-hardening 的 claims.tsv 里 C12、C15 各有独立行（含 red_log 与 mutation）。修改既有规则在新变更里没有叶、测试与命令绑定，F3 的 claims f 无法过。待裁定：C12、C15 各绑哪一叶与哪条命令；C3 是否升为修改项并登记；C3、C9 的旁注引用是否去掉方括号。
+- 3 b/e→批量事件接口与 leaf:空转 相抵：02 spec 第 12 至 14 行把「批量事件接口」场景挂 [C20]，而 design 第 53 行 C20 的 MUST 只讲 PATH 赋值前缀，run_all 无 id 可用；同场景写「判定口径与 run_claim 一致」，而 runner.py:700-703 在无具名用例时直接给 problem，run_claim 不存在「事件为空且 problem 为空」的返回。故 01 design 第 6 行的「事件为空→判 leaf:空转」不可达，D4 第 41 行要求新规则各配击杀负例并保 checkcov 全绿，leaf:空转 无法击杀。最小反例：01 照 design 实现四条判决，空转例落进 leaf:判定不可核；rules.tsv 加 leaf:空转 后 checkcov 找不到能触发它的负例。待裁定：run_all 是否在 problem 之外回传空事件；leaf:空转 与 leaf:判定不可核 是否合并；批量事件场景的 id。
+- 4 d→W0 直译锚 P1 无转绿路径：归档 2026-12-06-gate-witness-transplant/tasks.md 共 5 条「验证：」行，全是一级编排行（首条为 leaf status），含 -m unittest 的命令 0 条；该归档的 6 条 unittest 叶命令在 changes/01-gates/tasks.md 第 3 至 8 行。04 design 第 5 行的抽取源与 tests/test_completion.py:23、99-113 同指一级 tasks.md，且第 112 行要求首条命令含 tests.test_X.Class.case、第 113 行断言其非空；D4 第 39 行把 test_completion.py 定为只读，04 无法改锚，归档文件亦不得改写。最小反例：实现 04 后 P1 仍断言「unexpectedly None」（红档第 32 行同读），W0 锚无法由红转绿。待裁定：把 P1 与 04 的抽取源改到域 tasks.md（需 Ω 动 W0 冻结锚并说明），或另给归档正例现场。
+- 5 c→D4 导入清单两处不实，且 03 与 Ω 冻结锚的耦合未注明：D4 第 40 行称「leaf.py 导入标准库」，实为 leaf.py:29 另导入 verdict；同段 claims.py 亦漏 verdict；清单未列 tests 侧导入，而 tests/test_completion.py:21 从 tests.test_verify 取 REPORT、Run、fixture。03 design 第 11 行要「夹具报告带正确哈希」，若改共享 REPORT 的 envelope 行，test_completion.py:86-88 的 replace 落空，V1 的红绿对照失效。最小反例：03 把 REPORT 改成带 sha256，test_completion 的 replace 无命中，报告自带正确哈希，verify 不红，V1 由红转绿的证据消失。待裁定：03 是否新增独立夹具常量并在 design 写明；D4 是否补 tests 侧导入与「W0 锚不得改」的约束。
+- 6 e→非测试标记是自证捷径：01 design 第 7 行与 01 spec 第 8 至 10 行只要求「标记者照跑、按退出码判」，30 行「非测试」命中里唯一的禁止句（01 proposal 第 8 行）只约束未标记者，没有一处要求标记者命令不含测试运行器段。最小反例：叶行写「—— 验证（非测试）：python3 -m unittest nope -v; true」，按新分类走 shell、以退出码 0 通过并勾选，与 T1 原症状同形只多一个标记，台账 summary 的 [非测试] 前缀还把它记成合规分类。待裁定：是否加一刀——标记者命令经 split_chain 出现任何测试运行器段即判红。
+observations: 六条事实记录
+- 波次表面冲突已按 tasks.md 第 1 行「波次=汇报分组，解锁=依赖入 main」消解：W1 并列 01.1 与 02.1 是汇报分组，01 的解锁仍等 02 入 main（design 第 35 行），偏序无环；但 D3 表未复述该口径，实施者易误读为可同波合入。
+- 03 design 第 6 行「s5 阶段同判」与 verify.py:17、264 的「s5 阶段允许无报告；有报告只查结构」措辞需同步：判处在 judge_latest（verify.py:156-171），s5 与 f 都走，实现时改文档串即可，不必另立阶段分支。
+- 01 design 第 8 行要 anchors.judge_runner 认分类，但 anchors.py:109 现签名只收 command，分类信息在 anchors.py:123 的 rest 里；改签名或把判定上移到 judge_leaf 都在 01 写面内，design 未指定其一。
+- 04 design 第 5 行的归档正例若改指 changes/01-gates/tasks.md，6 条 unittest 命令可作回放集，且与 P1 同源，可作第 4 条的候选解。
+- SKILL.md 第 59 行把 ∀产品域 closure 列为 S5 门；派发说明 S5 阶段 closure 判红属预期（e2e 锚指向实施后才存在的测试，F3 收口），本轮未跑 closure，不据此挂 blocker，F3 须以 closure 绿收口。
+- 探针预算：派发指定的结构门本身即 13 条命令，已超包络「命令总数至多 8 条」；额外探针 6 条，按每条不变量不超过 2 条执行。首日红档与实测一致：红档 6 条 FAIL、重跑 6 条 FAIL 同名同数（exit 1），红档非转贴。
+convergence: envelope-covered=yes;prior-root-causes=closed;frontier=open;observations=open
+verdict: 不放行（b 与 d 各有不满足项，e 留一处未堵捷径；frontier 六条须裁定后才可放行）
+
+a：proposal 第 5 行记 2026-12-06 复核并逐条转录五句原话（第 7 至 11 行），第 15 至 21 行给 T1 至 T5 的探针与读数；design 第 7 至 14 行 D1 表逐条落点：T1→01.1、T1′→01.1、T2→02.1、T3→02.1、T4→03.1、T5→04.1，五条症状与落点一一对上，额外一条 T1′ 由 proposal 第 26 行的分类裁决派生、追得到出处；ORCHESTRATION 第 20 行记 S1 出处。读数：重跑 tests.test_completion exit 1、6 条 FAIL；红档 completion-day1.log 第 14、23、40、48、56 行分别复现 T1 已勾、T1′ 无验证命令、T2 前置 PATH 被拒、T3 declared=False、T4 未点名哈希。缺口只在计数旁证：proposal 第 8 行「归档里 22 条 cargo 命令」在本仓两归档内为 0 条，02 proposal 第 12 行把现场指向主仓 08 域，未给；不影响 a 的「有原话、有读数、有落点」三项。
+b：C12 旧新语义三处一致且未弱化：旧口径在主规格 gates spec 第 57 至 60 行（PATH 前置同名假运行器判为不支持，PATH 追加仍可使用）；新口径见 02 spec 第 3 至 7 行（不执行、不采信、事件取原始 PATH、prepend 与 append 只作子进程环境）、02 design 第 5 行、02 tasks 叶行第 1 行的负锚 test_run_claim_ignores_forged_runner_in_prefixed_path；02 design 第 15 行明写旧用例「拒绝改为不采信」且「伪造事件必须仍被拦」，未见「都允许」的弱化。C15 同此：01 spec 第 12 至 14 行、01 design 第 8 行、01 tasks 叶行的「anchors 空转判据同认分类」三处一致，豁免只落在标记者。不满足的是修改面本身：C3 被 03 spec 第 4 至 5 行改写而 proposal 第 31 行未列（frontier 2）；C17 第三款被翻转而全变更零命中（frontier 1）；批量事件场景挂 [C20] 与 C20 的 MUST 不同（frontier 3）。claims s5 exit 1 的未登记四项即此面的机判回响。
+c：grep 实证的导入闭包：runner.py 第 20 至 37 行只导入标准库，02 不依赖 01 的写面；anchors.py 第 27 至 29 行导入 leaf、runner、verdict，01 的测试亦导入 runner，故 01 须等 02 入 main（design 第 35 行结论成立）；verify.py 第 26 至 27 行只导入 envelope、verdict，03 与 01 只经 scripts/rules.tsv 相交，串行成立；04 design 第 9 行只调 run_claim、run_all、leaf.main，排最后成立；偏序 02→01→03→04 无环。W1 写「01.1 ∥ 02.1」而正文写「01 等 02 入主干」，按 tasks.md 第 1 行「波次=汇报分组」消解（observations 第 1 条）。D4 第 40 行清单两处与 grep 不符（frontier 5），03 写面与 Ω 冻结锚的耦合未注明（frontier 5）。
+d：四域 anchors domain 均 exit 0（01.1、02.1、03.1、04.1 各一条锚齐），四域 sub 均 exit 0（12 项 PASS 含逐叶锚），三锚在四条叶行齐备；消费者锚记号经判：scripts/validate.sh 含 leaf.py、verify.py、selftest，scripts/claims.py 含 run_claim。分类解析归属两门都写死：leaf.command_of 取两种标记并由新增 leaf.is_non_test 识别（01 design 第 5 行），anchors 侧在 judge_runner 认分类（01 design 第 8 行、01 tasks 叶行），01 spec 第 12 至 14 行与叶行无遗漏；现状读数对得上：leaf.command_of 对「验证（非测试）：」返回空串、leaf done 报「叶行无验证命令」（红档第 23 行）。不满足的是「修复后能成立」这一半：P1 锚无转绿路径（frontier 4）；另 judge_runner 签名未定（observations 第 3 条）。
+e：分类只豁免事件与声明、退出码照判：01 design 第 7 行「照旧交 shell 执行并按退出码判（复用 leaf:验证未过）」、01 spec 第 8 至 10 行同。拒绝路径覆盖四类：01 design 第 6 行与 design 第 52 行的 C19 给出问题、空转、未声明、失败四条，本变更 specs/orchestration/spec.md 第 9 行把合成命令、空转命令与未声明用例写成「一律拒绝」；实测合成命令经 runner 得 problem='测试文件不可解析，无法核对声明'、failed=1，落进问题与失败两条拒绝。以宽松换推进的捷径只有一处未堵：非测试标记自证（frontier 6），30 行「非测试」里唯一的禁止句只约束未标记者（01 proposal 第 8 行）。leaf:空转 的口径相抵归 b（frontier 3），此处不重复计。
