@@ -1,0 +1,27 @@
+test_run_claim_accepts_real_unittest (tests.test_runner.TestRunner.test_run_claim_accepts_real_unittest) ... ok
+test_run_claim_rejects_forged_counts (tests.test_runner.TestRunner.test_run_claim_rejects_forged_counts) ... FAIL
+test_run_claim_rejects_undeclared_test (tests.test_runner.TestRunner.test_run_claim_rejects_undeclared_test) ... ok
+
+======================================================================
+FAIL: test_run_claim_rejects_forged_counts (tests.test_runner.TestRunner.test_run_claim_rejects_forged_counts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_runner.py", line 57, in test_run_claim_rejects_forged_counts
+    self.assertEqual((verdict["passed"], verdict["failed"]), (0, 0))
+AssertionError: Tuples differ: (1, 0) != (0, 0)
+
+First differing element 0:
+1
+0
+
+- (1, 0)
+?  ^
+
++ (0, 0)
+?  ^
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.886s
+
+FAILED (failures=1)

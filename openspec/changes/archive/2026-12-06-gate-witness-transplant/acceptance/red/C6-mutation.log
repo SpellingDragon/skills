@@ -1,0 +1,18 @@
+test_constants_accepts_single_definition (tests.test_constants.TestConstants.test_constants_accepts_single_definition) ... ok
+test_constants_rejects_duplicate_definition (tests.test_constants.TestConstants.test_constants_rejects_duplicate_definition) ... ok
+test_constants_rejects_literal_outside_definition (tests.test_constants.TestConstants.test_constants_rejects_literal_outside_definition) ... FAIL
+
+======================================================================
+FAIL: test_constants_rejects_literal_outside_definition (tests.test_constants.TestConstants.test_constants_rejects_literal_outside_definition)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_constants.py", line 63, in test_constants_rejects_literal_outside_definition
+    self.assertNotEqual(code, 0, "字面值在定义点以外出现未判红：\n" + out)
+AssertionError: 0 == 0 : 字面值在定义点以外出现未判红：
+PASS constants:[K1] 唯一定义
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.004s
+
+FAILED (failures=1)

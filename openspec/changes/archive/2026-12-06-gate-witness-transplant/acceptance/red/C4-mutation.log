@@ -1,0 +1,17 @@
+test_checkcov_clean_run_passes (tests.test_checkcov.TestCheckcov.test_checkcov_clean_run_passes) ... ok
+test_checkcov_kills_degraded_rule (tests.test_checkcov.TestCheckcov.test_checkcov_kills_degraded_rule) ... FAIL
+test_checkcov_flags_unregistered_rule (tests.test_checkcov.TestCheckcov.test_checkcov_flags_unregistered_rule) ... ok
+
+======================================================================
+FAIL: test_checkcov_kills_degraded_rule (tests.test_checkcov.TestCheckcov.test_checkcov_kills_degraded_rule)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_checkcov.py", line 63, in test_checkcov_kills_degraded_rule
+    self.assertNotEqual(code, 0, out)
+AssertionError: 0 == 0 : PASS checkcov:降级未被测出 降级被测出
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.004s
+
+FAILED (failures=1)

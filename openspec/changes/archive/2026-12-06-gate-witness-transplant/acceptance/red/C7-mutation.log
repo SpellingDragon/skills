@@ -1,0 +1,37 @@
+test_anchors_accepts_complete_leaf (tests.test_anchors.TestAnchors.test_anchors_accepts_complete_leaf) ... ok
+test_anchors_rejects_token_only_lines (tests.test_anchors.TestAnchors.test_anchors_rejects_token_only_lines) ... FAIL
+test_anchors_rejects_empty_verification_command (tests.test_anchors.TestAnchors.test_anchors_rejects_empty_verification_command) ... FAIL
+test_anchors_rejects_leaf_row_in_top_tasks (tests.test_anchors.TestAnchors.test_anchors_rejects_leaf_row_in_top_tasks) ... ok
+test_anchors_rejects_unresolved_consumer_anchor (tests.test_anchors.TestAnchors.test_anchors_rejects_unresolved_consumer_anchor) ... FAIL
+
+======================================================================
+FAIL: test_anchors_rejects_token_only_lines (tests.test_anchors.TestAnchors.test_anchors_rejects_token_only_lines)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_anchors.py", line 72, in test_anchors_rejects_token_only_lines
+    self.assertNotEqual(code, 0, out)
+AssertionError: 0 == 0 : PASS anchors:1.1 锚齐
+
+
+======================================================================
+FAIL: test_anchors_rejects_empty_verification_command (tests.test_anchors.TestAnchors.test_anchors_rejects_empty_verification_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_anchors.py", line 82, in test_anchors_rejects_empty_verification_command
+    self.assertNotEqual(code, 0, out)
+AssertionError: 0 == 0 : PASS anchors:1.1 锚齐
+
+
+======================================================================
+FAIL: test_anchors_rejects_unresolved_consumer_anchor (tests.test_anchors.TestAnchors.test_anchors_rejects_unresolved_consumer_anchor)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_anchors.py", line 106, in test_anchors_rejects_unresolved_consumer_anchor
+    self.assertNotEqual(code, 0, out)
+AssertionError: 0 == 0 : PASS anchors:1.1 锚齐
+
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.014s
+
+FAILED (failures=3)

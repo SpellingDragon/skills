@@ -1,0 +1,71 @@
+# 接线回归的退化实验（2026-12-06，r6 文档面复审观察的处置）
+
+观察：一致性判定（claims.py 里核对“命令与叶一致”的一段）只有“相等放行”与“前加内容判红”两侧有回归测试，“后加内容”与“叶行无验证命令”两侧未钉。
+处置：tests/test_wiring.py 补两条用例；原树上六条全绿（python3 -m unittest tests.test_wiring -v，exit 0）。
+方法：把 scripts 与 tests 复制到 /tmp 的两棵树，各施加一种退化实现后跑同一命令；替换点在复制树的 claims.py 上断言恰命中一处，仓库文件未动。
+  M1 逐字相等改为前缀比较：elif verify != row["command"].strip(): 改为 elif not row["command"].strip().startswith(verify):
+  M2 空命令沿用登记命令：在 if not verify: 之前插入 verify = verify or row["command"].strip()
+读数：M1 exit 1，只杀“后加内容”一条，含“前加内容”旧用例在内其余五条仍绿；M2 exit 1，只杀“叶行无验证命令”一条。
+以下为两棵树的原样输出。
+
+## M1
+test_claims_accepts_leaf_command_with_inline_anchors (tests.test_wiring.TestWiring.test_claims_accepts_leaf_command_with_inline_anchors) ... ok
+test_claims_accepts_pending_row_with_valid_exemption (tests.test_wiring.TestWiring.test_claims_accepts_pending_row_with_valid_exemption) ... ok
+test_claims_rejects_command_merely_containing_leaf_command (tests.test_wiring.TestWiring.test_claims_rejects_command_merely_containing_leaf_command) ... ok
+test_claims_rejects_command_with_content_after_leaf_command (tests.test_wiring.TestWiring.test_claims_rejects_command_with_content_after_leaf_command) ... FAIL
+test_claims_rejects_leaf_row_without_verify_command (tests.test_wiring.TestWiring.test_claims_rejects_leaf_row_without_verify_command) ... ok
+test_claims_rejects_pending_row_with_expired_exemption (tests.test_wiring.TestWiring.test_claims_rejects_pending_row_with_expired_exemption) ... ok
+
+======================================================================
+FAIL: test_claims_rejects_command_with_content_after_leaf_command (tests.test_wiring.TestWiring.test_claims_rejects_command_with_content_after_leaf_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/gwt-mut.pvpftt1k/tests/test_wiring.py", line 60, in test_claims_rejects_command_with_content_after_leaf_command
+    self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+AssertionError: 0 == 0 : PASS claims:表头
+PASS claims:id唯一
+PASS claims:登记覆盖
+PASS claims:无悬空id
+PASS claims:C1 命令与叶一致
+PASS claims:C1 非空转
+PASS claims:C1 用例在测试文件中声明
+PASS claims:C1 绿
+PASS claims:C1 红日志在档
+PASS claims:C1 变异击杀 (failed=1)
+
+
+----------------------------------------------------------------------
+Ran 6 tests in 6.661s
+
+FAILED (failures=1)
+
+## M2
+test_claims_accepts_leaf_command_with_inline_anchors (tests.test_wiring.TestWiring.test_claims_accepts_leaf_command_with_inline_anchors) ... ok
+test_claims_accepts_pending_row_with_valid_exemption (tests.test_wiring.TestWiring.test_claims_accepts_pending_row_with_valid_exemption) ... ok
+test_claims_rejects_command_merely_containing_leaf_command (tests.test_wiring.TestWiring.test_claims_rejects_command_merely_containing_leaf_command) ... ok
+test_claims_rejects_command_with_content_after_leaf_command (tests.test_wiring.TestWiring.test_claims_rejects_command_with_content_after_leaf_command) ... ok
+test_claims_rejects_leaf_row_without_verify_command (tests.test_wiring.TestWiring.test_claims_rejects_leaf_row_without_verify_command) ... FAIL
+test_claims_rejects_pending_row_with_expired_exemption (tests.test_wiring.TestWiring.test_claims_rejects_pending_row_with_expired_exemption) ... ok
+
+======================================================================
+FAIL: test_claims_rejects_leaf_row_without_verify_command (tests.test_wiring.TestWiring.test_claims_rejects_leaf_row_without_verify_command)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/gwt-mut.oqb2355v/tests/test_wiring.py", line 66, in test_claims_rejects_leaf_row_without_verify_command
+    self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+AssertionError: 0 == 0 : PASS claims:表头
+PASS claims:id唯一
+PASS claims:登记覆盖
+PASS claims:无悬空id
+PASS claims:C1 命令与叶一致
+PASS claims:C1 非空转
+PASS claims:C1 用例在测试文件中声明
+PASS claims:C1 绿
+PASS claims:C1 红日志在档
+PASS claims:C1 变异击杀 (failed=1)
+
+
+----------------------------------------------------------------------
+Ran 6 tests in 6.345s
+
+FAILED (failures=1)

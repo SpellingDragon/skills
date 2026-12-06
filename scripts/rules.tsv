@@ -1,0 +1,4 @@
+rule_id	module	negative_test
+# module 相对表所在目录（scripts）；negative_test 形如 tests.test_x.TestX.test_y
+降级未被测出	checkcov.py	tests.test_checkcov.TestCheckcov.test_checkcov_kills_degraded_rule
+判决未登记	checkcov.py	tests.test_checkcov.TestCheckcov.test_checkcov_flags_unregistered_rule

@@ -1,0 +1,6 @@
+test_s1_claims_rejects_zero_assertion_evidence (tests.test_symptom.TestSymptomAnchors.test_s1_claims_rejects_zero_assertion_evidence) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.113s
+
+OK

@@ -1,0 +1,12 @@
+--- a/scripts/runner.py
++++ b/scripts/runner.py
+@@ -114,7 +114,8 @@
+         if proc.returncode != 0:
+             break
+     if seen is None:
+-        return None, "命令无测试运行器进程"
++        whole = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True)
++        return ("unittest", [], whole.returncode, whole.stdout + whole.stderr, cwd), None
+     return (seen[0], seen[1], seen[2], seen[3], cwd_now), None
+ 
+ 

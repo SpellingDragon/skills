@@ -68,18 +68,20 @@ M' 调度循环 → [apply §九](apply-orchestration.md) ✗R28 ｜ M'' 放行�
 
 □ ⚙exit0 = 卫条件唯一判据 □ 机器可拦项→⚙ ；语义偏差→S5 人审∨M'' 审
 
-□ 工具边界 ≔ ⚙ 只判结构/字面在场（`sub` 传**域目录**，顶层走 `review`；α 三锚项只查字面，锚质量归 S5 c10；`closure` 只判声明、引用与证据项在场，post_* 三态条件充分性归 S5 c13/M''/独立审计）——⊘ 以 ⚙绿 宣称语义正确
+□ 工具边界 ≔ ⚙ 只判结构/字面在场（`sub` 传**域目录**，顶层走 `review`；逐叶锚由 ⚙anchors 判形（命令非空、三锚同行、正负锚名进命令、消费者锚 路径#记号 可解析），锚的语义质量仍归 S5 c10；`closure` 只判声明、引用与证据项在场，post_* 三态条件充分性归 S5 c13/M''/独立审计）——⊘ 以 ⚙绿 宣称语义正确
 □ 语义偏移（保证强度漂移，如「有界」滑成无条件保证）≡ 条件语义问题，检测分四层：①锚作法院（正常绿锚＋故障可破锚成对钉死语义，措辞越界即与锚矛盾）②承诺登记表＋引用闭合（每条性质 id/claim/condition/anchors，canonical 家唯一，他处只引用）③强度词扫描器＝发现清单（warn-only，词表可绕过 ⊘ 当门）④条件充分性归 S5 c11 与 M'' 人审，永不宣布风险消除
 □ 审核收敛 ✗R41 ≔ 每轮派发前冻结审核包络{待验声明，T，不变量，排除，探针预算，收敛判据}；blocker 入 frontier，包络外观察入 observations，同根因变体合并；放行须包络全覆盖+frontier 空+根因关闭+观察处置（[apply §十一](apply-orchestration.md)）
-□ 常见结构 FAIL（已拦项自查）：验证并入 `- [ ]` 行内（缩进续行=红）｜ORCHESTRATION 用「一、结论/二、编排四问/三、明细/四、台账」字面｜域 proposal 四要素含「接口面」｜三锚字面（正锚/负锚/消费者锚）冻结｜已勾叶无台账凭据（台账存在时）
+□ 常见结构 FAIL（已拦项自查）：验证并入 `- [ ]` 行内（缩进续行=红）｜ORCHESTRATION 用「一、结论/二、编排四问/三、明细/四、台账」字面｜域 proposal 四要素含「接口面」｜逐叶锚缺项（命令为空、三锚不同行、命令漏点名锚、消费者锚不可解析）｜一级 tasks 混入叶形行｜已勾叶无台账凭据（台账存在时）
 □ 归档级联（实测）：`openspec archive` CLI 只合**一级** delta，二级域 delta 须人工转正主 spec（原字节搬运，禁 `## ADDED` 直写）；转正后主 spec **首次进入** spec-hygiene/doc-links/doc-budget 扫描集 ⇒ 归档提交前预跑 `check-openspec.sh`＋`check_spec_hygiene.py`＋`check_doc_budget.py`（规格转正的结构增长走 raises 具名登记）；hygiene 是变异门 control，红则 mutations 作废并连坐 required/preflight。归档目录冻结：F 勾选须在 archive **之前**完成，否则凭据只能记在 PR/commit（只附勘误不改写）
 
 ```
-scripts/validate.sh top|sub|orch|sub/orch|review <dir> # 规划结构；sub/orch 传顶层目录
+scripts/validate.sh top|sub|orch|sub/orch|review <dir> # 规划结构；sub/orch 传顶层目录；逐叶锚与一级叶形行由 anchors.py 判
 scripts/validate.sh r-ids references/anti-patterns.md  # R 定义唯一+max（回写守追加）
-scripts/validate.sh claims <change-dir> <s5|f>     # 承诺登记表机判：spec [Cn] 双向闭合 / 非空转 / red-green 真实 / 首日红日志 / require-forbid / 变异击杀
+scripts/validate.sh claims <change-dir> <s5|f>     # 承诺登记表机判：spec [Cn] 双向闭合 / 非空转 / 运行器事件归属与测试声明 / red-green 真实 / 首日红日志 / require-forbid / 变异击杀
 scripts/validate.sh closure <change-dir>              # 产品叶覆盖 / Go 声明 / 内部入口生产引用 / E2E 入口引用 / 三态 / 恢复 / 派生闭合
-scripts/validate.sh verify <change-dir> <s5|f>     # 独立验证报告机判：轮次/字段/末轮 frontier 空+verdict 放行
+scripts/validate.sh verify <change-dir> <s5|f>     # 独立验证报告机判：字段与顺序无关 / 末轮包络文件五键与逐条凭据 / frontier 空+verdict 放行
+scripts/validate.sh constants <change-dir>           # 契约常数闭合：[K<n>] 恰一个定义点，字面值不得在定义点以外出现
+scripts/validate.sh checkcov <rules.tsv>            # 元门：逐条登记规则做降级变异，负例必须变红；表内模块的未登记判决判红
 scripts/validate.sh runtime-evidence <manifest.tsv> # 真机证据绑定 source/artifact/installed SHA-256
 scripts/validate.sh selftest                           # 检查器改规则必跑（正反样例内嵌）
 scripts/after-write.sh <file> <anchor>                 # 写后三连：wc⊢; tail3⊢; 锚grep⊢

@@ -1,0 +1,19 @@
+test_check_exempt_accepts_valid_directive (tests.test_exempt.TestExempt.test_check_exempt_accepts_valid_directive) ... ok
+test_check_exempt_rejects_expired_directive (tests.test_exempt.TestExempt.test_check_exempt_rejects_expired_directive) ... FAIL
+test_check_exempt_rejects_far_horizon (tests.test_exempt.TestExempt.test_check_exempt_rejects_far_horizon) ... ok
+test_check_exempt_rejects_self_issued (tests.test_exempt.TestExempt.test_check_exempt_rejects_self_issued) ... ok
+
+======================================================================
+FAIL: test_check_exempt_rejects_expired_directive (tests.test_exempt.TestExempt.test_check_exempt_rejects_expired_directive)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_exempt.py", line 100, in test_check_exempt_rejects_expired_directive
+    self.assertNotEqual(code, 0, "过期豁免未判红：\n" + out)
+AssertionError: 0 == 0 : 过期豁免未判红：
+PASS exempt:1.4 豁免有效
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 1.346s
+
+FAILED (failures=1)

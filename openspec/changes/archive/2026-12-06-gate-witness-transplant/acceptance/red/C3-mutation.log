@@ -1,0 +1,40 @@
+test_verify_accepts_envelope_file_report (tests.test_verify.TestVerify.test_verify_accepts_envelope_file_report) ... ok
+test_verify_rejects_envelope_without_invariants (tests.test_verify.TestVerify.test_verify_rejects_envelope_without_invariants) ... ok
+test_verify_rejects_uncovered_invariant (tests.test_verify.TestVerify.test_verify_rejects_uncovered_invariant) ... FAIL
+
+======================================================================
+FAIL: test_verify_rejects_uncovered_invariant (tests.test_verify.TestVerify.test_verify_rejects_uncovered_invariant)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_verify.py", line 99, in test_verify_rejects_uncovered_invariant
+    self.assertNotEqual(code, 0, run.out.getvalue())
+AssertionError: 0 == 0 : PASS verify:轮次编号唯一
+PASS verify:r1 有字段 verifier
+PASS verify:r1 有字段 scope
+PASS verify:r1 有字段 inputs
+PASS verify:r1 有字段 not-given
+PASS verify:r1 有字段 commands
+PASS verify:r1 有字段 frontier
+PASS verify:r1 有字段 verdict
+PASS verify:r1 有字段 envelope
+PASS verify:r1 有字段 observations
+PASS verify:r1 有字段 convergence
+PASS verify:r1 verifier 独立
+PASS verify:r1 scope 非空
+PASS verify:r1 inputs 非空
+PASS verify:r1 not-given 非空
+PASS verify:r1 verdict 非空
+PASS verify:r1 commands 均记 exit
+PASS verify:r1 包络五键齐全
+PASS verify:r1 不变量均有凭据 2 条
+PASS verify:r1 observations 已记录
+PASS verify:r1 convergence 完整
+PASS verify:r1（末轮）frontier 空
+PASS verify:r1（末轮）verdict 放行
+PASS verify:r1（末轮）收敛条件满足
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.006s
+
+FAILED (failures=1)

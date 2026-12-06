@@ -1,0 +1,16 @@
+test_run_claim_accepts_real_unittest (tests.test_runner.TestRunner.test_run_claim_accepts_real_unittest) ... ok
+test_run_claim_rejects_forged_counts (tests.test_runner.TestRunner.test_run_claim_rejects_forged_counts) ... ok
+test_run_claim_rejects_undeclared_test (tests.test_runner.TestRunner.test_run_claim_rejects_undeclared_test) ... FAIL
+
+======================================================================
+FAIL: test_run_claim_rejects_undeclared_test (tests.test_runner.TestRunner.test_run_claim_rejects_undeclared_test)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_runner.py", line 79, in test_run_claim_rejects_undeclared_test
+    self.assertFalse(verdict["declared"])
+AssertionError: True is not false
+
+----------------------------------------------------------------------
+Ran 3 tests in 1.511s
+
+FAILED (failures=1)

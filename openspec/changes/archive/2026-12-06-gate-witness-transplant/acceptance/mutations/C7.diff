@@ -1,0 +1,10 @@
+--- a/scripts/anchors.py
++++ b/scripts/anchors.py
+@@ -85,6 +85,7 @@
+ 
+ def judge_leaf(lines, tag, rest, repo):
+     """单个叶行：四判逐条落判决，返回 FAIL 数。"""
++    return 0
+     bad = 0
+     command = command_of(rest)
+     if not command:

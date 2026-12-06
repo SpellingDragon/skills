@@ -1,0 +1,11 @@
+--- a/scripts/runner.py
++++ b/scripts/runner.py
+@@ -456,7 +456,7 @@
+ def matches(event_id, test):
+     """点名是完整点分路径或末段用例名；路径里的模块名、类名不算该用例。"""
+     dotted = event_id.replace("::", ".")
+-    return dotted == test or dotted.rsplit(".", 1)[-1] == test
++    return dotted == test or dotted.endswith("." + test) or any(part == test for part in dotted.split("."))
+ 
+ 
+ def hits(kind, name, test):

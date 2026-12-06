@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ⚙ 结构验证器。规则改动必跑: validate.sh selftest（正反样例内嵌自测）
-# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file> | claims|verify <change-dir> <s5|f> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
+# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file> | claims|verify <change-dir> <s5|f> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
 set -u
 PASS=0; FAIL=0
 ok(){ echo "PASS $1"; PASS=$((PASS+1)); }
@@ -36,9 +36,7 @@ cmd_sub(){ local d=$1
   if [ "${n:-0}" -gt 0 ]; then ok "sub:任务行存在"; else no "sub:任务行存在"; fi
   bad=$(grep -E '^- \[[ x]\] ' "$d/tasks.md" 2>/dev/null | grep -vc '验证：' || true)
   if [ "${bad:-1}" -eq 0 ]; then ok "sub:任务行验证面"; else no "sub:任务行验证面"; fi
-  fgrep "sub:α⁺" 'α⁺|正锚' "$d/tasks.md" "$d/design.md"
-  fgrep "sub:α⁻" 'α⁻|负锚' "$d/tasks.md" "$d/design.md"
-  fgrep "sub:αᶜ" 'αᶜ|消费者锚' "$d/tasks.md" "$d/design.md"
+  python3 "$(cd "$(dirname "$0")" && pwd)/anchors.py" domain "$d" || no "sub:逐叶锚"
   python3 "$(cd "$(dirname "$0")" && pwd)/leaf.py" guard "$d" > /dev/null 2>&1 || no "sub:已勾叶无台账凭据"
 }
 
@@ -68,6 +66,7 @@ cmd_orch(){ local d=$1
   fexist "orch:ORCHESTRATION.md" "$d/ORCHESTRATION.md"
   orch_pyramid "$d/ORCHESTRATION.md"
   fgrep "orch:F1收尾任务" '^- \[[ x]\] F1 ' "$d/tasks.md"
+  python3 "$(cd "$(dirname "$0")" && pwd)/anchors.py" top "$d" || no "orch:一级含叶形行"
   local bad
   bad=$(grep -E '^- \[[ x]\] ' "$d/tasks.md" 2>/dev/null | grep -vcE '(F[0-9]|changes/)' || true)
   if [ "${bad:-1}" -eq 0 ]; then ok "orch:一级纯编排"; else no "orch:一级纯编排"; fi
@@ -507,10 +506,16 @@ selftest_leaf(){ local t bad=0 L
 }
 
 selftest(){ local t st_bad=0
+  local sd dlog
+  sd="$(cd "$(dirname "$0")/.." && pwd)"
+  dlog=$(mktemp)
+  if python3 -m unittest discover -s "$sd/tests" -p 'test_*.py' > "$dlog" 2>&1; then echo "PASS selftest:unittest发现式钩子"; else echo "FAIL selftest:unittest发现式钩子"; tail -n 12 "$dlog"; st_bad=$((st_bad + 1)); fi
+  rm -f "$dlog"
   selftest_leaf || st_bad=$((st_bad + 1))
   t=$(mktemp -d "${TMPDIR:-/tmp}/vst.XXXXXX")
   local g="$t/good"
-  mkdir -p "$g/specs/orchestration" "$g/changes/01-dom/specs/cap"
+  mkdir -p "$g/specs/orchestration" "$g/changes/01-dom/specs/cap" "$g/scripts"
+  printf 'package main\n\nfunc Run() {}\n' > "$g/scripts/main.go"
   printf 'P\n' > "$g/proposal.md"
   printf '### D2 子域表\n### D3 波次表\n### D4 合并规则\n### D5 三级验收\n' > "$g/design.md"
   { echo '<!-- 只编排；启动门：前置 change 归档；波次=汇报分组，解锁=依赖入 main -->'
@@ -522,9 +527,7 @@ selftest(){ local t st_bad=0
   printf '## 一、结论\n## 二、编排四问\n## 三、明细\n## 四、台账\n' > "$g/ORCHESTRATION.md"
   printf '## 边界与依赖\n依赖：接口常数 X\n被依赖方：域 B\n接口面：fn(a)->b\n禁止事项：改他域文件\n' > "$g/changes/01-dom/proposal.md"
   printf '技术要点\n' > "$g/changes/01-dom/design.md"
-  { echo '- [ ] 1.1 写 X —— 验证：go test -run TestX（正锚）'
-    echo '负锚：TestXErr；消费者锚：正式入口 E'
-  } > "$g/changes/01-dom/tasks.md"
+  echo '- [ ] 1.1 写 X —— 验证：go test -run TestXErr（正锚：TestX）；负锚：TestXErr；消费者锚：scripts/main.go#Run' > "$g/changes/01-dom/tasks.md"
   printf '#### Scenario: cap\n' > "$g/changes/01-dom/specs/cap/spec.md"
 
   FAIL=0; PASS=0; cmd_review "$g" > "$t/good.log" 2>&1
@@ -533,28 +536,14 @@ selftest(){ local t st_bad=0
   local b="$t/bad"
   cp -R "$g" "$b"
   replace_once "$b/changes/01-dom/proposal.md" '边界与依赖' 'X边界X'
-  replace_once "$b/changes/01-dom/tasks.md" ' —— 验证：go test -run TestX（正锚）' ''
+  replace_once "$b/changes/01-dom/tasks.md" ' —— 验证：go test -run TestXErr（正锚：TestX）' ''
   replace_once "$b/ORCHESTRATION.md" $'## 三、明细\n' ''
   FAIL=0; PASS=0; cmd_review "$b" > "$t/bad.log" 2>&1
   if [ "$FAIL" -gt 0 ]; then echo "PASS selftest:反例(FAIL=$FAIL)"; else echo "FAIL selftest:反例未拦"; cat "$t/bad.log"; st_bad=$((st_bad + 1)); fi
 
-  local cg="$t/repo/openspec/changes/demo"
-  mkdir -p "$cg/acceptance/mutations" "$cg/acceptance/red" "$cg/specs/orchestration" "$t/repo/src" "$t/repo/tests"
-  printf '### Requirement: X [C1]\n' > "$cg/specs/orchestration/spec.md"
-  printf 'test("claims sample test", () => { expect("MAGIC").toBe("MAGIC") })\n' > "$t/repo/tests/sample.spec.ts"
-  printf 'MAGIC\n' > "$t/repo/src/marker.txt"
-  printf '× claims sample test\nAssertionError: was red first\n' > "$cg/acceptance/red/C1.log"
-  printf -- '--- a/src/marker.txt\n+++ b/src/marker.txt\n@@ -1 +1 @@\n-MAGIC\n+MUTATED\n' > "$cg/acceptance/mutations/C1.diff"
-  { printf 'id\tkind\tspec\tstate\tleaf\ttest\tcommand\tred_log\tmutation\trequire\tforbid\n'
-    printf 'C1\tMUST\ts\tgreen\t-\tclaims sample test\t%s\tacceptance/red/C1.log\tacceptance/mutations/C1.diff\tMAGIC\tNOPE\n' \
-      "grep -q MAGIC src/marker.txt && grep -q MAGIC tests/sample.spec.ts && printf '✓ claims sample test\\nTests  1 passed (1)\\n' || { printf '× claims sample test\\nAssertionError\\nTests  1 failed (1)\\n'; exit 1; }"
-  } > "$cg/acceptance/claims.tsv"
-  if CLAIMS_SRC="$t/repo/src" python3 "$(cd "$(dirname "$0")" && pwd)/claims.py" "$cg" f > "$t/claims1.log" 2>&1; then echo "PASS selftest:claims正例(含变异击杀)"; else echo "FAIL selftest:claims正例"; cat "$t/claims1.log"; st_bad=$((st_bad + 1)); fi
-  rm -f "$cg/acceptance/mutations/C1.diff"
-  if CLAIMS_SRC="$t/repo/src" python3 "$(cd "$(dirname "$0")" && pwd)/claims.py" "$cg" f > "$t/claims2.log" 2>&1; then echo "FAIL selftest:claims反例未拦"; cat "$t/claims2.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:claims反例(缺变异)"; fi
-
   local pg="$t/repo/openspec/changes/pdemo"
-  mkdir -p "$pg/acceptance/mutations" "$pg/acceptance/red" "$pg/specs/orchestration"
+  mkdir -p "$pg/acceptance/mutations" "$pg/acceptance/red" "$pg/specs/orchestration" "$t/repo/src" "$t/repo/tests"
+  printf 'MAGIC\n' > "$t/repo/src/marker.txt"
   printf '### Requirement: Y [C2]\n' > "$pg/specs/orchestration/spec.md"
   cat > "$t/repo/tests/test_sample.py" <<'PYEOF'
 import unittest
@@ -577,6 +566,8 @@ PYEOF
       'python3 -m unittest tests/test_sample.py -v'
   } > "$pg/acceptance/claims.tsv"
   if CLAIMS_SRC="$t/repo/src" python3 "$(cd "$(dirname "$0")" && pwd)/claims.py" "$pg" f > "$t/claims-py1.log" 2>&1; then echo "PASS selftest:claims Python正例(含变异击杀)"; else echo "FAIL selftest:claims Python正例"; cat "$t/claims-py1.log"; st_bad=$((st_bad + 1)); fi
+  rm -f "$pg/acceptance/mutations/C2.diff"
+  if CLAIMS_SRC="$t/repo/src" python3 "$(cd "$(dirname "$0")" && pwd)/claims.py" "$pg" f > "$t/claims-py2.log" 2>&1; then echo "FAIL selftest:claims 缺变异未拦"; cat "$t/claims-py2.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:claims负例(缺变异)"; fi
 
   local vc="$t/repo/openspec/changes/vdemo" verify_good
   local vr="$vc/acceptance/verification/round-1.md"
@@ -586,17 +577,30 @@ verifier: subagent-double（独立，≠实施者，只读）
 scope: files A/B
 inputs: design/specs/claims.tsv
 not-given: 上轮报告与 Ω 假设均未提供
+envelope: acceptance/verification/envelope-1.md
 commands:
 - npx vitest run x -t y → exit 1
 - validate.sh claims vdemo s5 → exit 0
-audit-envelope: changed=validator;invariants=类型严格相等;exclusions=无关模块;probe-budget=3;stop=覆盖矩阵完成
 frontier: 空
 observations: 无
 convergence: envelope-covered=yes;prior-root-causes=closed;frontier=empty;observations=disposed
 verdict: 放行'
+  envelope_good='# 审核包络 r1
+
+- changed: validator
+- invariants:
+  - a 类型严格相等
+  - b 覆盖矩阵完成
+- exclusions: 无关模块
+- probe-budget: 3
+- stop: 两条不变量均有凭据
+
+- a：类型检查逐字段相等
+- b：覆盖矩阵逐项有 exit'
   printf '# round-0\nverifier: legacy（独立，≠实施者，只读）\nscope: legacy scope\ninputs: legacy inputs\nnot-given: legacy history\ncommands:\n- legacy command without exit\nfrontier: 非空\nverdict: 不放行\n' > "$vc/acceptance/verification/round-0.md"
   printf '%s\n' "$verify_good" > "$vr"
-  if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify1.log" 2>&1; then echo "PASS selftest:verify正例(历史缺exit不阻断)"; else echo "FAIL selftest:verify正例"; cat "$t/verify1.log"; st_bad=$((st_bad + 1)); fi
+  printf '%s\n' "$envelope_good" > "$vc/acceptance/verification/envelope-1.md"
+  if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify1.log" 2>&1; then echo "PASS selftest:verify正例(包络文件，历史缺exit不阻断)"; else echo "FAIL selftest:verify正例"; cat "$t/verify1.log"; st_bad=$((st_bad + 1)); fi
   replace_once "$vr" '- npx vitest run x -t y → exit 1' '- npx vitest run x -t y'
   if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify-missing-exit.log" 2>&1; then echo "FAIL selftest:verify末轮缺exit未拦"; cat "$t/verify-missing-exit.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:verify末轮缺exit"; fi
   printf '%s\n' "$verify_good" > "$vr"
@@ -605,8 +609,14 @@ verdict: 放行'
   printf '# round-1\nverifier: <subagent-type>（独立，≠实施者，只读）\nscope: <扫描范围>\ninputs: <契约源>\nnot-given: <历史>\ncommands:\n- <command> → exit <N>\nfrontier: 空\nverdict: 放行\n' > "$vr"
   if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify3.log" 2>&1; then echo "FAIL selftest:verify占位符反例未拦"; cat "$t/verify3.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:verify占位符反例"; fi
   printf '%s\n' "$verify_good" > "$vr"
-  replace_once "$vr" 'audit-envelope: changed=validator;invariants=类型严格相等;exclusions=无关模块;probe-budget=3;stop=覆盖矩阵完成' ''
-  if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify4.log" 2>&1; then echo "FAIL selftest:verify缺审核包络未拦"; cat "$t/verify4.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:verify缺审核包络"; fi
+  replace_once "$vr" 'envelope: acceptance/verification/envelope-1.md' ''
+  if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify4.log" 2>&1; then echo "FAIL selftest:verify缺包络指针未拦"; cat "$t/verify4.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:verify缺包络指针"; fi
+  printf '%s\n' "$verify_good" > "$vr"
+  replace_once "$vc/acceptance/verification/envelope-1.md" '- b：覆盖矩阵逐项有 exit' ''
+  if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify7.log" 2>&1; then echo "FAIL selftest:verify不变量无凭据未拦"; cat "$t/verify7.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:verify不变量无凭据"; fi
+  printf '%s\n' "$envelope_good" > "$vc/acceptance/verification/envelope-1.md"
+  printf 'verdict: 放行\nconvergence: envelope-covered=yes;prior-root-causes=closed;frontier=empty;observations=disposed\nobservations: 无\nfrontier: 空\nenvelope: acceptance/verification/envelope-1.md\nnot-given: 上轮报告\ninputs: design\nscope: files A/B\ncommands:\n- npx vitest run x -t y → exit 1\nverifier: subagent-double（独立，≠实施者，只读）\n' > "$vr"
+  if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify8.log" 2>&1; then echo "PASS selftest:verify字段乱序"; else echo "FAIL selftest:verify字段乱序被拦"; cat "$t/verify8.log"; st_bad=$((st_bad + 1)); fi
   printf '%s\n' "$verify_good" > "$vr"
   replace_once "$vr" 'observations: 无' 'observations: <观察项>'
   if python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$vc" f > "$t/verify5.log" 2>&1; then echo "FAIL selftest:verify观察项占位符未拦"; cat "$t/verify5.log"; st_bad=$((st_bad + 1)); else echo "PASS selftest:verify观察项占位符"; fi
@@ -646,6 +656,16 @@ case "${1:-}" in
     python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$2" "${3:-s5}"
     exit $?
     ;;
+  constants)
+    [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: validate.sh constants <change-dir>"; exit 2; }
+    python3 "$(cd "$(dirname "$0")" && pwd)/constants.py" "$2"
+    exit $?
+    ;;
+  checkcov)
+    [ $# -ge 2 ] && [ -f "$2" ] || { echo "usage: validate.sh checkcov <rules.tsv>"; exit 2; }
+    python3 "$(cd "$(dirname "$0")" && pwd)/checkcov.py" "$2"
+    exit $?
+    ;;
   closure)
     [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: validate.sh closure <change-dir>"; exit 2; }
     closure "$2"
@@ -666,7 +686,7 @@ case "${1:-}" in
     exit $?
     ;;
   *)
-    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file> | claims|verify <change-dir> <s5|f> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
+    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file> | claims|verify <change-dir> <s5|f> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
     exit 2
     ;;
 esac

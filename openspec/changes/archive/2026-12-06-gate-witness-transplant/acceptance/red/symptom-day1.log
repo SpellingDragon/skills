@@ -1,0 +1,185 @@
+test_s1_claims_rejects_zero_assertion_evidence (tests.test_symptom.TestSymptomAnchors.test_s1_claims_rejects_zero_assertion_evidence) ... FAIL
+test_s2_verify_accepts_envelope_file_report (tests.test_symptom.TestSymptomAnchors.test_s2_verify_accepts_envelope_file_report) ... FAIL
+test_s3_review_rejects_token_only_anchors (tests.test_symptom.TestSymptomAnchors.test_s3_review_rejects_token_only_anchors) ... FAIL
+
+======================================================================
+FAIL: test_s1_claims_rejects_zero_assertion_evidence (tests.test_symptom.TestSymptomAnchors.test_s1_claims_rejects_zero_assertion_evidence)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_symptom.py", line 38, in test_s1_claims_rejects_zero_assertion_evidence
+    self.assertNotEqual(proc.returncode, 0, "零断言证据过门：\n" + proc.stdout)
+AssertionError: 0 == 0 : 零断言证据过门：
+PASS claims:表头
+PASS claims:id唯一
+PASS claims:登记覆盖
+PASS claims:无悬空id
+PASS claims:C1 非空转
+PASS claims:C1 点名用例在场
+PASS claims:C1 绿
+PASS claims:C1 红日志在档
+PASS claims:C1 require MAGIC
+PASS claims:C1 require 进断言 MAGIC
+PASS claims:C1 变异击杀 (failed=1)
+
+
+======================================================================
+FAIL: test_s2_verify_accepts_envelope_file_report (tests.test_symptom.TestSymptomAnchors.test_s2_verify_accepts_envelope_file_report)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_symptom.py", line 56, in test_s2_verify_accepts_envelope_file_report
+    self.assertEqual(proc.returncode, 0, "实质在场的包络报告被误拦：\n" + proc.stdout)
+AssertionError: 1 != 0 : 实质在场的包络报告被误拦：
+PASS verify:轮次编号唯一
+FAIL verify:r1 缺字段 audit-envelope
+FAIL verify:r1 缺字段 observations
+FAIL verify:r1 缺字段 convergence
+PASS verify:r1 verifier 独立
+PASS verify:r1 scope 非空
+PASS verify:r1 inputs 非空
+PASS verify:r1 not-given 非空
+PASS verify:r1 verdict 非空
+FAIL verify:r1 commands 无条目
+FAIL verify:r1 audit-envelope 缺非空键 changed,invariants,exclusions,probe-budget,stop
+FAIL verify:r1 observations 为空或为占位符
+FAIL verify:r1 convergence 缺非空键 envelope-covered,prior-root-causes,frontier,observations
+FAIL verify:r1（末轮）收敛条件未满足（envelope-covered=,prior-root-causes=,frontier=,observations=）
+PASS verify:r1（末轮）frontier 空
+PASS verify:r1（末轮）verdict 放行
+
+
+======================================================================
+FAIL: test_s3_review_rejects_token_only_anchors (tests.test_symptom.TestSymptomAnchors.test_s3_review_rejects_token_only_anchors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_symptom.py", line 69, in test_s3_review_rejects_token_only_anchors
+    self.assertNotEqual(proc.returncode, 0, "叶行无锚且验证命令为空，仅靠一行字样即通过：\n" + proc.stdout)
+AssertionError: 0 == 0 : 叶行无锚且验证命令为空，仅靠一行字样即通过：
+PASS sub:proposal
+PASS sub:design
+PASS sub:tasks
+PASS sub:capability-spec
+PASS sub:边界与依赖节
+PASS sub:四要素:依赖
+PASS sub:四要素:被依赖
+PASS sub:四要素:接口
+PASS sub:四要素:禁止
+PASS sub:任务行存在
+PASS sub:任务行验证面
+PASS sub:α⁺
+PASS sub:α⁻
+PASS sub:αᶜ
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.579s
+
+FAILED (failures=3)
+
+## 勘误后复红（2026-12-06；S2 夹具补 observations 与 convergence 两行；verify.py 仍为基线 c371c66）
+test_s2_verify_accepts_envelope_file_report (tests.test_symptom.TestSymptomAnchors.test_s2_verify_accepts_envelope_file_report) ... FAIL
+
+======================================================================
+FAIL: test_s2_verify_accepts_envelope_file_report (tests.test_symptom.TestSymptomAnchors.test_s2_verify_accepts_envelope_file_report)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_symptom.py", line 61, in test_s2_verify_accepts_envelope_file_report
+    self.assertEqual(proc.returncode, 0, "实质在场的包络报告被误拦：\n" + proc.stdout)
+AssertionError: 1 != 0 : 实质在场的包络报告被误拦：
+PASS verify:轮次编号唯一
+FAIL verify:r1 缺字段 audit-envelope
+PASS verify:r1 verifier 独立
+PASS verify:r1 scope 非空
+PASS verify:r1 inputs 非空
+PASS verify:r1 not-given 非空
+PASS verify:r1 verdict 非空
+FAIL verify:r1 commands 无条目
+FAIL verify:r1 audit-envelope 缺非空键 changed,invariants,exclusions,probe-budget,stop
+PASS verify:r1 observations 已记录
+PASS verify:r1 convergence 完整
+PASS verify:r1（末轮）收敛条件满足
+PASS verify:r1（末轮）frontier 空
+PASS verify:r1（末轮）verdict 放行
+
+
+----------------------------------------------------------------------
+Ran 1 test in 0.032s
+
+FAILED (failures=1)
+
+
+## 归档前复审补证（2026-12-06；复审指出 S3 首日红的断言行号 69 与现行 74 不一致，现行文本对基线的红此前未取证）
+方法：git archive c371c66 scripts 导出基线脚本树到临时目录，现行 tests/test_symptom.py 原样复制（sha1 8292058fab3a01f8d44eb18402819b6a552322e7，与仓库文件一致），在其上运行 python3 -m unittest tests.test_symptom -v，exit 1，三条全红；S3 断言现为第 74 行。以下为原样输出。
+test_s1_claims_rejects_zero_assertion_evidence (tests.test_symptom.TestSymptomAnchors.test_s1_claims_rejects_zero_assertion_evidence) ... FAIL
+test_s2_verify_accepts_envelope_file_report (tests.test_symptom.TestSymptomAnchors.test_s2_verify_accepts_envelope_file_report) ... FAIL
+test_s3_review_rejects_token_only_anchors (tests.test_symptom.TestSymptomAnchors.test_s3_review_rejects_token_only_anchors) ... FAIL
+
+======================================================================
+FAIL: test_s1_claims_rejects_zero_assertion_evidence (tests.test_symptom.TestSymptomAnchors.test_s1_claims_rejects_zero_assertion_evidence)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/gwt-s3red.vDLNqs/tests/test_symptom.py", line 38, in test_s1_claims_rejects_zero_assertion_evidence
+    self.assertNotEqual(proc.returncode, 0, "零断言证据过门：\n" + proc.stdout)
+AssertionError: 0 == 0 : 零断言证据过门：
+PASS claims:表头
+PASS claims:id唯一
+PASS claims:登记覆盖
+PASS claims:无悬空id
+PASS claims:C1 非空转
+PASS claims:C1 点名用例在场
+PASS claims:C1 绿
+PASS claims:C1 红日志在档
+PASS claims:C1 require MAGIC
+PASS claims:C1 require 进断言 MAGIC
+PASS claims:C1 变异击杀 (failed=1)
+
+
+======================================================================
+FAIL: test_s2_verify_accepts_envelope_file_report (tests.test_symptom.TestSymptomAnchors.test_s2_verify_accepts_envelope_file_report)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/gwt-s3red.vDLNqs/tests/test_symptom.py", line 61, in test_s2_verify_accepts_envelope_file_report
+    self.assertEqual(proc.returncode, 0, "实质在场的包络报告被误拦：\n" + proc.stdout)
+AssertionError: 1 != 0 : 实质在场的包络报告被误拦：
+PASS verify:轮次编号唯一
+FAIL verify:r1 缺字段 audit-envelope
+PASS verify:r1 verifier 独立
+PASS verify:r1 scope 非空
+PASS verify:r1 inputs 非空
+PASS verify:r1 not-given 非空
+PASS verify:r1 verdict 非空
+FAIL verify:r1 commands 无条目
+FAIL verify:r1 audit-envelope 缺非空键 changed,invariants,exclusions,probe-budget,stop
+PASS verify:r1 observations 已记录
+PASS verify:r1 convergence 完整
+PASS verify:r1（末轮）收敛条件满足
+PASS verify:r1（末轮）frontier 空
+PASS verify:r1（末轮）verdict 放行
+
+
+======================================================================
+FAIL: test_s3_review_rejects_token_only_anchors (tests.test_symptom.TestSymptomAnchors.test_s3_review_rejects_token_only_anchors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/gwt-s3red.vDLNqs/tests/test_symptom.py", line 74, in test_s3_review_rejects_token_only_anchors
+    self.assertNotEqual(proc.returncode, 0, "叶行无锚且验证命令为空，仅靠一行字样即通过：\n" + proc.stdout)
+AssertionError: 0 == 0 : 叶行无锚且验证命令为空，仅靠一行字样即通过：
+PASS sub:proposal
+PASS sub:design
+PASS sub:tasks
+PASS sub:capability-spec
+PASS sub:边界与依赖节
+PASS sub:四要素:依赖
+PASS sub:四要素:被依赖
+PASS sub:四要素:接口
+PASS sub:四要素:禁止
+PASS sub:任务行存在
+PASS sub:任务行验证面
+PASS sub:α⁺
+PASS sub:α⁻
+PASS sub:αᶜ
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.392s
+
+FAILED (failures=3)

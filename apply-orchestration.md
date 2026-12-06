@@ -23,7 +23,7 @@
 
 ## 二 派发令九要素 + 代理纪律
 
-令 ≔ ①定位（一级名+域路径〔CLI ⊬ 识别嵌套〕+单号+所辖叶清单——派发原子=叶，⊘ 清单则代理自扩改动面）②环境（解释器/运行器绝对路径随令）③必读（四件套+一级根 ORCHESTRATION.md 路径——CLI contextFiles ⊬ 列它，不递则永读不到）④已就绪资产（前序产物路径+可 import 签名，免重探）⑤写入白名单到文件 ∧ ⊘ 他域 ∧ ⊘ git commit/checkout ∧ 过程件只落隔离区（gitignored ∨ 仓外 /tmp 分域）⊘ 散落树根 ✗R26 ⑥验证纪律（验收面随令冻结∧完成一律走 ⚙`leaf done`：验证 exit 0 才勾并留台账凭据 ⊘ 手改 checkbox ∧ 训练类=run-id+指标存在）⑦质量门自检（本单白名单所及门必绿∧零容忍自清 finding∧门命令随令）⑧探针单+据实回退分支（失败按 spec 回退场景执行∧原样报错=交付物∧附参考源码路径）⑨边界与授权分级（物理上做不了什么+延后波次/触发条件 | 允许替身{脚手架/mock/小模型，键与真货分家} | 偏离预授权∨必须上报；编译/解释同仓并发+「窗口内本包可编译/可导入∧验证面 ⊘ 全仓构建」）
+令 ≔ ①定位（一级名+域路径〔CLI ⊬ 识别嵌套〕+单号+所辖叶清单——派发原子=叶，⊘ 清单则代理自扩改动面）②环境（解释器/运行器绝对路径随令）③必读（四件套+一级根 ORCHESTRATION.md 路径——CLI contextFiles ⊬ 列它，不递则永读不到）④已就绪资产（前序产物路径+可 import 签名，免重探）⑤写入白名单到文件 ∧ ⊘ 他域 ∧ ⊘ git commit/checkout ∧ 过程件只落隔离区（gitignored ∨ 仓外 /tmp 分域）⊘ 散落树根 ✗R26 ⑥验证纪律（验收面随令冻结∧完成一律走 ⚙`leaf done`：验证 exit 0 才勾并留台账凭据 ⊘ 手改 checkbox∧豁免须写在叶行上：`exempt:<规则号> until=<日期> by=<身份> reason="<理由>"`，过期、期限超过 30 天或签发人即作者判红，claims 的 pending 行凭有效豁免放行 ∧ 训练类=run-id+指标存在）⑦质量门自检（本单白名单所及门必绿∧零容忍自清 finding∧门命令随令）⑧探针单+据实回退分支（失败按 spec 回退场景执行∧原样报错=交付物∧附参考源码路径）⑨边界与授权分级（物理上做不了什么+延后波次/触发条件 | 允许替身{脚手架/mock/小模型，键与真货分家} | 偏离预授权∨必须上报；编译/解释同仓并发+「窗口内本包可编译/可导入∧验证面 ⊘ 全仓构建」）
 □ 战报五段（随派发令下发，执行者类型无关）≔ ①完成情况（逐叶附正锚/负锚/消费者锚凭据，三锚缺一不计完成）②错误与阻塞 ③自行决策 ④偏离 ⑤产物清单；四红线：无凭据报全完成／瞒失败与绕行／数字无可复跑命令／测试手工补接线冒充生产消费者或追认缩水照勾 = 无效战报
 □ 代理纪律 ≔ 改文件 ⊘ 与跑验证同批并行 ∧ 写后三连 ⚙`after-write.sh`（wc/tail3/锚 grep）∧ 新文件 tail 三行核对 ✗R15 ∧ 大文件断言锚点小块替换 ⊘ sed 行号删改∧跨多节一次拼接 ∧ 重构前带时间戳快照 ∧ 未复核文件的结果=可疑 ∧ 后台长任务受管 ∨ `nohup … & disown`
 
@@ -81,14 +81,14 @@ M' ≔ ⟲{①枚举就绪叶 R≔{叶|前置（依赖叶/共享面）满足∧�
 
 □ 触发 ≔ 凡声明「已修/可放行」——**规划收口（S5，提前暴露语义偏差）**∨波次收尾∨修复批次后∨归档前；语义判读由子代理替代人，人只裁取舍；与 R30 分工：波后查本波偏离，放行查剩余问题 ⊘ 互代
 □ 审者 ≔ 独立只读子代理 ∧ ≠实施者 ∧ ⊘ 带上轮拷问记录（防锚定）∧ 每轮新开 ⊘ 复用 ∧ 只读当前产物与仓库 ∧ ⊘ 改文件/commit
-□ 审核包络 ≔ 派发前写入 ORCHESTRATION 明细并冻结{待验声明；本批触碰集 T 与受影响语义单元；不变量；显式排除；探针预算；收敛判据}；未变基线由 ⚙ 回归，审者重读契约而非重做全案；扩大范围须 Ω 先改包络再派
+□ 审核包络 ≔ 派发前冻结为独立文件 `acceptance/verification/envelope-r<N>.md`：顶层五键 changed、invariants、exclusions、probe-budget、stop，不变量逐条带字母编号；审后每条不变量在该文件或报告里追加一行 `- <编号>：<凭据>`。包络内容{待验声明；本批触碰集 T 与受影响语义单元；不变量；显式排除；探针预算；收敛判据}；未变基线由 ⚙ 回归，审者重读契约而非重做全案；扩大范围须 Ω 先改包络再派
 □ 发现三分 ≔ blocker{违反包络内不变量或使待验证据失真→入 frontier，附「不变量→生产入口最小反例→根因类→关闭条件」}；observation{包络外且不改变待验结论→入 observations，⊘ frontier；涉及安全/数据完整性/用户原话违约→Ω 先扩包络再判}；question{信息不足→标待证，⊘ 断言缺陷}；同根因的字段/别名/类型变体合并一条，按根因类计 frontier
 □ 探针预算 ≔ 按已声明不变量列等价类，每类默认最多 3 个适用代表{边界，身份/类型/时序，拒绝路径}；随机变异仅从该矩阵取样且总数不超包络预算；只有复现揭示新根因类才追加探针并记原因，⊘ 以未列字段或未列威胁模型扩充 frontier
 M'' ≔ ⟲{①审者按包络自建复现（隔离区 `/tmp/<change>-grill-r<N>/`∨gitignored；必调公共入口/真实路径——「helper 拒而公共入口放行」本身即缺陷；脚本 ⊬ 入库 R26）→ ②Ω 逐条三选一{成立→修，不成立→驳回附反证，范围外→列 observations 待裁} ⊘ 整批默认采纳∨驳回；裁定+证据入 ORCHESTRATION 台账；frontier 编号携轮次前缀（r4 N1——跨轮复用裸编号必误读）→ ③先红后绿（修复前公共入口复现/负例红⊢→修复后同脚本绿⊢，两侧输出入凭据；测试名带 rejects 却调 helper ≢ 红）→ ④修复后再审一轮（本批整体交新审者，重扫包络内受影响面+同机制他路；上批修复新增缺陷只在此轮暴露 ⊘ 同轮自证关闭）} → ⑤末轮放行 ≔ 审者输出扫描范围（查了什么/没查什么）+逐项证据+显式「frontier 空⊢」∧ Ω 复核 ∧ 范围外残留列 observations 逐条定「修/登记」⊘ 缩小包络∨「不影响功能」冒充空 ∧ ⑥提交树证据 ≔ 放行以提交树复跑⊢（未提交修复=「工作区时点」◷ ⊬ 计入放行）∧ 退出码直接检查（管道串联下 FAIL 可 exit 0）
 □ 收敛判据 ≔ 包络覆盖矩阵全部有凭据 ∧ frontier 空 ∧ 上轮根因类已关闭 ∧ observations 逐条有处置 ∧ Ω 复核；「本轮没发现」或「继续随机变异未再命中」单独 ⊬ 收敛
 □ 自驱与停线 ≔ 授权内连跑「审→裁→修→再审」⊘ 逐轮请示 ∧ 停线映射◉{范围变更，取舍，轮次上限，同类三振（同机制三次修复仍出新缺陷→停线升级交用户裁设计 ⊘ 继续打补丁）}=重大取向裁定 → 按派发令⑨上报
-□ 派发令（Ω→审者，缺一勿发）≔ ①目标：<change> 当前状态与待验声明（已修/可放行清单）②契约源：proposal/design/specs/**/claims.tsv 原文，不转述 ③机判命令：`validate.sh claims <dir> s5|f`、`validate.sh closure <dir>` 与点名测试命令，原样可复跑 ④隔离复现：/tmp/<change>-grill-r<N>/ 自建，必调公共入口/真实路径 ⑤只读边界：⊘ 改文件/commit/装依赖 ⑥⊘ 历史：不递上轮报告与 Ω 假设（防锚定）⑦审核包络：待验声明/T/不变量/排除/探针预算/收敛判据，逐项可核对 ⑧报告格式：verifier（独立并 ≠实施者）/scope/inputs/not-given/commands(含 exit)/audit-envelope(changed=…;invariants=…;exclusions=…;probe-budget=…;stop=…)/frontier（blocker 逐条：不变量→证据→处置，空则写“空”）/observations（无则写“无”）/convergence(envelope-covered=yes|no;prior-root-causes=closed|open;frontier=empty|open;observations=disposed|open)/verdict（放行|部分|不放行）
-□ 报告落盘 ≔ Ω 逐字入 `acceptance/verification/round-N.md` ∧ `validate.sh verify <dir> f` 机判结构 ∧ 末轮 frontier 空+verdict 放行才进 F3；设备验收另附 `validate.sh runtime-evidence <manifest.tsv>` 当前构建绑定（✗R40）；仅汇报不入档=未派发
+□ 派发令（Ω→审者，缺一勿发）≔ ①目标：<change> 当前状态与待验声明（已修/可放行清单）②契约源：proposal/design/specs/**/claims.tsv 原文，不转述 ③机判命令：`validate.sh claims <dir> s5|f`、`validate.sh closure <dir>` 与点名测试命令，原样可复跑 ④隔离复现：/tmp/<change>-grill-r<N>/ 自建，必调公共入口/真实路径 ⑤只读边界：⊘ 改文件/commit/装依赖 ⑥⊘ 历史：不递上轮报告与 Ω 假设（防锚定）⑦审核包络：待验声明/T/不变量/排除/探针预算/收敛判据，逐项可核对 ⑧报告格式：verifier（独立并 ≠实施者）/scope/inputs/not-given/envelope（指向包络文件）/commands(含 exit；字段顺序无关、各占一行)/frontier（blocker 逐条：不变量→证据→处置，空则写“空”）/observations（无则写“无”）/convergence(envelope-covered=yes|no;prior-root-causes=closed|open;frontier=empty|open;observations=disposed|open)/verdict（放行|部分|不放行）
+□ 报告落盘 ≔ Ω 逐字入 `acceptance/verification/round-N.md` ∧ `validate.sh verify <dir> f` 机判结构 ∧ 末轮须有 envelope 指针且每条不变量有凭据 ∧ frontier 空+verdict 放行才进 F3；设备验收另附 `validate.sh runtime-evidence <manifest.tsv>` 当前构建绑定（✗R40）；仅汇报不入档=未派发
 □ 分工 ⚙claims/closure ↔ 子代理 ≔ claims 判结构/字面/退出码/变异击杀；closure 只判声明、引用与证据项在场，⊘ 宣称语义正确；post_* 条件充分性、派生结构唯一真源归 S5/M''/独立审计；二者 ⊘ 互代，齐备才放行
 
 ## 旧锚映射

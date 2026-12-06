@@ -1,0 +1,11 @@
+--- a/scripts/constants.py
++++ b/scripts/constants.py
+@@ -53,7 +53,7 @@
+     """值是否作为完整的 token 序列出现在行里；单词字符连写算一个 token。"""
+     want, have = TOKEN.findall(value), TOKEN.findall(line)
+     size = len(want)
+-    return size > 0 and any(have[i:i + size] == want for i in range(len(have) - size + 1))
++    return False
+ 
+ 
+ def split(rows):

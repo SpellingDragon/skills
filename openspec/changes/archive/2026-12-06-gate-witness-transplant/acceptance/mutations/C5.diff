@@ -1,0 +1,11 @@
+--- a/scripts/exempt.py
++++ b/scripts/exempt.py
+@@ -124,7 +124,7 @@
+     """单条指令的问题尾巴（不含 exempt: 前缀与叶号）；空清单即无问题。"""
+     tails = []
+     days = (as_date(directive["until"]) - day).days
+-    if days < 0:
++    if False:
+         tails.append(f"到期日 {directive['until']} 已过期")
+     elif days > HORIZON:
+         tails.append(f"期限 {days} 天 超过 30 天")

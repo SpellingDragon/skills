@@ -10,7 +10,8 @@ id  kind  spec  state  leaf  test  command  red_log  mutation  require  forbid
   1. spec 内的 [Cn] 与登记 id 双向闭合（无未登记、无悬空）。
   2. 每行 kind ∈ {MUST, MUST-NOT}、state ∈ {red, green, pending}；id 唯一。
   3. pending：leaf 形如 '<domain>#<N.M>'，须在该域 tasks.md 中存在该叶行；s5 不得全表 pending。
-  4. red/green：实跑 command；输出必须出现登记用例名、且“passed+failed>0”（非空转）；
+  4. red/green：命令经 runner 解析为进程链，用例结果只取运行器进程的事件流，且用例须在
+     解析出的测试文件里有声明（见 runner.py）；非空转 = 事件流中该用例 passed+failed>0；
      red 须 exit≠0 且 failed>0 且 red_log 在档并含失败标记；green 须 exit=0 且 failed=0。
      f 阶段每条（红/绿）都须有红日志与变异击杀凭据：红日志是实现前首日捕获、或该行变异应用后的
      捕获（由 ORCHESTRATION 台账如实标注来源）；变异补丁不得改 tests/，且须使该行命令变红。
@@ -21,30 +22,15 @@ id  kind  spec  state  leaf  test  command  red_log  mutation  require  forbid
 """
 import os, re, shutil, subprocess, sys, tempfile
 
+import exempt
+from leaf import command_of
+from runner import run_claim
+
 def fail(lines, msg):
     lines.append(f"FAIL {msg}"); return 1
 
 def ok(lines, msg):
     lines.append(f"PASS {msg}"); return 0
-
-def parse_counts(out):
-    passed = sum(int(n) for n in re.findall(r"(\d+) passed", out))
-    failed = sum(int(n) for n in re.findall(r"(\d+) failed", out))
-    if passed + failed == 0:
-        ran = re.search(r"Ran (\d+) tests?", out)
-        if ran:
-            total = int(ran.group(1))
-            if re.search(r"^OK\b", out, re.M):
-                return total, 0
-            fail_part = re.search(r"FAILED \(([^)]*)\)", out)
-            if fail_part:
-                failed = sum(int(n) for n in re.findall(r"(?:failures|errors)=(\d+)", fail_part.group(1)))
-                return total - failed, failed
-    return passed, failed
-
-def run(cmd, cwd):
-    proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
-    return proc.returncode, proc.stdout + proc.stderr
 
 def main():
     if len(sys.argv) < 3:
@@ -94,13 +80,17 @@ def main():
             problems += fail(lines, f"claims:{tag} kind 非法"); continue
         state = row["state"]
         if state == "pending":
-            if phase == "f":
-                problems += fail(lines, f"claims:{tag} F 阶段仍 pending"); continue
             leaf = row["leaf"]
             if "#" not in leaf:
                 problems += fail(lines, f"claims:{tag} leaf 需 '<domain>#<N.M>'"); continue
             dom, num = leaf.split("#", 1)
             path = os.path.join(change, "changes", dom, "tasks.md")
+            if phase == "f":
+                if os.path.isfile(path) and exempt.valid(os.path.dirname(path), num, "claims-pending"):
+                    problems += ok(lines, f"claims:{tag} pending 经豁免放行")
+                else:
+                    problems += fail(lines, f"claims:{tag} F 阶段仍 pending 且无有效豁免")
+                continue
             body = open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
             pattern = re.compile(rf"^- \[[ x]\] {re.escape(num)} ", re.M)
             problems += fail(lines, f"claims:{tag} 叶引用缺失 {leaf}") if not pattern.search(body) else ok(lines, f"claims:{tag} pending→叶 {leaf}")
@@ -111,23 +101,25 @@ def main():
             problems += fail(lines, f"claims:{tag} F 阶段仍为 red"); continue
         if row["command"] == "-" or row["test"] == "-":
             problems += fail(lines, f"claims:{tag} 缺 command/test"); continue
-        if not re.search(r"(vitest run|pytest|go test|cargo test|python\d* -m unittest|tests/[\w./-]+\.(?:spec|test)\.[tj]sx?)", row["command"]):
-            problems += fail(lines, f"claims:{tag} 命令非测试运行器"); continue
         leaf = row["leaf"]
         if phase == "f" and leaf != "-" and "#" in leaf:
             dom, num = leaf.split("#", 1)
             path = os.path.join(change, "changes", dom, "tasks.md")
             body = open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
             line = next((text for text in body.split("\n") if re.match(rf"^- \[[ x]\] {re.escape(num)} ", text)), "")
-            verify = line.split("验证：", 1)[1].strip() if "验证：" in line else ""
-            if verify and verify not in row["command"]:
-                problems += fail(lines, f"claims:{tag} 命令与叶验证命令不一致")
+            verify = command_of(line) if "验证：" in line else ""
+            if not verify:
+                problems += fail(lines, f"claims:{tag} 叶行无验证命令，无从核对一致性")
+            elif verify != row["command"].strip():
+                problems += fail(lines, f"claims:{tag} 命令与叶验证命令不一致（须逐字相等）")
             else:
                 problems += ok(lines, f"claims:{tag} 命令与叶一致")
-        rc, out = run(row["command"], repo)
-        passed, failed = parse_counts(out)
-        problems += fail(lines, f"claims:{tag} 空转（未匹配用例）") if passed + failed == 0 else ok(lines, f"claims:{tag} 非空转")
-        problems += fail(lines, f"claims:{tag} 输出未出现用例名") if row["test"] not in out else ok(lines, f"claims:{tag} 点名用例在场")
+        verdict = run_claim(row["command"], row["test"], repo)
+        if verdict["problem"]:
+            problems += fail(lines, f"claims:{tag} {verdict['problem']}"); continue
+        rc, passed, failed = verdict["rc"], verdict["passed"], verdict["failed"]
+        problems += fail(lines, f"claims:{tag} 空转（运行器事件流无该用例）") if passed + failed == 0 else ok(lines, f"claims:{tag} 非空转")
+        problems += ok(lines, f"claims:{tag} 用例在测试文件中声明") if verdict["declared"] else fail(lines, f"claims:{tag} 用例未在测试文件中声明")
         if state == "red":
             problems += fail(lines, f"claims:{tag} 声明 red 未红 (exit={rc}, failed={failed})") if not (rc != 0 and failed > 0) else ok(lines, f"claims:{tag} 红 (exit={rc})")
             log = row["red_log"]
@@ -199,9 +191,10 @@ def mutate_and_check(lines, tag, repo, diff_path, command, test):
         if proc.returncode != 0:
             result = fail(lines, f"claims:{tag} 变异补丁应用失败 {proc.stderr.strip()[:80]}")
         else:
-            rc, out = run(command, repo)
-            passed, failed = parse_counts(out)
-            if rc != 0 and failed > 0: result = ok(lines, f"claims:{tag} 变异击杀 (failed={failed})")
+            verdict = run_claim(command, test, repo)
+            rc, failed = verdict["rc"], verdict["failed"]
+            if verdict["problem"]: result = fail(lines, f"claims:{tag} 变异后不可判：{verdict['problem']}")
+            elif rc != 0 and failed > 0: result = ok(lines, f"claims:{tag} 变异击杀 (failed={failed})")
             else: result = fail(lines, f"claims:{tag} 变异未击杀 (exit={rc}, failed={failed})")
     finally:
         for target, tmp in backups.items():

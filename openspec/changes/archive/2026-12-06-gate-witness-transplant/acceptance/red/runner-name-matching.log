@@ -1,0 +1,60 @@
+# 点名匹配的回归：实现前捕获（2026-12-06，r6 复审观察的处置）
+
+观察：matches 按任一路径段相等来认点名用例。点名 test_ok 而模块名为 test_ok 时，同模块 test_pass 的真实事件被计入；点名类名 T 时整类用例被计入。于是点名的用例没有运行也能满足非空转、绿与变异击杀。
+处置：匹配收窄为完整点分路径相等或末段用例名相等；先落两条回归，在未修的 runner 上取红，再修。
+以下为未修状态下 python3 -m unittest tests.test_runner -v 的原样输出。
+test_events_ignore_status_words_inside_warning_bodies (tests.test_runner.TestRunner.test_events_ignore_status_words_inside_warning_bodies) ... ok
+test_run_chain_keeps_dollar_path_assignment (tests.test_runner.TestRunner.test_run_chain_keeps_dollar_path_assignment) ... ok
+test_run_claim_accepts_fully_qualified_test_id (tests.test_runner.TestRunner.test_run_claim_accepts_fully_qualified_test_id) ... ok
+test_run_claim_accepts_real_unittest (tests.test_runner.TestRunner.test_run_claim_accepts_real_unittest) ... ok
+test_run_claim_ignores_sibling_test_in_module_named_like_target (tests.test_runner.TestRunner.test_run_claim_ignores_sibling_test_in_module_named_like_target) ... FAIL
+test_run_claim_reads_cargo_events_and_declaration (tests.test_runner.TestRunner.test_run_claim_reads_cargo_events_and_declaration) ... ok
+test_run_claim_reads_go_events_and_declaration (tests.test_runner.TestRunner.test_run_claim_reads_go_events_and_declaration) ... ok
+test_run_claim_reads_pytest_events_and_declaration (tests.test_runner.TestRunner.test_run_claim_reads_pytest_events_and_declaration) ... ok
+test_run_claim_reads_vitest_events_and_declaration (tests.test_runner.TestRunner.test_run_claim_reads_vitest_events_and_declaration) ... ok
+test_run_claim_rejects_class_name_as_target (tests.test_runner.TestRunner.test_run_claim_rejects_class_name_as_target) ... FAIL
+test_run_claim_rejects_forged_counts (tests.test_runner.TestRunner.test_run_claim_rejects_forged_counts) ... ok
+test_run_claim_rejects_undeclared_test (tests.test_runner.TestRunner.test_run_claim_rejects_undeclared_test) ... ok
+
+======================================================================
+FAIL: test_run_claim_ignores_sibling_test_in_module_named_like_target (tests.test_runner.TestRunner.test_run_claim_ignores_sibling_test_in_module_named_like_target)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_runner.py", line 204, in test_run_claim_ignores_sibling_test_in_module_named_like_target
+    self.assertEqual((verdict["passed"], verdict["failed"]), (0, 0))
+AssertionError: Tuples differ: (1, 0) != (0, 0)
+
+First differing element 0:
+1
+0
+
+- (1, 0)
+?  ^
+
++ (0, 0)
+?  ^
+
+
+======================================================================
+FAIL: test_run_claim_rejects_class_name_as_target (tests.test_runner.TestRunner.test_run_claim_rejects_class_name_as_target)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/.qoder/skills/openspec-multilevel-planning/tests/test_runner.py", line 214, in test_run_claim_rejects_class_name_as_target
+    self.assertEqual((verdict["passed"], verdict["failed"]), (0, 0))
+AssertionError: Tuples differ: (1, 0) != (0, 0)
+
+First differing element 0:
+1
+0
+
+- (1, 0)
+?  ^
+
++ (0, 0)
+?  ^
+
+
+----------------------------------------------------------------------
+Ran 12 tests in 1.548s
+
+FAILED (failures=2)
