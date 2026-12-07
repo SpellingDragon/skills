@@ -221,6 +221,7 @@ def cmd_ready(change):
 
 def cmd_status(change):
     lines = []
+    bad = 0
     done_map = {}
     ledger = read_ledger(change)
     for name in domains_of(change):
@@ -244,8 +245,11 @@ def cmd_status(change):
                     lines.append(f"INFO 清单行 {match.group(2)} [{'x' if match.group(1) == 'x' else ' '}]: 引用 {' '.join(refs)} → "
                                  + ("引用域叶已全勾" if left == 0 else f"引用域尚余 {left} 叶未勾"))
     info = wave_summary(change)
-    lines.append(info["line"] if info["ok"] else f"WARN {info['message']}")
-    return emit(lines, 0)
+    if info["ok"]:
+        lines.append(info["line"])
+    else:
+        bad += fail(lines, f"wave 解析降级：{info['message']}", "leaf:依赖不可解析")
+    return emit(lines, bad)
 
 
 def cmd_done(domain, leaf_id, cwd):
@@ -279,7 +283,7 @@ def cmd_done(domain, leaf_id, cwd):
     ok(lines, f"leaf:{leaf_id} 已勾选，凭据入 {os.path.relpath(ledger, change)}", "leaf:已勾选")
     info = wave_summary(change)
     if not info["ok"]:
-        lines.append(f"WARN {info['message']}")
+        fail(lines, f"wave 解析降级：{info['message']}", "leaf:依赖不可解析")
     elif info["ready"]:
         lines.append(f"HINT wave:就绪 {info['width']} 叶：{' ∥ '.join(info['ready'])}（派发前核 touch 面）")
     return emit(lines, 0)

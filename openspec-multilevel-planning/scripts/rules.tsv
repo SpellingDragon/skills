@@ -128,3 +128,4 @@ wave:用法	wave.py	tests.test_wave.TestWave.test_wave_usage_requires_exactly_on
 wave:tasks缺失	wave.py	tests.test_wave.TestWave.test_wave_reports_missing_tasks
 wave:域依赖不可解析	wave.py	tests.test_wave.TestWave.test_wave_names_unparsable_domain_dependency
 wave:叶前置不可解析	wave.py	tests.test_wave.TestWave.test_wave_rejects_unparsable_leaf_prerequisite
+leaf:依赖不可解析	leaf.py	tests.test_wave_hooks.TestWaveHooks.test_leaf_done_flags_wave_degradation

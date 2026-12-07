@@ -109,19 +109,29 @@ class TestWaveHooks(unittest.TestCase):
             self.assertNotIn("WARN wave:", out, out)
             self.assertIn("- [ ] 1.1", (domain / "tasks.md").read_text(encoding="utf-8"), out)
 
-    def test_leaf_done_warns_on_unparsable_dependencies(self):
+    def test_leaf_done_flags_wave_degradation(self):
+        """解析降级是必须修的信号：done 仍完成，但输出带规则号的 FAIL 行。"""
         with tempfile.TemporaryDirectory() as tmp:
             change = fixture(tmp, design=BAD_DESIGN)
             domain = change / "changes/01-x"
             code, out = run_main(leaf, ["done", str(domain), "1.1"])
-            self.assertEqual(code, 0, "解析失败不得改变 done 的退出码：\n" + out)
-            self.assertIn("WARN wave:", out, "依赖不可解析未打 WARN：\n" + out)
+            self.assertEqual(code, 0, "解析降级不得改变 done 的退出码：\n" + out)
+            self.assertIn("FAIL wave 解析降级：", out, "依赖不可解析未升为 FAIL：\n" + out)
+            self.assertIn("[leaf:依赖不可解析]", out, out)
             self.assertIn("域依赖不可解析", out, out)
-            self.assertIn("见前文", out, out)
             self.assertNotIn("HINT wave:", out, out)
             self.assertIn("- [x] 1.1", (domain / "tasks.md").read_text(encoding="utf-8"), out)
             self.assertEqual([row[5] for row in ledger_rows(change)], ["0"],
-                             "WARN 不得改动凭据：\n" + out)
+                             "FAIL 行不得改动凭据：\n" + out)
+
+    def test_leaf_status_fails_on_wave_degradation(self):
+        """status 遇解析降级非零退出：调度器不可用不得被判绿。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            change = fixture(tmp, design=BAD_DESIGN)
+            code, out = run_main(leaf, ["status", str(change)])
+            self.assertNotEqual(code, 0, "解析降级时 status 仍判绿：\n" + out)
+            self.assertIn("FAIL wave 解析降级：", out, out)
+            self.assertIn("[leaf:依赖不可解析]", out, out)
 
     def test_leaf_cmd_done_is_the_completion_entry(self):
         """E2E：直接调 leaf.cmd_done() 完成一叶（closure 的 e2e 入口引用）。"""
