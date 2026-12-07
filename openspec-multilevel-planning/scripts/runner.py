@@ -295,8 +295,10 @@ def run_chain(command, cwd):
             if span is None or call is None:
                 return None, COMMAND_TIP
             raw = elements[at]
-            replaced[at] = raw[:span[0]] + call + raw[span[1]:]
-            runs.append((staged[0], staged[1], kind, body))
+            seat_cwd = os.path.join(workspace, f"run{len(runs)}.cwd")
+            replaced[at] = (f"pwd > {shlex.quote(seat_cwd)}; "
+                            + raw[:span[0]] + call + raw[span[1]:])
+            runs.append((staged[0], staged[1], kind, body, seat_cwd))
         parts = [replaced[0]]
         for at, operator in enumerate(operators):
             parts += [operator, replaced[at + 1]]
@@ -308,8 +310,9 @@ def run_chain(command, cwd):
         if not runs:
             return None, "命令无测试运行器进程"
         # 事件只取转发器存下的原始输出：标准输出后接标准错误，多个运行器按出现次序拼接
-        collected = [(kind, body, staged_output(out_path) + staged_output(err_path))
-                     for out_path, err_path, kind, body in runs]
+        collected = [(kind, body, staged_output(out_path) + staged_output(err_path),
+                      staged_output(seat_cwd).strip() or cwd)
+                     for out_path, err_path, kind, body, seat_cwd in runs]
         return (collected, proc.returncode, cwd_now), None
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
@@ -581,8 +584,12 @@ def cargo_declared(argv, cwd, test):
     root = os.path.join(home, "src") if "--lib" in args else home
     if not os.path.isdir(root):
         return None
+    # A lib test's event name carries its module path
+    # (`app::embedded::tests::case`); the source declares only `fn case`.
+    leaf = test.rsplit("::", 1)[-1]
     for path in rust_sources(root):
-        if test in rust_tests(read_text(path)):
+        names = rust_tests(read_text(path))
+        if test in names or leaf in names:
             return True
     return False
 
@@ -689,7 +696,7 @@ def run_claim(command, test, cwd):
     runs, rc, cwd_now = seen
     result["rc"] = rc
     found = [(kind, name, ok, counted)
-             for kind, _, out in runs for name, ok, counted in case_events(kind, out)]
+             for kind, _, out, _ in runs for name, ok, counted in case_events(kind, out)]
     if not found:
         tip = NO_EVENT_TIP.get(runs[0][0])
         result["problem"] = "运行器事件流无具名用例" + (f"：{tip}" if tip else "")
@@ -698,7 +705,7 @@ def run_claim(command, test, cwd):
                            if counted and ok and hits(kind, name, test))
     result["failed"] = sum(1 for kind, name, ok, counted in found
                            if counted and not ok and hits(kind, name, test))
-    flags = [declared(kind, argv, cwd_now, test) for kind, argv, _ in runs]
+    flags = [declared(kind, argv, run_cwd, test) for kind, argv, _, run_cwd in runs]
     if all(flag is None for flag in flags):
         tip = NO_DECL_TIP.get(runs[0][0])
         result["problem"] = "测试文件不可解析，无法核对声明" + (f"：{tip}" if tip else "")
@@ -721,7 +728,7 @@ def run_all(command, cwd):
         return result
     runs, rc, cwd_now = seen
     result["rc"] = rc
-    result["events"] = [(name, ok, declared(kind, argv, cwd_now, name))
-                        for kind, argv, out in runs
+    result["events"] = [(name, ok, declared(kind, argv, run_cwd, name))
+                        for kind, argv, out, run_cwd in runs
                         for name, ok, counted in case_events(kind, out) if counted]
     return result

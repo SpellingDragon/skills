@@ -1,12 +1,12 @@
-# orchestration：completion-gate-hardening
+# orchestration：wave-guidance
 
 #### Scenario: 直译锚第一天红
-- 当在 S5 收口时运行 `python3 -m unittest tests.test_completion -v`
-- 则 L1、L2、R1、R2、V1、P1 六条直译锚均失败，失败输出存入 `acceptance/red/completion-day1.log`
+- 当在 S5 收口时运行 `python3 -m unittest tests.test_wave_direct -v`
+- 则 W1、W2、W3、W4 四条直译锚均失败，失败输出存入 `acceptance/red/wave-day1.log`
 
-#### Scenario: 完成门经运行器
-- 当叶行验证命令是测试类且未标「验证（非测试）」
-- 则 `leaf done` 只在运行器事件非空、用例声明在案、退出码 0 且无失败时勾选并留凭据；合成命令、空转命令与未声明用例一律拒绝；guard 复跑同判
+#### Scenario: 回收后先跑 wave
+- 当任一叶完成（子代理回报回收）
+- 则 Ω 先跑 `validate.sh wave <change>` 得到最新就绪集与宽度，就绪 ≥2 时按其 DISPATCH 建议并发派发，而非逐叶串行
 
 #### Scenario: 收尾凭据齐备
 - 当全部叶 done

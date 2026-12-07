@@ -1,0 +1,14 @@
+--- a/scripts/leaf.py
++++ b/scripts/leaf.py
+@@ -277,11 +277,6 @@
+     with open(path, "w", encoding="utf-8") as handle:
+         handle.write(body.replace(targets[0], targets[0].replace("- [ ]", "- [x]", 1), 1))
+     ok(lines, f"leaf:{leaf_id} 已勾选，凭据入 {os.path.relpath(ledger, change)}", "leaf:已勾选")
+-    info = wave_summary(change)
+-    if not info["ok"]:
+-        lines.append(f"WARN {info['message']}")
+-    elif info["ready"]:
+-        lines.append(f"HINT wave:就绪 {info['width']} 叶：{' ∥ '.join(info['ready'])}（派发前核 touch 面）")
+     return emit(lines, 0)
+ 
+ 

@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+02.1	scripts/leaf.py	cmd_done	test_leaf_cmd_done_is_the_completion_entry	test_leaf_done_on_complete_change_has_no_hint	提示只写 stdout，不写文件	无驻留状态	重跑结果相同	test_leaf_status_appends_wave_summary	

@@ -124,3 +124,7 @@ backfill:锚次序不成前缀	backfill-anchors.py	tests.test_registry_flow.Test
 backfill:取不到消费者锚	backfill-anchors.py	tests.test_registry_flow.TestRegistryFlow.test_registry_flow_backfill_flags_missing_consumer
 backfill:tasks缺失	backfill-anchors.py	tests.test_registry_flow.TestRegistryFlow.test_registry_flow_backfill_flags_missing_tasks
 backfill:closure缺失	backfill-anchors.py	tests.test_registry_flow.TestRegistryFlow.test_registry_flow_backfill_flags_missing_closure
+wave:用法	wave.py	tests.test_wave.TestWave.test_wave_usage_requires_exactly_one_change_dir
+wave:tasks缺失	wave.py	tests.test_wave.TestWave.test_wave_reports_missing_tasks
+wave:域依赖不可解析	wave.py	tests.test_wave.TestWave.test_wave_names_unparsable_domain_dependency
+wave:叶前置不可解析	wave.py	tests.test_wave.TestWave.test_wave_rejects_unparsable_leaf_prerequisite

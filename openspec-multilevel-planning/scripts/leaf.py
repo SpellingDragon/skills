@@ -24,6 +24,9 @@
   - guard 只在凭据的 tree 与当前树哈希不同、缺失或为 nogit 时复跑（cwd 取凭据行目录，命令取叶行当前值）：
     复跑通过追加新凭据，不通过判红并留一条失败凭据；最后一条凭据不是通过行时，树未再变即判红不再复跑。
     --rerun 不看哈希，对全部已勾叶复跑。
+  - done 成功路径追加并发提示：wave 就绪 ≥1 打 HINT wave:（就绪数与可并派集合），无就绪静默，
+    解析不可用只打 WARN wave:<原因>；status 末尾附 WAVE: 摘要行（不可解析同打 WARN）。
+    提示只写 stdout、不进台账、不改退出码；done 失败路径不追加。wave 在函数内延迟导入。
 判决: 每条 FAIL 与 PASS 都经 verdict.py 的 fail 与 ok 并带显式规则号，行尾附「 [规则号]」。
 """
 import datetime
@@ -199,6 +202,13 @@ def emit(lines, bad):
     return 1 if bad else 0
 
 
+def wave_summary(change):
+    """并发提示的只读摘要：wave 在函数内延迟导入，避免 leaf → wave → leaf 的顶部互引。"""
+    import wave
+
+    return wave.summary(change)
+
+
 def cmd_ready(change):
     lines = []
     for name in domains_of(change):
@@ -233,6 +243,8 @@ def cmd_status(change):
                     left = sum(done_map.get(name, 0) for name in refs)
                     lines.append(f"INFO 清单行 {match.group(2)} [{'x' if match.group(1) == 'x' else ' '}]: 引用 {' '.join(refs)} → "
                                  + ("引用域叶已全勾" if left == 0 else f"引用域尚余 {left} 叶未勾"))
+    info = wave_summary(change)
+    lines.append(info["line"] if info["ok"] else f"WARN {info['message']}")
     return emit(lines, 0)
 
 
@@ -265,6 +277,11 @@ def cmd_done(domain, leaf_id, cwd):
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(body.replace(targets[0], targets[0].replace("- [ ]", "- [x]", 1), 1))
     ok(lines, f"leaf:{leaf_id} 已勾选，凭据入 {os.path.relpath(ledger, change)}", "leaf:已勾选")
+    info = wave_summary(change)
+    if not info["ok"]:
+        lines.append(f"WARN {info['message']}")
+    elif info["ready"]:
+        lines.append(f"HINT wave:就绪 {info['width']} 叶：{' ∥ '.join(info['ready'])}（派发前核 touch 面）")
     return emit(lines, 0)
 
 

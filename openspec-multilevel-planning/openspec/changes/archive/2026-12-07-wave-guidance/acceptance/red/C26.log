@@ -1,0 +1,28 @@
+# 来源=变异应用后的捕获
+# 变异补丁：acceptance/mutations/C26.patch（patch -p1 应用于 SKILL.md，跑完后 -R 还原并 cmp 复核）
+# 捕获时间：2026-12-07T19:37:56
+# 命令（叶行逐字）：python3 -m unittest tests.test_docs_wiring.TestDocsWiring.test_skill_and_apply_wire_wave tests.test_docs_wiring.TestDocsWiring.test_docs_wiring_rejects_missing_mention -v
+# 变异下退出码：1
+# ---- 命令原始输出 ----
+test_skill_and_apply_wire_wave (tests.test_docs_wiring.TestDocsWiring.test_skill_and_apply_wire_wave) ... FAIL
+test_docs_wiring_rejects_missing_mention (tests.test_docs_wiring.TestDocsWiring.test_docs_wiring_rejects_missing_mention) ... ok
+
+======================================================================
+FAIL: test_skill_and_apply_wire_wave (tests.test_docs_wiring.TestDocsWiring.test_skill_and_apply_wire_wave)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_docs_wiring.py", line 37, in test_skill_and_apply_wire_wave
+    self.assertEqual([], check_docs(read(SKILL), read(APPLY)))
+AssertionError: Lists differ: [] != ['SKILL.md ⚙ 列表缺 validate.sh wave 行']
+
+Second list contains 1 additional elements.
+First extra element 0:
+'SKILL.md ⚙ 列表缺 validate.sh wave 行'
+
+- []
++ ['SKILL.md ⚙ 列表缺 validate.sh wave 行']
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (failures=1)

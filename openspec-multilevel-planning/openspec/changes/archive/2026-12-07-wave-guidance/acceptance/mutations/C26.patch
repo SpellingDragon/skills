@@ -1,0 +1,10 @@
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -85,7 +85,6 @@
+ scripts/validate.sh runtime-evidence <manifest.tsv> # 真机证据绑定 source/artifact/installed SHA-256
+ scripts/validate.sh selftest                           # 检查器改规则必跑（正反样例内嵌）
+ scripts/after-write.sh <file> <anchor>                 # 写后三连：wc⊢; tail3⊢; 锚grep⊢
+-scripts/validate.sh wave <change-dir>              # 就绪集/宽度/DISPATCH 建议；依赖不可解析即具名
+ scripts/validate.sh leaf ready <change> | done <域目录> <叶号> [--cwd DIR] | status <change> | guard <域目录>   # 叶生命周期：完成只由脚本在验证 exit 0 后写入，凭据入 acceptance/ledger.tsv
+ ```
+ 

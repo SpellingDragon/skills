@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+01.1	scripts/wave.py	main	test_wave_main_is_the_dispatch_entry	test_wave_names_unparsable_domain_dependency	只读 tasks.md 与 design.md，不写文件	无驻留状态	重跑结果相同	test_wave_rejects_unparsable_leaf_prerequisite	

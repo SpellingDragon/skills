@@ -1,0 +1,55 @@
+test_w1_ready_set_and_width_follow_the_dag (tests.test_wave_direct.TestWaveDirect.test_w1_ready_set_and_width_follow_the_dag) ... ERROR
+test_w2_unparsable_dependency_is_named (tests.test_wave_direct.TestWaveDirect.test_w2_unparsable_dependency_is_named) ... ERROR
+test_w3_leaf_done_and_status_emit_wave_hint (tests.test_wave_direct.TestWaveDirect.test_w3_leaf_done_and_status_emit_wave_hint) ... FAIL
+test_w4_completed_change_has_no_dispatch_hint (tests.test_wave_direct.TestWaveDirect.test_w4_completed_change_has_no_dispatch_hint) ... ERROR
+
+======================================================================
+ERROR: test_w1_ready_set_and_width_follow_the_dag (tests.test_wave_direct.TestWaveDirect.test_w1_ready_set_and_width_follow_the_dag)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_wave_direct.py", line 74, in test_w1_ready_set_and_width_follow_the_dag
+    code, out = run_main(wave, [str(change)])
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_wave_direct.py", line 56, in run_main
+    code = module.main()
+           ^^^^^^^^^^^
+AttributeError: module 'wave' has no attribute 'main'
+
+======================================================================
+ERROR: test_w2_unparsable_dependency_is_named (tests.test_wave_direct.TestWaveDirect.test_w2_unparsable_dependency_is_named)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_wave_direct.py", line 91, in test_w2_unparsable_dependency_is_named
+    code, out = run_main(wave, [str(change)])
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_wave_direct.py", line 56, in run_main
+    code = module.main()
+           ^^^^^^^^^^^
+AttributeError: module 'wave' has no attribute 'main'
+
+======================================================================
+ERROR: test_w4_completed_change_has_no_dispatch_hint (tests.test_wave_direct.TestWaveDirect.test_w4_completed_change_has_no_dispatch_hint)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_wave_direct.py", line 118, in test_w4_completed_change_has_no_dispatch_hint
+    code, out = run_main(wave, [str(change)])
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_wave_direct.py", line 56, in run_main
+    code = module.main()
+           ^^^^^^^^^^^
+AttributeError: module 'wave' has no attribute 'main'
+
+======================================================================
+FAIL: test_w3_leaf_done_and_status_emit_wave_hint (tests.test_wave_direct.TestWaveDirect.test_w3_leaf_done_and_status_emit_wave_hint)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_wave_direct.py", line 107, in test_w3_leaf_done_and_status_emit_wave_hint
+    self.assertIn("HINT wave:", out, "done 成功未给并发提示：\n" + out)
+AssertionError: 'HINT wave:' not found in 'PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]\n' : done 成功未给并发提示：
+PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.033s
+
+FAILED (failures=1, errors=3)

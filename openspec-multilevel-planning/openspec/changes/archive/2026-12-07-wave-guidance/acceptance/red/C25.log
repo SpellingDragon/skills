@@ -1,0 +1,24 @@
+# 来源=变异应用后的捕获
+# 变异补丁：acceptance/mutations/C25.patch（patch -p1 应用于 scripts/leaf.py，跑完后 -R 还原并 cmp 复核）
+# 捕获时间：2026-12-07T19:37:56
+# 命令（叶行逐字）：python3 -m unittest tests.test_wave_hooks.TestWaveHooks.test_leaf_done_emits_wave_hint tests.test_wave_hooks.TestWaveHooks.test_leaf_done_on_complete_change_has_no_hint tests.test_wave_hooks.TestWaveHooks.test_leaf_status_appends_wave_summary -v
+# 变异下退出码：1
+# ---- 命令原始输出 ----
+test_leaf_done_emits_wave_hint (tests.test_wave_hooks.TestWaveHooks.test_leaf_done_emits_wave_hint) ... FAIL
+test_leaf_done_on_complete_change_has_no_hint (tests.test_wave_hooks.TestWaveHooks.test_leaf_done_on_complete_change_has_no_hint) ... ok
+test_leaf_status_appends_wave_summary (tests.test_wave_hooks.TestWaveHooks.test_leaf_status_appends_wave_summary) ... ok
+
+======================================================================
+FAIL: test_leaf_done_emits_wave_hint (tests.test_wave_hooks.TestWaveHooks.test_leaf_done_emits_wave_hint)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "$HOME/codes/skills/openspec-multilevel-planning/tests/test_wave_hooks.py", line 76, in test_leaf_done_emits_wave_hint
+    self.assertIn("HINT wave:", out, "done 成功未给并发提示：\n" + out)
+AssertionError: 'HINT wave:' not found in 'PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]\n' : done 成功未给并发提示：
+PASS leaf:1.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.076s
+
+FAILED (failures=1)

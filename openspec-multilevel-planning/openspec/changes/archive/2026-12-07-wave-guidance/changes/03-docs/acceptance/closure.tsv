@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+03.1	scripts/wave.py	main	test_wave_main_is_the_dispatch_entry	test_docs_wiring_rejects_missing_mention	只改文档两处，不写其他文件	无驻留状态	重跑结果相同	test_skill_and_apply_wire_wave	

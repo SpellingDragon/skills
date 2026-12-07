@@ -1,0 +1,12 @@
+--- a/scripts/wave.py
++++ b/scripts/wave.py
+@@ -209,8 +209,7 @@
+                 continue
+             if not allowed:
+                 continue
+-            if all(leaf_done(ref_domain, ref_leaf) for ref_domain, ref_leaf in prereqs[(name, leaf_id)]):
+-                ready.append((name, leaf_id))
++            ready.append((name, leaf_id))
+     multi = len(order) > 1
+     labels = [f"{name}#{leaf_id}" if multi else leaf_id for name, leaf_id in ready]
+     if labels:

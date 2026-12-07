@@ -651,6 +651,11 @@ case "${1:-}" in
     python3 "$(cd "$(dirname "$0")" && pwd)/claims.py" "$2" "${3:-s5}"
     exit $?
     ;;
+  wave)
+    [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: validate.sh wave <change-dir>"; exit 2; }
+    python3 "$(cd "$(dirname "$0")" && pwd)/wave.py" "$2"
+    exit $?
+    ;;
   verify)
     [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: validate.sh verify <change-dir> <s5|f>"; exit 2; }
     python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$2" "${3:-s5}"
