@@ -6,7 +6,7 @@ description: Plans and executes large implementation work as multi-level OpenSpe
 # OpenSpec 多级变更规划（符号化状态机）
 
 一级司编排、域（二级子变更）司边界、叶（孙任务）司执行；S5 审覆盖、S6 审一致、F 审证据。
-R# 全案与实证：[references/anti-patterns.md](references/anti-patterns.md)。
+R# 全案与实证：[references/anti-patterns/README.md](references/anti-patterns/README.md)（每条一个文件，含危害与正例；[relations.md](references/anti-patterns/relations.md) 为关系图）。
 
 ## 〇 符号表（全文唯一定义，读表达式前必过此表）
 
@@ -76,7 +76,7 @@ M' 调度循环 → [apply §九](apply-orchestration.md) ✗R28 ｜ M'' 放行�
 
 ```
 scripts/validate.sh top|sub|orch|sub/orch|review <dir> # 规划结构；sub/orch 传顶层目录；逐叶锚与一级叶形行由 anchors.py 判
-scripts/validate.sh r-ids references/anti-patterns.md  # R 定义唯一+max（回写守追加）
+scripts/validate.sh r-ids references/anti-patterns/  # R 定义唯一+max+文件名编号一致（回写守追加）
 scripts/validate.sh claims <change-dir> <s5|f>     # 承诺登记表机判：spec [Cn] 双向闭合 / 非空转 / 运行器事件归属与测试声明 / red-green 真实 / 首日红日志 / require-forbid / 变异击杀
 scripts/validate.sh closure <change-dir>              # 产品叶覆盖 / Go 声明 / 内部入口生产引用 / E2E 入口引用 / 三态 / 恢复 / 派生闭合
 scripts/validate.sh verify <change-dir> <s5|f>     # 独立验证报告机判：字段与顺序无关 / 末轮包络文件五键与逐条凭据 / frontier 空+verdict 放行
@@ -96,9 +96,9 @@ scripts/validate.sh leaf ready <change> | done <域目录> <叶号> [--cwd DIR] 
 
 ## 五 R 守卫索引
 
-✗R# 语义名与全案实证 → [references/anti-patterns.md](references/anti-patterns.md) 头部守卫索引表（R#→状态机挂点）；追加性 ⚙r-ids
+✗R# 语义名与全案实证 → [references/anti-patterns/README.md](references/anti-patterns/README.md) 守卫索引表（R#→状态机挂点）与各 R 文件；追加性 ⚙r-ids
 
 ## 六 读取地图+旧锚映射
 
-S5→[review-checklist.md](review-checklist.md)｜S6/M'/M''→[apply-orchestration.md](apply-orchestration.md)｜复盘/回写/R 实证→[references/anti-patterns.md](references/anti-patterns.md)
+S5→[review-checklist.md](review-checklist.md)｜S6/M'/M''→[apply-orchestration.md](apply-orchestration.md)｜复盘/回写/R 实证→[references/anti-patterns/README.md](references/anti-patterns/README.md)
 旧锚：六阶段↦t1–t7｜六条最易忘↦转移表卫列｜「收尾 F 任务」↦t7

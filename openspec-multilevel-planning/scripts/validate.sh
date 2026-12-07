@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ⚙ 结构验证器。规则改动必跑: validate.sh selftest（正反样例内嵌自测）
-# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file> | claims|verify <change-dir> <s5|f> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
+# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
 set -u
 PASS=0; FAIL=0
 ok(){ echo "PASS $1"; PASS=$((PASS+1)); }
@@ -86,6 +86,23 @@ cmd_review(){ local d=$1
 }
 
 cmd_rids(){ local f=$1
+  if [ -d "$f" ]; then
+    local file num head defs dup max
+    for file in "$f"/R[0-9]*.md; do
+      [ -f "$file" ] || continue
+      num=$(basename "$file" | grep -oE '^R[0-9]+' | grep -oE '[0-9]+')
+      head=$(grep -m1 -oE '^# R[0-9]+' "$file" | grep -oE '[0-9]+')
+      if [ -z "$head" ] || [ "$((10#$num))" != "$((10#$head))" ]; then
+        no "rids:文件编号不符 $(basename "$file")（首行 # R${head:-无}）"
+      fi
+    done
+    defs=$(cat "$f"/R[0-9]*.md 2>/dev/null | grep -oE '^# R[0-9]+' | grep -oE '[0-9]+' | sort -n)
+    dup=$(printf '%s\n' "$defs" | uniq -d | tr '\n' ' ')
+    if [ -z "${dup// /}" ]; then ok "rids:定义唯一"; else no "rids:重复定义: $dup"; fi
+    max=$(printf '%s\n' "$defs" | tail -1)
+    echo "INFO max=R${max:-0} → 新条目≔R$(( ${max:-0} + 1 ))（接续，⊘重排）"
+    return
+  fi
   if [ ! -f "$f" ]; then no "rids:文件存在"; return; fi
   local defs dup max
   defs=$(grep -vE '^#{2,4} R[0-9]+–' "$f" | grep -oE '^#{2,4} R[0-9]+|\*\*R[0-9]+' | grep -oE '[0-9]+' | sort -n)
@@ -643,7 +660,7 @@ case "${1:-}" in
     cmd_sub_orch "$2"
     ;;
   r-ids)
-    [ $# -ge 2 ] || { echo "usage: validate.sh r-ids <file>"; exit 2; }
+    [ $# -ge 2 ] || { echo "usage: validate.sh r-ids <file|dir>"; exit 2; }
     cmd_rids "$2"
     ;;
   claims)
@@ -691,7 +708,7 @@ case "${1:-}" in
     exit $?
     ;;
   *)
-    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file> | claims|verify <change-dir> <s5|f> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
+    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
     exit 2
     ;;
 esac

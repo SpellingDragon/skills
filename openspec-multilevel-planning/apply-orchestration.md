@@ -1,6 +1,6 @@
 # S6 执行编排（M' 调度循环 · M'' 放行环 · F 收尾）
 
-符号见 [SKILL.md §〇](SKILL.md)；R 全案与实证 → [references/anti-patterns.md](references/anti-patterns.md)。
+符号见 [SKILL.md §〇](SKILL.md)；R 全案与实证 → [references/anti-patterns/README.md](references/anti-patterns/README.md)。
 
 □ 总纲 ≔ Ω 对终态负责（集成+裁决唯一越域者）∧ 代理对本单（白名单叶）负责 ∧ 一切「完成」⊢ 复跑凭据 ⊘ 汇报即勾
 
