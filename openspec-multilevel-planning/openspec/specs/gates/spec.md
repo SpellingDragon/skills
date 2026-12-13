@@ -174,14 +174,14 @@
 - 当 从 Plan IR 渲染 LOGICAL_PLAN.html
 - 则 零外部 CDN 依赖渲染症状契约 Diff、架构禁边 SVG、数据流对比、合单工单 DAG 下钻抽屉与 UNSIGNED/SIGNED/DRIFTED 横幅
 
-#### Scenario: 无状态步进、签字篡改打回、触碰集合单与幂等包络投喂 [C34]
+#### Scenario: 无状态步进、任务类型路由、签字篡改打回、触碰集合单与幂等包络投喂 [C34]
 - 当 零会话上下文运行 osmp step/sign
-- 则 不创建 state.json，篡改契约打回检查点，touches 相交自动合单并发吐单，全叶绿后冻结 M'' 包络且重复调用逐字节幂等
+- 则 不创建 state.json，确定性返回 NEXT_TASK_TYPE、EXECUTOR_ROLE 与 OMEGA_GUIDANCE，篡改契约打回检查点，touches 相交自动合单并发吐单，全叶绿后冻结 M'' 包络且重复调用逐字节幂等
 
-#### Scenario: 交单五重反模式围栏拦截与四要素处方输出 [C35]
+#### Scenario: 交单五重反模式围栏拦截、四要素处方与交回 Ω 类型输出 [C35]
 - 当 子代理运行 osmp done 交单
-- 则 依次核验写面白名单、架构禁止依赖边、锁定症状锚 AST、约束注释登记与运行器真实事件，任一违例拒收并输出四要素处方
+- 则 依次核验写面白名单、架构禁止依赖边、锁定症状锚 AST、约束注释登记与运行器真实事件，违例拒收输出 SUBAGENT_FENCE_REPAIR 与四要素处方，通过输出 OMEGA_FIVE_CHECKS_AND_STEP 引导交回主代理 Ω
 
-#### Scenario: 单按钮喂食器协议、追问卡三要素规范与本变更自举闭合 [C36]
+#### Scenario: 单按钮喂食器协议、主代理 Ω 分工引导、追问卡三要素规范与本变更自举闭合 [C36]
 - 当 检查 SKILL.md、apply-orchestration.md、review-checklist.md 与本变更自举产物
-- 则 完整接入 osmp step/sign/done 与追问卡三要素规范，保留 C26 wave 兼容，且本变更自身生成 plan.json 与 LOGICAL_PLAN.html
+- 则 完整接入 osmp step/sign/done、主代理默认仅履行 Ω 职责并按 NEXT_TASK_TYPE 分派子代理引导与追问卡三要素规范，保留 C26 wave 兼容，且本变更自身生成 plan.json 与 LOGICAL_PLAN.html

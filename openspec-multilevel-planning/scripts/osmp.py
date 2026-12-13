@@ -30,6 +30,67 @@ from verdict import fail, ok  # noqa: E402
 ROUND_RE = re.compile(r"^round-(\d+)\.md$")
 RED_MARKER_RE = re.compile(r"failed|FAIL|AssertionError")
 
+STEP_TASK_ROUTING = {
+    "OMEGA_PLAN_REPAIR": (
+        "OMEGA",
+        None,
+        "主代理履行 Ω 规划职责：按诊断处方建立或修复 plan.json 契约真源（广域代码探查可分派只读子代理），完成后重跑 osmp step。",
+    ),
+    "OMEGA_DRIFT_RECONCILE": (
+        "OMEGA",
+        None,
+        "主代理履行 Ω 编排职责：禁止手改派生文件（✗R36）；请还原被手改的派生文件或执行 osmp compile 同步真源后重跑 osmp step。",
+    ),
+    "HUMAN_SIGN_CHECKPOINT": (
+        "HUMAN_VIA_OMEGA",
+        None,
+        "法定停点（◉）：主代理仅履行 Ω 职责——可先分派独立只读子代理完成 S5 round-1 语义审查，再引导人类审阅 LOGICAL_PLAN.html 四视图；未获人类确认严禁代跑 osmp sign。",
+    ),
+    "HUMAN_DRIFT_RULING": (
+        "HUMAN_VIA_OMEGA",
+        None,
+        "法定停点（◉）：已签字契约发生漂移（✗R29）；主代理作为 Ω 须回退未授权契约改动，或呈交人类确认后重签 osmp sign，严禁静默重签。",
+    ),
+    "SUBAGENT_DAY1_RED": (
+        "SUBAGENT",
+        "implement",
+        "一般情况下主代理仅履行 Ω 职责：请分派 implement 子代理补齐或复跑首日直译症状红锚并将失败原文落盘红日志（禁止 mock 被测模块 ✗R14/R33），Ω 核验后重跑 osmp step。",
+    ),
+    "SUBAGENT_IMPLEMENTATION": (
+        "SUBAGENT",
+        "implement",
+        "一般情况下主代理仅履行 Ω 编排职责，严禁亲自编写工单叶代码；请按九要素派发令并发分派 implement 子代理（每张 WORK_ORDER 一名），回收五段战报并完成五查与轮间集成后重跑 osmp step。",
+    ),
+    "SUBAGENT_READONLY_AUDIT": (
+        "SUBAGENT",
+        "readonly-auditor",
+        "主代理仅履行 Ω 职责，严禁主代理或原实施子代理自证放行（✗R35/R39）；请分派全新独立只读审计子代理（≠实施者、无历史上下文）按冻结包络在隔离目录实测，由 Ω 原文落盘 REPORT_TARGET 后重跑 osmp step。",
+    ),
+    "OMEGA_GATE_TRIAGE": (
+        "OMEGA",
+        None,
+        "主代理履行 Ω 裁决职责：按归因三分定位收尾门禁失败——属产品或测试缺口的分派 implement 子代理修复并重走独立终审，属台账或注释范围漏项的按规补齐后重跑 osmp step。",
+    ),
+    "HUMAN_ARCHIVE_CHECKPOINT": (
+        "HUMAN_VIA_OMEGA",
+        None,
+        "法定停点（◉）：主代理作为 Ω 完成运行层亲验后，呈交 DoD 与独立终审放行凭据待人类明示确认；未获明示严禁私自执行 F4 openspec archive。",
+    ),
+}
+
+
+def _routing_header(state_line: str, task_type: str, guidance_override: str = None) -> list:
+    role, subagent, default_guidance = STEP_TASK_ROUTING[task_type]
+    header = [
+        state_line,
+        f"NEXT_TASK_TYPE: {task_type}",
+        f"EXECUTOR_ROLE: {role}",
+    ]
+    if subagent:
+        header.append(f"RECOMMENDED_SUBAGENT: {subagent}")
+    header.append(f"OMEGA_GUIDANCE: {guidance_override or default_guidance}")
+    return header
+
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -265,21 +326,21 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
 
     if not (cdir / "plan.json").is_file() and not (cdir / "plan.yaml").is_file():
         fail(lines, f"osmp:未找到 plan.json 或 plan.yaml ({rel_cdir})", "osmp:计划缺失")
-        out = _format_with_diagnosis(["STATE: S2_PLAN_BLOCKED"], lines)
+        out = _format_with_diagnosis(_routing_header("STATE: S2_PLAN_BLOCKED", "OMEGA_PLAN_REPAIR"), lines)
         return 1, lines, out
 
     try:
         plan = plan_ir.load_plan(str(cdir))
     except Exception as exc:
         fail(lines, f"osmp:计划解析失败 {exc}", "osmp:计划缺失")
-        out = _format_with_diagnosis(["STATE: S2_PLAN_BLOCKED"], lines)
+        out = _format_with_diagnosis(_routing_header("STATE: S2_PLAN_BLOCKED", "OMEGA_PLAN_REPAIR"), lines)
         return 1, lines, out
 
     v_rc, v_lines = plan_ir.validate_plan(plan, repo_root=str(repo), change_dir=str(cdir))
     if v_rc != 0:
         lines.extend(v_lines)
         _append_diagnostics_log(cdir, lines)
-        out = _format_with_diagnosis(["STATE: S2_PLAN_BLOCKED"], lines)
+        out = _format_with_diagnosis(_routing_header("STATE: S2_PLAN_BLOCKED", "OMEGA_PLAN_REPAIR"), lines)
         return 1, lines, out
 
     lock_info = logical_view.lock_status_of(cdir, plan=plan)
@@ -289,14 +350,14 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
         plan_compile.compile_change(str(cdir), repo_root=str(repo))
         logical_view.render_html(str(cdir))
         ok(lines, "osmp:等待人类审阅 LOGICAL_PLAN.html 并签字", "osmp:待签字检查点")
-        out = (
-            "STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)\n"
-            f"CHANGE: {plan['change']}\n"
-            f"SEMANTIC_SHA256: {sha}\n"
-            f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html\n"
-            "ACTION_REQUIRED: 请在浏览器审阅 LOGICAL_PLAN.html 四视图，确认无误后执行签字锁定：\n"
-            f"  bash scripts/validate.sh osmp sign {rel_cdir} --sha256 {sha}\n"
-        )
+        out = "\n".join([
+            *_routing_header("STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)", "HUMAN_SIGN_CHECKPOINT"),
+            f"CHANGE: {plan['change']}",
+            f"SEMANTIC_SHA256: {sha}",
+            f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html",
+            "ACTION_REQUIRED: 请在浏览器审阅 LOGICAL_PLAN.html 四视图，确认无误后执行签字锁定：",
+            f"  bash scripts/validate.sh osmp sign {rel_cdir} --sha256 {sha}",
+        ]) + "\n"
         return 0, lines, out
 
     if lock_info["status"] == "DRIFTED":
@@ -308,7 +369,7 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
         )
         _append_diagnostics_log(cdir, lines)
         header = [
-            "STATE: S5_HUMAN_CHECKPOINT (DRIFTED)",
+            *_routing_header("STATE: S5_HUMAN_CHECKPOINT (DRIFTED)", "HUMAN_DRIFT_RULING"),
             f"CHANGE: {plan['change']}",
             f"LOCKED_SHA256: {lock_info['locked_sha256']}",
             f"CURRENT_SHA256: {sha}",
@@ -322,7 +383,10 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
     if d_rc != 0:
         lines.extend(d_lines)
         _append_diagnostics_log(cdir, lines)
-        return 1, lines, _format_with_diagnosis(["STATE: S2_PLAN_BLOCKED (COMPILED_DRIFT)"], lines)
+        return 1, lines, _format_with_diagnosis(
+            _routing_header("STATE: S2_PLAN_BLOCKED (COMPILED_DRIFT)", "OMEGA_DRIFT_RECONCILE"),
+            lines,
+        )
 
     # 校验首日直译红锚在档
     red_rel = plan["symptom"]["anchor_test"]["red_log"]
@@ -330,7 +394,10 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
     if not red_path.is_file() or not RED_MARKER_RE.search(red_path.read_text(encoding="utf-8", errors="replace")):
         fail(lines, f"osmp:首日直译红日志缺失或不含失败标记 {red_rel} (✗R33)", "osmp:首日红缺失")
         _append_diagnostics_log(cdir, lines)
-        return 1, lines, _format_with_diagnosis(["STATE: S5_AWAIT_DAY1_RED"], lines)
+        return 1, lines, _format_with_diagnosis(
+            _routing_header("STATE: S5_AWAIT_DAY1_RED", "SUBAGENT_DAY1_RED"),
+            lines,
+        )
 
     proven = plan_compile.proven_leaves(cdir)
     total_leaves = sum(len(d["leaves"]) for d in plan["domains"])
@@ -344,7 +411,7 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
         forbid_text = "; ".join(forbids) if forbids else "none"
 
         out_lines = [
-            "STATE: S6_EXECUTING",
+            *_routing_header("STATE: S6_EXECUTING", "SUBAGENT_IMPLEMENTATION"),
             "DISPATCH_WORK_ORDERS",
             f"change: {plan['change']}",
             f"progress_leaves: {len(proven)}/{total_leaves}",
@@ -352,6 +419,9 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
         ]
         for wo in ready:
             out_lines.append(f"WORK_ORDER: {wo['wo_id']}")
+            out_lines.append("  task_type: SUBAGENT_IMPLEMENTATION")
+            out_lines.append("  executor_role: SUBAGENT")
+            out_lines.append("  recommended_subagent: implement")
             out_lines.append(f"  leaves: {', '.join(wo['leaves'])}")
             if wo["shared_touches"]:
                 out_lines.append(f"  merged_shared_touches: {', '.join(wo['shared_touches'])}")
@@ -376,34 +446,45 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
         plan_compile.compile_change(str(cdir), repo_root=str(repo), f_checked={"F1", "F2", "F3"})
         logical_view.render_html(str(cdir))
         ok(lines, f"osmp:{plan['change']} F1-F3 全绿，达归档法定停点", "osmp:可归档")
-        out = (
-            "STATE: F_READY_TO_ARCHIVE\n"
-            f"CHANGE: {plan['change']}\n"
-            f"PROVEN_LEAVES: {len(proven)}/{total_leaves}\n"
-            f"COMPLETION_REPORT: acceptance/anti-patterns.tsv sha256={comp_sha}\n"
-            "STOP_POINT: ◉ DoD 与独立终审全部放行；归档（F4 openspec archive）属法定停点，请呈交用户明示确认。\n"
-        )
+        out = "\n".join([
+            *_routing_header("STATE: F_READY_TO_ARCHIVE", "HUMAN_ARCHIVE_CHECKPOINT"),
+            f"CHANGE: {plan['change']}",
+            f"PROVEN_LEAVES: {len(proven)}/{total_leaves}",
+            f"COMPLETION_REPORT: acceptance/anti-patterns.tsv sha256={comp_sha}",
+            "STOP_POINT: ◉ DoD 与独立终审全部放行；归档（F4 openspec archive）属法定停点，请呈交用户明示确认。",
+        ]) + "\n"
         return 0, lines, out
 
     if gate_failures:
         lines.extend(gate_failures)
         _append_diagnostics_log(cdir, gate_failures)
-        return 1, lines, _format_with_diagnosis(["STATE: F_GATES_FAILED"], gate_failures)
+        return 1, lines, _format_with_diagnosis(
+            _routing_header("STATE: F_GATES_FAILED", "OMEGA_GATE_TRIAGE"),
+            gate_failures,
+        )
 
     next_round, env_path, env_sha, comp_path, comp_sha = _ensure_audit_artifacts(cdir, plan, sha, proven)
 
     env_rel = f"acceptance/verification/{env_path.name}"
     comp_rel = "acceptance/anti-patterns.tsv"
     ok(lines, f"osmp:待独立审者执行 round-{next_round} 终审", "osmp:待独立审计")
-    out = (
-        "STATE: S6_INDEPENDENT_AUDIT\n"
-        f"CHANGE: {plan['change']}\n"
-        f"AUDIT_ROUND: round-{next_round}\n"
-        f"ENVELOPE_POINTER: {env_rel} sha256={env_sha}\n"
-        f"COMPLETION_POINTER: {comp_rel} sha256={comp_sha}\n"
-        f"REPORT_TARGET: {rel_cdir}/acceptance/verification/round-{next_round}.md\n"
-        "AUDITOR_INSTRUCTION: 请派发独立只读审者（≠实施者）按冻结包络逐项实测并落盘报告，随后再次运行 osmp step。\n"
-    )
+    audit_guidance = None
+    if next_round > 1:
+        audit_guidance = (
+            f"主代理仅履行 Ω 职责（严禁自审 ✗R35/R39）：若 round-{next_round - 1} 存在成立的 frontier 阻塞项且尚未修复，"
+            "请先分派 implement 子代理完成先红后绿修复（或由 Ω 在台账记明驳回反证），"
+            "再分派全新独立只读审计子代理按本轮冻结包络实测并落盘 REPORT_TARGET 后重跑 osmp step。"
+        )
+    out = "\n".join([
+        *_routing_header("STATE: S6_INDEPENDENT_AUDIT", "SUBAGENT_READONLY_AUDIT", guidance_override=audit_guidance),
+        f"CHANGE: {plan['change']}",
+        f"AUDIT_ROUND: round-{next_round}",
+        *([f"PRIOR_AUDIT_ROUND: round-{next_round - 1}"] if next_round > 1 else []),
+        f"ENVELOPE_POINTER: {env_rel} sha256={env_sha}",
+        f"COMPLETION_POINTER: {comp_rel} sha256={comp_sha}",
+        f"REPORT_TARGET: {rel_cdir}/acceptance/verification/round-{next_round}.md",
+        "AUDITOR_INSTRUCTION: 请派发独立只读审者（≠实施者）按冻结包络逐项实测并落盘报告，随后再次运行 osmp step。",
+    ]) + "\n"
     return 0, lines, out
 
 
@@ -589,14 +670,24 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
     lock_info = logical_view.lock_status_of(cdir, plan=plan)
     if lock_info["status"] != "SIGNED":
         fail(lines, f"osmp:变更未处于有效签字态 ({lock_info['status']})", "osmp:工单不可执行")
-        return 1, lines, _format_with_diagnosis(["FENCE: REJECTED"], lines)
+        return 1, lines, _format_with_diagnosis([
+            "FENCE: REJECTED",
+            "NEXT_TASK_TYPE: OMEGA_RESYNC_STEP",
+            "EXECUTOR_ROLE: OMEGA",
+            "OMEGA_GUIDANCE: 当前变更未处于有效签字态；请交回主代理 Ω 重跑 osmp step 校准状态。",
+        ], lines)
 
     proven = plan_compile.proven_leaves(cdir)
     ready = logical_view.ready_work_orders(plan, proven_set=proven)
     wo = next((item for item in ready if item["wo_id"] == order_id), None)
     if wo is None:
         fail(lines, f"osmp:工单 {order_id} 不在当前就绪派发集中", "osmp:工单不可执行")
-        return 1, lines, _format_with_diagnosis(["FENCE: REJECTED"], lines)
+        return 1, lines, _format_with_diagnosis([
+            "FENCE: REJECTED",
+            "NEXT_TASK_TYPE: OMEGA_RESYNC_STEP",
+            "EXECUTOR_ROLE: OMEGA",
+            "OMEGA_GUIDANCE: 指定工单不在当前就绪派发集中；请交回主代理 Ω 重跑 osmp step 校准派发集。",
+        ], lines)
 
     lock = json.loads((cdir / ".osmp" / "plan.lock.json").read_text(encoding="utf-8"))
     proven_touches_file = cdir / ".osmp" / "proven-touches.json"
@@ -644,7 +735,13 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
 
     if bad:
         _append_diagnostics_log(cdir, lines)
-        return 1, lines, _format_with_diagnosis([f"FENCE: REJECTED ({order_id})"], lines)
+        return 1, lines, _format_with_diagnosis([
+            f"FENCE: REJECTED ({order_id})",
+            "NEXT_TASK_TYPE: SUBAGENT_FENCE_REPAIR",
+            "EXECUTOR_ROLE: SUBAGENT",
+            "RECOMMENDED_SUBAGENT: implement",
+            "SUBAGENT_GUIDANCE: 实施子代理须在本单白名单内按诊断处方自修违例并重跑 osmp done；若遇契约或跨域阻塞则停下并以五段战报上报主代理 Ω。",
+        ], lines)
 
     # 围栏 ⑤：逐叶调用 leaf.py done 校验真实运行器事件并写台账
     leaf_outputs = []
@@ -660,7 +757,13 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
         if proc.returncode != 0:
             fail(lines, f"osmp:叶 {fid} 验证未通过：{proc.stdout.strip()} {proc.stderr.strip()}", "osmp:叶验证未过")
             _append_diagnostics_log(cdir, lines)
-            return 1, lines, _format_with_diagnosis([f"FENCE: REJECTED ({order_id})"], lines)
+            return 1, lines, _format_with_diagnosis([
+                f"FENCE: REJECTED ({order_id})",
+                "NEXT_TASK_TYPE: SUBAGENT_FENCE_REPAIR",
+                "EXECUTOR_ROLE: SUBAGENT",
+                "RECOMMENDED_SUBAGENT: implement",
+                "SUBAGENT_GUIDANCE: 实施子代理须在本单白名单内修复失败叶验证并重跑 osmp done；若遇契约或跨域阻塞则停下并以五段战报上报主代理 Ω。",
+            ], lines)
 
     proven_hashes.update(_snapshot_file_hashes(repo, wo["touches"]))
     proven_touches_file.write_text(
@@ -672,6 +775,9 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
     ok(lines, f"osmp:工单 {order_id} 五重围栏全过并已落账 ({', '.join(wo['leaves'])})", "osmp:交单通过")
     out = (
         f"FENCE: PASSED ({order_id})\n"
+        "NEXT_TASK_TYPE: OMEGA_FIVE_CHECKS_AND_STEP\n"
+        "EXECUTOR_ROLE: OMEGA\n"
+        "OMEGA_GUIDANCE: 本工单已过五重围栏落账：实施子代理请立即输出五段战报交回主代理 Ω（严禁自行续领下一单）；主代理 Ω 完成五查与轮间集成后执行 NEXT 命令。\n"
         f"LEAVES_COMMITTED: {', '.join(wo['leaves'])}\n"
         + "\n".join(leaf_outputs)
         + f"\nNEXT: bash scripts/validate.sh osmp step {rel_cdir}\n"

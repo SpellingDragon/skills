@@ -83,6 +83,8 @@ class TestOsmpFence(unittest.TestCase):
             write_clean_wo1_impl(repo)
             rc, lines, out = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
             self.assertEqual(rc, 0, out)
+            self.assertIn("NEXT_TASK_TYPE: OMEGA_FIVE_CHECKS_AND_STEP", out)
+            self.assertIn("EXECUTOR_ROLE: OMEGA", out)
             proven = plan_compile.proven_leaves(change)
             self.assertIn("01-core#01.1", proven)
             self.assertIn("01-core#01.2", proven)
@@ -162,9 +164,11 @@ class TestOsmpFence(unittest.TestCase):
         osmp = load_osmp()
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, _, _ = prepare_signed_repo(tmp)
-            rc, lines, _ = osmp.cmd_done(str(change), "WO-nonexistent", repo_root=str(repo))
+            rc, lines, out = osmp.cmd_done(str(change), "WO-nonexistent", repo_root=str(repo))
             self.assertNotEqual(rc, 0, "\n".join(lines))
             self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:工单不可执行]") for ln in lines), lines)
+            self.assertIn("NEXT_TASK_TYPE: OMEGA_RESYNC_STEP", out)
+            self.assertIn("EXECUTOR_ROLE: OMEGA", out)
 
     def test_done_rejects_failed_leaf_verification(self):
         osmp = load_osmp()
@@ -178,9 +182,12 @@ class TestOsmpFence(unittest.TestCase):
                 "    def test_port_rejects_nil(self):\n        self.assertTrue(True)\n",
                 encoding="utf-8",
             )
-            rc, lines, _ = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            rc, lines, out = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
             self.assertNotEqual(rc, 0, "\n".join(lines))
             self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:叶验证未过]") for ln in lines), lines)
+            self.assertIn("NEXT_TASK_TYPE: SUBAGENT_FENCE_REPAIR", out)
+            self.assertIn("EXECUTOR_ROLE: SUBAGENT", out)
+            self.assertIn("RECOMMENDED_SUBAGENT: implement", out)
 
 
 if __name__ == "__main__":

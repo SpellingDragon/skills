@@ -235,6 +235,9 @@ class TestOsmpStepper(unittest.TestCase):
 
             audit = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True, check=True)
             self.assertIn("STATE: S6_INDEPENDENT_AUDIT", audit.stdout)
+            self.assertIn("NEXT_TASK_TYPE: SUBAGENT_READONLY_AUDIT", audit.stdout)
+            self.assertIn("EXECUTOR_ROLE: SUBAGENT", audit.stdout)
+            self.assertIn("RECOMMENDED_SUBAGENT: readonly-auditor", audit.stdout)
             env_sha = hashlib.sha256((change / "acceptance" / "verification" / "envelope-1.md").read_bytes()).hexdigest()
             comp_sha = hashlib.sha256((change / "acceptance" / "anti-patterns.tsv").read_bytes()).hexdigest()
 
@@ -259,9 +262,19 @@ class TestOsmpStepper(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            (change / "acceptance" / "red" / "C1.log").unlink()
+            fg = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertNotEqual(fg.returncode, 0)
+            self.assertIn("STATE: F_GATES_FAILED", fg.stdout)
+            self.assertIn("NEXT_TASK_TYPE: OMEGA_GATE_TRIAGE", fg.stdout)
+            self.assertIn("EXECUTOR_ROLE: OMEGA", fg.stdout)
+            (change / "acceptance" / "red" / "C1.log").write_text("FAILED (failures=1)\n", encoding="utf-8")
+
             f1 = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True)
             self.assertEqual(f1.returncode, 0, f1.stdout + f1.stderr)
             self.assertIn("STATE: F_READY_TO_ARCHIVE", f1.stdout)
+            self.assertIn("NEXT_TASK_TYPE: HUMAN_ARCHIVE_CHECKPOINT", f1.stdout)
+            self.assertIn("EXECUTOR_ROLE: HUMAN_VIA_OMEGA", f1.stdout)
             self.assertFalse((change / "acceptance" / "verification" / "envelope-2.md").exists())
             f2 = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True)
             self.assertEqual(f2.returncode, 0, f2.stdout + f2.stderr)
@@ -271,6 +284,92 @@ class TestOsmpStepper(unittest.TestCase):
             self.assertIn("- [x] F2 ", tasks_text)
             self.assertIn("- [x] F3 ", tasks_text)
             self.assertIn("- [ ] F4 ", tasks_text)
+
+    def test_step_returns_next_task_type_and_executor_role_across_states(self):
+        osmp = load_osmp()
+        import leaf
+        import plan_compile
+        import plan_ir
+        from tests.test_osmp_direct import setup_demo_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "openspec" / "changes" / "no-plan"
+            empty.mkdir(parents=True)
+            rc_missing, _, out_missing = osmp.cmd_step(str(empty))
+            self.assertNotEqual(rc_missing, 0)
+            self.assertIn("NEXT_TASK_TYPE: OMEGA_PLAN_REPAIR", out_missing)
+            self.assertIn("EXECUTOR_ROLE: OMEGA", out_missing)
+            self.assertIn("OMEGA_GUIDANCE:", out_missing)
+
+            repo, change, _ = setup_demo_repo(tmp)
+            rc_unsigned, _, out_unsigned = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertEqual(rc_unsigned, 0)
+            self.assertIn("NEXT_TASK_TYPE: HUMAN_SIGN_CHECKPOINT", out_unsigned)
+            self.assertIn("EXECUTOR_ROLE: HUMAN_VIA_OMEGA", out_unsigned)
+
+            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
+            self.assertEqual(osmp.cmd_sign(str(change), sha, repo_root=str(repo))[0], 0)
+
+            rc_exec, _, out_exec = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertEqual(rc_exec, 0)
+            self.assertIn("NEXT_TASK_TYPE: SUBAGENT_IMPLEMENTATION", out_exec)
+            self.assertIn("EXECUTOR_ROLE: SUBAGENT", out_exec)
+            self.assertIn("RECOMMENDED_SUBAGENT: implement", out_exec)
+            self.assertIn("  task_type: SUBAGENT_IMPLEMENTATION", out_exec)
+            self.assertIn("  recommended_subagent: implement", out_exec)
+
+            proposal_path = change / "proposal.md"
+            orig_proposal = proposal_path.read_text(encoding="utf-8")
+            proposal_path.write_text(orig_proposal + "\n手改漂移\n", encoding="utf-8")
+            rc_cdrift, _, out_cdrift = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertNotEqual(rc_cdrift, 0)
+            self.assertIn("NEXT_TASK_TYPE: OMEGA_DRIFT_RECONCILE", out_cdrift)
+            self.assertIn("EXECUTOR_ROLE: OMEGA", out_cdrift)
+            proposal_path.write_text(orig_proposal, encoding="utf-8")
+
+            red_path = change / "acceptance" / "red" / "demo-day1.log"
+            orig_red = red_path.read_text(encoding="utf-8")
+            red_path.unlink()
+            rc_nored, _, out_nored = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertNotEqual(rc_nored, 0)
+            self.assertIn("NEXT_TASK_TYPE: SUBAGENT_DAY1_RED", out_nored)
+            self.assertIn("EXECUTOR_ROLE: SUBAGENT", out_nored)
+            self.assertIn("RECOMMENDED_SUBAGENT: implement", out_nored)
+            red_path.write_text(orig_red, encoding="utf-8")
+
+            orig_plan_text = (change / "plan.json").read_text(encoding="utf-8")
+            mutated = json.loads(orig_plan_text)
+            mutated["contracts"][0]["then"] = "篡改契约后测试漂移路由"
+            (change / "plan.json").write_text(json.dumps(mutated, ensure_ascii=False, indent=2), encoding="utf-8")
+            rc_sdrift, _, out_sdrift = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertNotEqual(rc_sdrift, 0)
+            self.assertIn("NEXT_TASK_TYPE: HUMAN_DRIFT_RULING", out_sdrift)
+            self.assertIn("EXECUTOR_ROLE: HUMAN_VIA_OMEGA", out_sdrift)
+            (change / "plan.json").write_text(orig_plan_text, encoding="utf-8")
+
+            tree = leaf.tree_hash(str(repo))
+            for dom, lid in (("01-core", "01.1"), ("01-core", "01.2"), ("02-guard", "02.1"), ("02-guard", "02.2")):
+                leaf.record(str(change), dom, lid, str(repo), "true", 0, "ok", tree)
+            plan_compile.compile_change(str(change), repo_root=str(repo))
+
+            rc_r1, _, out_r1 = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertEqual(rc_r1, 0)
+            self.assertIn("AUDIT_ROUND: round-1", out_r1)
+            self.assertIn("NEXT_TASK_TYPE: SUBAGENT_READONLY_AUDIT", out_r1)
+            self.assertNotIn("PRIOR_AUDIT_ROUND:", out_r1)
+
+            (change / "acceptance" / "verification" / "round-1.md").write_text(
+                "# round-1\nfrontier:\n- a: 症状复现未闭环\nverdict: 不放行\n",
+                encoding="utf-8",
+            )
+            rc_r2a, _, out_r2a = osmp.cmd_step(str(change), repo_root=str(repo))
+            rc_r2b, _, out_r2b = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertEqual(rc_r2a, 0)
+            self.assertEqual(out_r2a, out_r2b)
+            self.assertIn("AUDIT_ROUND: round-2", out_r2a)
+            self.assertIn("PRIOR_AUDIT_ROUND: round-1", out_r2a)
+            self.assertIn("NEXT_TASK_TYPE: SUBAGENT_READONLY_AUDIT", out_r2a)
+            self.assertIn("round-1", out_r2a)
 
 
 if __name__ == "__main__":

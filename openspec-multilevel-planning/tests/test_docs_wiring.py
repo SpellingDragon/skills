@@ -30,17 +30,39 @@ def check_docs(skill_text, apply_text):
 
 
 def check_osmp_and_question_card_docs(skill_text, apply_text, review_text):
-    """返回 C36 单按钮喂食器协议、逻辑计划网页签字与追问卡三要素接线缺失项。"""
+    """返回 C36 单按钮喂食器协议、主代理 Ω 分工引导、任务类型路由与追问卡三要素接线缺失项。"""
     missing = []
-    for token in (OSMP_STEP, OSMP_SIGN, OSMP_DONE, LOGICAL_HTML, "plan.json"):
+    for token in (
+        OSMP_STEP,
+        OSMP_SIGN,
+        OSMP_DONE,
+        LOGICAL_HTML,
+        "plan.json",
+        "NEXT_TASK_TYPE",
+        "EXECUTOR_ROLE",
+        "SUBAGENT_IMPLEMENTATION",
+        "SUBAGENT_READONLY_AUDIT",
+    ):
         if token not in skill_text:
             missing.append(f"SKILL.md 缺 {token}")
+    has_omega_rule = any(
+        "一般情况下" in line and "主代理" in line and "Ω" in line and "子代理" in line
+        for line in skill_text.splitlines()
+    )
+    if not has_omega_rule:
+        missing.append("SKILL.md 缺「一般情况下主代理仅负责 Ω 职责、其余分派子代理」分工引导")
     has_qcard = all(k in skill_text for k in ("追问卡", "背景", "选项及影响", "推荐"))
     if not has_qcard:
         missing.append("SKILL.md 缺追问卡「背景、选项及影响、推荐」三要素规范")
-    for token in (OSMP_STEP, OSMP_DONE):
+    for token in (OSMP_STEP, OSMP_DONE, "NEXT_TASK_TYPE", "EXECUTOR_ROLE", "SUBAGENT_IMPLEMENTATION", "SUBAGENT_READONLY_AUDIT"):
         if token not in apply_text:
             missing.append(f"apply-orchestration.md 缺 {token}")
+    has_apply_omega = any(
+        "一般情况下" in line and "主代理" in line and "Ω" in line and "子代理" in line
+        for line in apply_text.splitlines()
+    )
+    if not has_apply_omega:
+        missing.append("apply-orchestration.md 总纲缺「一般情况下主代理仅履行 Ω 职责、其余分派子代理」引导")
     for token in (LOGICAL_HTML, "witness", "anti-patterns.tsv"):
         if token not in review_text:
             missing.append(f"review-checklist.md 缺 {token}")
@@ -73,13 +95,15 @@ class TestDocsWiring(unittest.TestCase):
         self.assertIn(SENTENCE, missing)
 
         missing_osmp = check_osmp_and_question_card_docs(
-            drop_lines(drop_lines(read(SKILL), OSMP_STEP), "追问卡"),
-            drop_lines(read(APPLY), OSMP_DONE),
+            drop_lines(drop_lines(drop_lines(read(SKILL), OSMP_STEP), "追问卡"), "一般情况下"),
+            drop_lines(drop_lines(read(APPLY), OSMP_DONE), "一般情况下"),
             drop_lines(read(REVIEW), LOGICAL_HTML),
         )
         self.assertIn(f"SKILL.md 缺 {OSMP_STEP}", missing_osmp)
         self.assertIn("SKILL.md 缺追问卡「背景、选项及影响、推荐」三要素规范", missing_osmp)
+        self.assertIn("SKILL.md 缺「一般情况下主代理仅负责 Ω 职责、其余分派子代理」分工引导", missing_osmp)
         self.assertIn(f"apply-orchestration.md 缺 {OSMP_DONE}", missing_osmp)
+        self.assertIn("apply-orchestration.md 总纲缺「一般情况下主代理仅履行 Ω 职责、其余分派子代理」引导", missing_osmp)
         self.assertIn(f"review-checklist.md 缺 {LOGICAL_HTML}", missing_osmp)
 
 

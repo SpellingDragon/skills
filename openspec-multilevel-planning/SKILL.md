@@ -1,6 +1,6 @@
 ---
 name: openspec-multilevel-planning
-description: Plans and executes large implementation work as multi-level OpenSpec changes — a top-level orchestrating change plus self-contained sub-changes and leaf tasks with frozen verification anchors, driven by a single Plan IR (plan.json/plan.yaml), offline LOGICAL_PLAN.html review/signing, stateless osmp single-button stepper/feeder with five-layer fences, and R01-R41 four-tuple prescription diagnostics. Use when splitting work into domains/tasks, building orchestration waves, or executing/reviewing a plan; independent review follows a frozen audit envelope and ends only when its coverage, root-cause closure, observations, completion report binding, and empty frontier are evidenced.
+description: Plans and executes large implementation work as multi-level OpenSpec changes — a top-level orchestrating change plus self-contained sub-changes and leaf tasks with frozen verification anchors, driven by a single Plan IR (plan.json/plan.yaml), offline LOGICAL_PLAN.html review/signing, stateless osmp single-button stepper/feeder returning NEXT_TASK_TYPE/EXECUTOR_ROLE with five-layer fences, and R01-R41 four-tuple prescription diagnostics. By default the main agent strictly performs orchestrator (Omega) duties and delegates implementation and independent read-only audits to subagents. Use when splitting work into domains/tasks, building orchestration waves, or executing/reviewing a plan; independent review follows a frozen audit envelope and ends only when its coverage, root-cause closure, observations, completion report binding, and empty frontier are evidenced.
 ---
 
 # OpenSpec 多级变更规划（符号化状态机）
@@ -18,6 +18,11 @@ R# 全案与实证：[references/anti-patterns/README.md](references/anti-patter
 守卫：`✗R#` 反模式守卫（违则转移非法）
 锚：`α⁺` 正锚 ≔ 点名测试+可复跑命令（测试名 ≡ `-run` 正则逐字符 ∧ 非空转⊢）｜`α⁻` 负锚 ≔ 具名错误路径测试（勾选硬门）｜`αᶜ` 消费者锚 ≔ 生产入口/真实路径调用⊢
 实体：`Ω` 编排者（终态负责人，集成+裁决唯一越域者）｜`代理` 单内执行者｜`域` 二级子变更｜`叶` 孙任务｜`单` 派发单（原子=叶集合）｜`S#` 主流程状态｜`F` 收尾态｜`M'` 调度循环｜`M''` 放行环
+
+□ **主代理 ≡ Ω 默认铁律（分工引导）**：一般情况下，**主代理仅负责 Ω（编排者）专属职责**，其余实施与独立审查工作一律按自动喂食器返回的 `NEXT_TASK_TYPE` / `EXECUTOR_ROLE` 分派子代理完成，⊘ 主代理亲自下场写工单叶代码或自审放行（保护主上下文免受实现细节污染，并守住 `✗R35/R39` 独立性）：
+- **Ω 专属（主代理亲做 ⊘ 外包）**：①`S1` 症状澄清、追问卡与法定停点 `◉` 呈交（引导人类审阅 `LOGICAL_PLAN.html` 签 `osmp sign`、`F4` 归档确认）②建/修 `plan.json` 契约真源、收权共享可变资源（装依赖、Git 提交/索引、锁等待表 `✗R17/R18`）、调 `osmp step` 读取下一步任务类型并驱动状态转移 ③构造九要素派发令分派子代理，回收五段战报后亲做**五查**（`✗R7`）、**轮间集成验证**（`✗R9`）、**跨域情报唯一裁决**（`✗R8`）与台账回填 ④终态**运行层亲验**与获准归档。
+- **子代理分派（必派 ⊘ 主代理代劳）**：①**实施子代理（`implement`）**：承接 `SUBAGENT_DAY1_RED`（首日直译症状红锚落地）、`SUBAGENT_IMPLEMENTATION`（`osmp step` 吐出的无交集 `WORK_ORDER`，每单并发派一名，白名单内编码测试后经 `osmp done` 五重围栏交单并回报五段战报）及审后修复单 ②**独立只读审计子代理（`readonly-auditor`，每轮新开，`≠实施者 ∧ ≠Ω`）**：承接 `S5 round-1` 规划语义审查、波次收尾偏差评估（`✗R30`）、代码层 `CodeReview` 与 `SUBAGENT_READONLY_AUDIT`（`M''` 冻结包络独立终审）③**只读探查子代理（可选）**：`S1–S3` 广域代码调研。
+- **例外准入（仅三类且必留痕）**：①同单重派 ≥3 次未清且不可再拆时 Ω 亲做并记台账（仍须过 `osmp done` 与独立只读终审，⊘ Ω 自审）②共享面常数冻结（R22）或经实证确真的越域微小裁决修复（`✗R8`）③用户显式指令单代理直跑。
 
 ## 一 结构 □
 
@@ -77,7 +82,19 @@ M' 调度循环 → [apply §九](apply-orchestration.md) ✗R28 ｜ M'' 放行�
 □ 常见结构 FAIL（已拦项自查）：验证并入 `- [ ]` 行内（缩进续行=红）｜ORCHESTRATION 用「一、结论/二、编排四问/三、明细/四、台账」字面｜域 proposal 四要素含「接口面」｜逐叶锚缺项（命令为空、三锚不同行、命令漏点名锚、消费者锚不可解析）｜一级 tasks 混入叶形行｜已勾叶无台账凭据（台账存在时）
 □ 归档级联（实测）：`openspec archive` CLI 只合**一级** delta，二级域 delta 须人工转正主 spec（原字节搬运，禁 `## ADDED` 直写；直写 `#### Scenario:` 规格的变更在转正主 `openspec/specs/`、刷新 `leaf guard` 与编译勾选 `F4` 后，以 `openspec archive <name> --yes --skip-specs --no-validate` 归档）；转正后主 spec **首次进入** spec-hygiene/doc-links/doc-budget 扫描集 ⇒ 归档提交前预跑 `check-openspec.sh`＋`check_spec_hygiene.py`＋`check_doc_budget.py`（规格转正的结构增长走 raises 具名登记）；hygiene 是变异门 control，红则 mutations 作废并连坐 required/preflight。归档目录冻结：`claims`/`verify` 按活跃路径三层深度与变更名解析，全通凭据与 F 勾选须在 `archive` **之前**落盘冻结，否则凭据只能记在 PR/commit（只附勘误不改写）
 
-□ 单按钮喂食器（零 `state.json` 第二真相）：以 `plan.json`（兼容 `plan.yaml`）为唯一结构化计划真源，向上渲染自包含离线交互式网页 `LOGICAL_PLAN.html`（四大视图+合单 DAG+签字锁横幅），向下单向编译物理四件套；任何时刻（新建/签字后/交单后/上下文恢复）运行 `scripts/validate.sh osmp step <change-dir>` 纯函数推导当前唯一动作，人类审阅网页后运行 `scripts/validate.sh osmp sign <change-dir> --sha256 <hex>` 锁定契约快照，子代理完成工单运行 `scripts/validate.sh osmp done <change-dir> --order <WO>` 过五重反模式围栏并输出 `R01–R41` 四要素诊断处方。
+□ 单按钮喂食器（零 `state.json` 第二真相 + 任务类型路由）：以 `plan.json`（兼容 `plan.yaml`）为唯一结构化计划真源，向上渲染自包含离线交互式网页 `LOGICAL_PLAN.html`（四大视图+合单 DAG+签字锁横幅），向下单向编译物理四件套；任何时刻（新建/签字后/交单后/上下文恢复）运行 `scripts/validate.sh osmp step <change-dir>` 纯函数推导当前唯一动作，并在头部固定返回 **`NEXT_TASK_TYPE`**（下一步任务所属类型）、**`EXECUTOR_ROLE`**（`OMEGA` / `SUBAGENT` / `HUMAN_VIA_OMEGA`）、可选 **`RECOMMENDED_SUBAGENT`** 与 **`OMEGA_GUIDANCE`**（主代理行为引导）；人类审阅网页后运行 `scripts/validate.sh osmp sign <change-dir> --sha256 <hex>` 锁定契约快照，子代理完成工单运行 `scripts/validate.sh osmp done <change-dir> --order <WO>` 过五重反模式围栏并输出 `R01–R41` 四要素诊断处方及交回 Ω 的下一步类型。
+
+| `NEXT_TASK_TYPE` | `EXECUTOR_ROLE` | 执行主体与主代理 Ω 标准路由动作 |
+|---|---|---|
+| `OMEGA_PLAN_REPAIR` / `OMEGA_DRIFT_RECONCILE` | `OMEGA` | Ω 亲修 `plan.json` 规划期反模式，或还原被私改派生文件 / `osmp compile` 同步真源（`✗R36`），再跑 `osmp step` |
+| `HUMAN_SIGN_CHECKPOINT` / `HUMAN_DRIFT_RULING` | `HUMAN_VIA_OMEGA` | `◉` 法定停点：Ω 可先派只读子代理跑 `S5 round-1`，再引导人类审阅 `LOGICAL_PLAN.html` 确认 `osmp sign`（漂移须回退或请示重签，`⊘` 代签 `✗R29`） |
+| `SUBAGENT_DAY1_RED` | `SUBAGENT` (`implement`) | Ω 分派 `implement` 子代理落地或复跑首日直译症状红锚并落盘失败红日志（`⊘` mock 被测模块 `✗R14/R33`） |
+| `SUBAGENT_IMPLEMENTATION` | `SUBAGENT` (`implement`) | Ω 按九要素派发令并发分派 `implement` 子代理（每张 `WORK_ORDER` 一名，`⊘` 主代理亲自写叶代码）；子代理经 `osmp done` 交单回报五段战报 |
+| `SUBAGENT_FENCE_REPAIR` / `OMEGA_RESYNC_STEP` | `SUBAGENT` / `OMEGA` | `osmp done` 拒收时：围栏违例由当前 `implement` 子代理在白名单内按处方自修重交；未签字或非就绪单交回 Ω 重跑 `osmp step` |
+| `OMEGA_FIVE_CHECKS_AND_STEP` | `OMEGA` | `osmp done` 放行后：子代理立即交回五段战报停手（`⊘` 自领下一单）；Ω 完成五查与轮间集成后重跑 `osmp step` |
+| `SUBAGENT_READONLY_AUDIT` | `SUBAGENT` (`readonly-auditor`) | Ω 分派全新独立只读审计子代理（`≠实施者 ∧ ≠Ω`，无历史上下文 `✗R35/R39`）按冻结包络隔离实测（若上轮 `frontier` 未修须先派 `implement` 修复），Ω 原文落盘报告后重跑 `osmp step` |
+| `OMEGA_GATE_TRIAGE` | `OMEGA` | Ω 按归因三分处置 `F` 门禁失败：产品/测试缺口派 `implement` 修复并重走终审，台账/范围漏项按规补齐后重跑 `osmp step` |
+| `HUMAN_ARCHIVE_CHECKPOINT` | `HUMAN_VIA_OMEGA` | `◉` 法定停点：Ω 完成运行层亲验后呈交 DoD 与终审凭据待人类明示，获准后转正主 spec 并执行 `F4 openspec archive` |
 
 ```
 scripts/validate.sh osmp step <change-dir>           # 无状态单按钮步进喂食器：编译真源 / 刷新 LOGICAL_PLAN.html / touches 合单并发吐单 / 冻结 M'' 包络 / 收敛 F_READY_TO_ARCHIVE
