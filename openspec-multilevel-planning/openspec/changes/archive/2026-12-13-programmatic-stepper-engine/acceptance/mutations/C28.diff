@@ -1,0 +1,11 @@
+--- a/scripts/comments.py
++++ b/scripts/comments.py
+@@ -296,7 +296,7 @@
+                 problems += fail(
+                     lines,
+                     f"comments:约束注释未登记 {relative}:{number} :: {body.strip()}",
+-                    "comments:约束注释未登记",
++                    "comments:忽略未登记",
+                 )
+ 
+     if problems == 0:

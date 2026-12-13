@@ -52,7 +52,7 @@ stateDiagram-v2
 
 | # | 转移 | 表达式（卫 g / 动作 a） |
 |---|---|---|
-| t1 | S1─▶S2 澄清 | g：症状三件 ≔ {①问题定义∈用户原话 ②直译测试草案（用户视角端到端）③必答一问预答} ∧ 用户确认⊢ ∧ ✗R34（交接方案→候选修法，逐叶溯源症状）；a：问≤4{裁剪面，规模档，规范遵守度，症状锚} |
+| t1 | S1─▶S2 澄清 | g：症状三件 ≔ {①问题定义∈用户原话 ②直译测试草案（用户视角端到端）③必答一问预答} ∧ 用户确认⊢ ∧ ✗R34（交接方案→候选修法，逐叶溯源症状）；a：问≤4{裁剪面，规模档，规范遵守度，症状锚} ∧ 重要问题一律发**追问卡**（必含三要素：**背景**、**选项及影响**、**推荐**；⊘ 静默收窄需求） |
 | t2 | S2─▶S3 一级 | g：openspec new⊢ ∧ ⚙top；a：四件套{proposal；design ∋ D2 域表/D3 波次表（波次=汇报分组，解锁=依赖入 main）/D4 合并规则/D5 三级验收；specs/orchestration；tasks} |
 | t3 | S3─▶S4 域⟲ | g：D2 冻结 ∧ ∀域: ⚙sub；a：每域四件套 ∧ proposal ∋ 边界与依赖{依赖（接口常数∨实现依赖），被依赖方，接口面，禁止} ∧ 叶行三要素{编号，动词开头产出+关键约束，`—— 验证：命令`} ∧ 三锚随叶行冻结 ✗R29 ✗R2 |
 | t4 | S4─▶S5 落档 | g：⚙orch；a：tasks.md（mermaid+头部三行{只编排，启动门，波次语义}+清单行含叶级前置）+ ORCHESTRATION.md（金字塔四层⊘倒装：结论→四问→明细→台账）✗R27 ✗R1 |
@@ -74,7 +74,15 @@ M' 调度循环 → [apply §九](apply-orchestration.md) ✗R28 ｜ M'' 放行�
 □ 常见结构 FAIL（已拦项自查）：验证并入 `- [ ]` 行内（缩进续行=红）｜ORCHESTRATION 用「一、结论/二、编排四问/三、明细/四、台账」字面｜域 proposal 四要素含「接口面」｜逐叶锚缺项（命令为空、三锚不同行、命令漏点名锚、消费者锚不可解析）｜一级 tasks 混入叶形行｜已勾叶无台账凭据（台账存在时）
 □ 归档级联（实测）：`openspec archive` CLI 只合**一级** delta，二级域 delta 须人工转正主 spec（原字节搬运，禁 `## ADDED` 直写）；转正后主 spec **首次进入** spec-hygiene/doc-links/doc-budget 扫描集 ⇒ 归档提交前预跑 `check-openspec.sh`＋`check_spec_hygiene.py`＋`check_doc_budget.py`（规格转正的结构增长走 raises 具名登记）；hygiene 是变异门 control，红则 mutations 作废并连坐 required/preflight。归档目录冻结：F 勾选须在 archive **之前**完成，否则凭据只能记在 PR/commit（只附勘误不改写）
 
+□ 单按钮喂食器（零 `state.json` 第二真相）：以 `plan.json`（兼容 `plan.yaml`）为唯一结构化计划真源，向上渲染自包含离线交互式网页 `LOGICAL_PLAN.html`（四大视图+合单 DAG+签字锁横幅），向下单向编译物理四件套；任何时刻（新建/签字后/交单后/上下文恢复）运行 `scripts/validate.sh osmp step <change-dir>` 纯函数推导当前唯一动作，人类审阅网页后运行 `scripts/validate.sh osmp sign <change-dir> --sha256 <hex>` 锁定契约快照，子代理完成工单运行 `scripts/validate.sh osmp done <change-dir> --order <WO>` 过五重反模式围栏并输出 `R01–R41` 四要素诊断处方。
+
 ```
+scripts/validate.sh osmp step <change-dir>           # 无状态单按钮步进喂食器：编译真源 / 刷新 LOGICAL_PLAN.html / touches 合单并发吐单 / 冻结 M'' 包络
+scripts/validate.sh osmp sign <change-dir> --sha256 <hex> # 人类确认 LOGICAL_PLAN.html 后锁定语义哈希与首日症状锚 AST
+scripts/validate.sh osmp done <change-dir> --order <WO>   # 子代理交单五重围栏：写面越界 / 禁止依赖边 / 症状锚防篡改 / 约束注释见证 / 运行器真实事件
+scripts/validate.sh witness <change-dir>             # 承诺见证三分类硬门：test / detector / unjudged
+scripts/validate.sh comments <change-dir> [--root DIR] # 约束性注释见证登记门（防 ✗R37）
+scripts/validate.sh antipattern coverage|diagnose|report|retire|escalate ... # R01–R41 全覆盖注册表、四要素诊断富化与退役/升层生命周期
 scripts/validate.sh top|sub|orch|sub/orch|review <dir> # 规划结构；sub/orch 传顶层目录；逐叶锚与一级叶形行由 anchors.py 判
 scripts/validate.sh r-ids references/anti-patterns/  # R 定义唯一+max+文件名编号一致（回写守追加）
 scripts/validate.sh claims <change-dir> <s5|f>     # 承诺登记表机判：spec [Cn] 双向闭合 / 非空转 / 运行器事件归属与测试声明 / red-green 真实 / 首日红日志 / require-forbid / 变异击杀

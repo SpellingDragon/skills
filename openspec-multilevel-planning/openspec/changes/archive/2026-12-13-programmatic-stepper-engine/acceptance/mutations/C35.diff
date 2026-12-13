@@ -1,0 +1,11 @@
+--- a/scripts/osmp.py
++++ b/scripts/osmp.py
+@@ -649,7 +649,7 @@
+         dom_id, leaf_id = fid.split("#", 1)
+         dom_dir = cdir / "changes" / dom_id
+         proc = subprocess.run(
+-            [sys.executable, os.path.join(SCRIPTS_DIR, "leaf.py"), "done", str(dom_dir), leaf_id, "--cwd", str(repo)],
++            [sys.executable, os.path.join(SCRIPTS_DIR, "leaf.py"), "bad-cmd", str(dom_dir), leaf_id, "--cwd", str(repo)],
+             cwd=repo, capture_output=True, text=True,
+             env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+         )

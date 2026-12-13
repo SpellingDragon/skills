@@ -1,0 +1,43 @@
+test_renders_self_contained_html_with_four_views_and_merged_work_orders (tests.test_logical_view.TestLogicalView.test_renders_self_contained_html_with_four_views_and_merged_work_orders) ... FAIL
+test_flags_unsigned_or_drifted_lock_banner (tests.test_logical_view.TestLogicalView.test_flags_unsigned_or_drifted_lock_banner) ... FAIL
+
+======================================================================
+FAIL: test_renders_self_contained_html_with_four_views_and_merged_work_orders (tests.test_logical_view.TestLogicalView.test_renders_self_contained_html_with_four_views_and_merged_work_orders)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_logical_view.py", line 15, in load_logical_view
+    import logical_view
+ModuleNotFoundError: No module named 'logical_view'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_logical_view.py", line 33, in test_renders_self_contained_html_with_four_views_and_merged_work_orders
+    logical_view = load_logical_view()
+                   ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_logical_view.py", line 18, in load_logical_view
+    raise AssertionError(f"logical_view 尚未实现: {exc}")
+AssertionError: logical_view 尚未实现: No module named 'logical_view'
+
+======================================================================
+FAIL: test_flags_unsigned_or_drifted_lock_banner (tests.test_logical_view.TestLogicalView.test_flags_unsigned_or_drifted_lock_banner)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_logical_view.py", line 15, in load_logical_view
+    import logical_view
+ModuleNotFoundError: No module named 'logical_view'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_logical_view.py", line 64, in test_flags_unsigned_or_drifted_lock_banner
+    logical_view = load_logical_view()
+                   ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_logical_view.py", line 18, in load_logical_view
+    raise AssertionError(f"logical_view 尚未实现: {exc}")
+AssertionError: logical_view 尚未实现: No module named 'logical_view'
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (failures=2)

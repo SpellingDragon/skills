@@ -1,0 +1,11 @@
+--- a/scripts/logical_view.py
++++ b/scripts/logical_view.py
+@@ -87,7 +87,7 @@
+             comp_indices.append(cur)
+             cur_touches = set(leaf_records[cur]["touches"])
+             for j in range(n):
+-                if not visited[j] and (cur_touches & set(leaf_records[j]["touches"])):
++                if not visited[j] and (False):
+                     visited[j] = True
+                     queue.append(j)
+         comp_indices.sort()

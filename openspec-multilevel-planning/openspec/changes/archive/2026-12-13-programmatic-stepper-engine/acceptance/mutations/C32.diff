@@ -1,0 +1,11 @@
+--- a/scripts/plan_compile.py
++++ b/scripts/plan_compile.py
+@@ -441,7 +441,7 @@
+     closure_rows = []
+     for lf in dom["leaves"]:
+         fid = f"{dom_id}#{lf['id']}"
+-        mark = "x" if fid in proven else " "
++        mark = " "
+         touches_str = "、".join(lf["touches"])
+         prereq_tokens = []
+         for dep in lf.get("depends_on", []):

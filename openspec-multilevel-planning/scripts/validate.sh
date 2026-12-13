@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ⚙ 结构验证器。规则改动必跑: validate.sh selftest（正反样例内嵌自测）
-# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
+# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <subcmd...> | osmp <subcmd...> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
 set -u
 PASS=0; FAIL=0
 ok(){ echo "PASS $1"; PASS=$((PASS+1)); }
@@ -678,6 +678,29 @@ case "${1:-}" in
     python3 "$(cd "$(dirname "$0")" && pwd)/verify.py" "$2" "${3:-s5}"
     exit $?
     ;;
+  witness)
+    [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: validate.sh witness <change-dir>"; exit 2; }
+    python3 "$(cd "$(dirname "$0")" && pwd)/witness.py" "$2"
+    exit $?
+    ;;
+  comments)
+    [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: validate.sh comments <change-dir> [--root DIR]"; exit 2; }
+    shift
+    python3 "$(cd "$(dirname "$0")" && pwd)/comments.py" "$@"
+    exit $?
+    ;;
+  antipattern|antipatterns)
+    [ $# -ge 2 ] || { echo "usage: validate.sh antipattern <report|diagnose|coverage|retire|escalate> ..."; exit 2; }
+    shift
+    python3 "$(cd "$(dirname "$0")" && pwd)/antipattern.py" "$@"
+    exit $?
+    ;;
+  osmp)
+    [ $# -ge 2 ] || { echo "usage: validate.sh osmp <step|sign|done|compile|view|status> <change-dir> ..."; exit 2; }
+    shift
+    python3 "$(cd "$(dirname "$0")" && pwd)/osmp.py" "$@"
+    exit $?
+    ;;
   constants)
     [ $# -ge 2 ] && [ -d "$2" ] || { echo "usage: validate.sh constants <change-dir>"; exit 2; }
     python3 "$(cd "$(dirname "$0")" && pwd)/constants.py" "$2"
@@ -708,7 +731,7 @@ case "${1:-}" in
     exit $?
     ;;
   *)
-    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
+    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <subcmd> ... | osmp <step|sign|done|compile|view|status> <change-dir> ... | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
     exit 2
     ;;
 esac

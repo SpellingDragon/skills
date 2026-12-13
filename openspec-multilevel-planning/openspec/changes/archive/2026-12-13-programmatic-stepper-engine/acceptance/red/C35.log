@@ -1,0 +1,62 @@
+test_done_fence_passes_clean_work_order_and_updates_ledger (tests.test_osmp_fence.TestOsmpFence.test_done_fence_passes_clean_work_order_and_updates_ledger) ... FAIL
+test_done_rejects_out_of_bounds_touch_and_forbidden_import (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_out_of_bounds_touch_and_forbidden_import) ... FAIL
+test_done_rejects_tampered_symptom_anchor_and_unregistered_comment (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_tampered_symptom_anchor_and_unregistered_comment) ... FAIL
+
+======================================================================
+FAIL: test_done_fence_passes_clean_work_order_and_updates_ledger (tests.test_osmp_fence.TestOsmpFence.test_done_fence_passes_clean_work_order_and_updates_ledger)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 16, in load_osmp
+    import osmp
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 78, in test_done_fence_passes_clean_work_order_and_updates_ledger
+    osmp = load_osmp()
+           ^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 19, in load_osmp
+    raise AssertionError(f"osmp 尚未实现: {exc}")
+AssertionError: osmp 尚未实现: No module named 'osmp'
+
+======================================================================
+FAIL: test_done_rejects_out_of_bounds_touch_and_forbidden_import (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_out_of_bounds_touch_and_forbidden_import)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 16, in load_osmp
+    import osmp
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 91, in test_done_rejects_out_of_bounds_touch_and_forbidden_import
+    osmp = load_osmp()
+           ^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 19, in load_osmp
+    raise AssertionError(f"osmp 尚未实现: {exc}")
+AssertionError: osmp 尚未实现: No module named 'osmp'
+
+======================================================================
+FAIL: test_done_rejects_tampered_symptom_anchor_and_unregistered_comment (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_tampered_symptom_anchor_and_unregistered_comment)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 16, in load_osmp
+    import osmp
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 106, in test_done_rejects_tampered_symptom_anchor_and_unregistered_comment
+    osmp = load_osmp()
+           ^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_fence.py", line 19, in load_osmp
+    raise AssertionError(f"osmp 尚未实现: {exc}")
+AssertionError: osmp 尚未实现: No module named 'osmp'
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.001s
+
+FAILED (failures=3)

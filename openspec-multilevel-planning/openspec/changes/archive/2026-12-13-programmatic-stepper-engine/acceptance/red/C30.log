@@ -1,0 +1,23 @@
+
+test_full_r01_to_r41_coverage_and_four_tuple_diagnosis (tests.test_antipattern.TestAntipattern.test_full_r01_to_r41_coverage_and_four_tuple_diagnosis)
+R01..R41 注册表 100% 闭合，且 diagnose_lines 覆盖三种映射优先级并输出四要素诊断块。 ... ok
+test_retire_and_escalate_lifecycle (tests.test_antipattern.TestAntipattern.test_retire_and_escalate_lifecycle)
+report 累计命中与静默轮次，支持 >=2 升层与 >=3 静默+负例击杀后退役。 ... FAIL
+test_missing_r_coverage_fails (tests.test_antipattern.TestAntipattern.test_missing_r_coverage_fails)
+漏登任意 R# 必须触发「antipattern:覆盖缺失」并判红。 ... ok
+test_verify_f_requires_valid_completion_report (tests.test_antipattern.TestAntipattern.test_verify_f_requires_valid_completion_report)
+启用计划/完成期报告的变更在 verify f 缺 completion 字段时触发「verify:完成报告缺失」。 ... ok
+
+======================================================================
+FAIL: test_retire_and_escalate_lifecycle (tests.test_antipattern.TestAntipattern.test_retire_and_escalate_lifecycle)
+report 累计命中与静默轮次，支持 >=2 升层与 >=3 静默+负例击杀后退役。
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_antipattern.py", line 132, in test_retire_and_escalate_lifecycle
+    self.assertEqual(rc_ret, 0, "\n".join(ret_lines))
+AssertionError: 1 != 0 : FAIL antipattern:静默期不足 R41 verify:包络哈希不符 quiet_runs=3 (<3) [antipattern:静默期不足]
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.013s
+
+FAILED (failures=1)

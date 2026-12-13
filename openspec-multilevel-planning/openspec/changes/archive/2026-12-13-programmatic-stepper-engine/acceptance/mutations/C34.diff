@@ -1,0 +1,11 @@
+--- a/scripts/osmp.py
++++ b/scripts/osmp.py
+@@ -348,7 +348,7 @@
+             "DISPATCH_WORK_ORDERS",
+             f"change: {plan['change']}",
+             f"progress_leaves: {len(proven)}/{total_leaves}",
+-            f"parallel_width: {len(ready)}",
++            "parallel_width: 0",
+         ]
+         for wo in ready:
+             out_lines.append(f"WORK_ORDER: {wo['wo_id']}")

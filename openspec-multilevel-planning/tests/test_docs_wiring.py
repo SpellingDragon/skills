@@ -1,16 +1,22 @@
-"""文档接线（spec gates [C26]）：SKILL 的 ⚙ 列表与 apply §九 须写明 wave 调度闭环。"""
+"""文档接线（spec gates [C26] & [C36]）：SKILL / apply / review-checklist 须写明 wave 兼容、osmp 单按钮协议与追问卡三要素。"""
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / "SKILL.md"
 APPLY = ROOT / "apply-orchestration.md"
+REVIEW = ROOT / "review-checklist.md"
 WAVE = "validate.sh wave"
 SENTENCE = "apply-orchestration.md §九 缺「回收后先跑 %s，就绪 ≥2 并发派发」一句" % WAVE
 
+OSMP_STEP = "validate.sh osmp step"
+OSMP_SIGN = "validate.sh osmp sign"
+OSMP_DONE = "validate.sh osmp done"
+LOGICAL_HTML = "LOGICAL_PLAN.html"
+
 
 def check_docs(skill_text, apply_text):
-    """返回接线缺失项；空列表表示两处文档都写到了 wave 命令与回收后派发口径。"""
+    """返回 C26 wave 接线缺失项；空列表表示两处文档都写到了 wave 命令与回收后派发口径。"""
     missing = []
     if WAVE not in skill_text:
         missing.append("SKILL.md ⚙ 列表缺 %s 行" % WAVE)
@@ -20,6 +26,24 @@ def check_docs(skill_text, apply_text):
                 for line in apply_text.splitlines())
     if not wired:
         missing.append(SENTENCE)
+    return missing
+
+
+def check_osmp_and_question_card_docs(skill_text, apply_text, review_text):
+    """返回 C36 单按钮喂食器协议、逻辑计划网页签字与追问卡三要素接线缺失项。"""
+    missing = []
+    for token in (OSMP_STEP, OSMP_SIGN, OSMP_DONE, LOGICAL_HTML, "plan.json"):
+        if token not in skill_text:
+            missing.append(f"SKILL.md 缺 {token}")
+    has_qcard = all(k in skill_text for k in ("追问卡", "背景", "选项及影响", "推荐"))
+    if not has_qcard:
+        missing.append("SKILL.md 缺追问卡「背景、选项及影响、推荐」三要素规范")
+    for token in (OSMP_STEP, OSMP_DONE):
+        if token not in apply_text:
+            missing.append(f"apply-orchestration.md 缺 {token}")
+    for token in (LOGICAL_HTML, "witness", "anti-patterns.tsv"):
+        if token not in review_text:
+            missing.append(f"review-checklist.md 缺 {token}")
     return missing
 
 
@@ -36,11 +60,27 @@ class TestDocsWiring(unittest.TestCase):
     def test_skill_and_apply_wire_wave(self):
         self.assertEqual([], check_docs(read(SKILL), read(APPLY)))
 
+    def test_skill_wires_osmp_single_button_and_question_cards(self):
+        self.assertEqual(
+            [],
+            check_osmp_and_question_card_docs(read(SKILL), read(APPLY), read(REVIEW)),
+        )
+
     def test_docs_wiring_rejects_missing_mention(self):
         missing = check_docs(drop_lines(read(SKILL), WAVE), drop_lines(read(APPLY), WAVE))
         self.assertIn("SKILL.md ⚙ 列表缺 %s 行" % WAVE, missing)
         self.assertIn("apply-orchestration.md 缺 %s 命令" % WAVE, missing)
         self.assertIn(SENTENCE, missing)
+
+        missing_osmp = check_osmp_and_question_card_docs(
+            drop_lines(drop_lines(read(SKILL), OSMP_STEP), "追问卡"),
+            drop_lines(read(APPLY), OSMP_DONE),
+            drop_lines(read(REVIEW), LOGICAL_HTML),
+        )
+        self.assertIn(f"SKILL.md 缺 {OSMP_STEP}", missing_osmp)
+        self.assertIn("SKILL.md 缺追问卡「背景、选项及影响、推荐」三要素规范", missing_osmp)
+        self.assertIn(f"apply-orchestration.md 缺 {OSMP_DONE}", missing_osmp)
+        self.assertIn(f"review-checklist.md 缺 {LOGICAL_HTML}", missing_osmp)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+test_d1_logical_plan_html_and_snapshot_lock (tests.test_osmp_direct.TestOsmpDirect.test_d1_logical_plan_html_and_snapshot_lock) ... ok
+test_d2_stateless_feeder_and_touch_set_merge (tests.test_osmp_direct.TestOsmpDirect.test_d2_stateless_feeder_and_touch_set_merge) ... STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)
+CHANGE: demo-flow
+SEMANTIC_SHA256: 50a496b19687ff35dc300bbdf88f868d92b59f7b90b09673dc5be37762f5061e
+LOGICAL_PLAN_HTML: openspec/changes/demo-flow/LOGICAL_PLAN.html
+ACTION_REQUIRED: 请在浏览器审阅 LOGICAL_PLAN.html 四视图，确认无误后执行签字锁定：
+  bash scripts/validate.sh osmp sign openspec/changes/demo-flow --sha256 50a496b19687ff35dc300bbdf88f868d92b59f7b90b09673dc5be37762f5061e
+SIGN: OK
+PASS osmp:已签字锁定 demo-flow (50a496b19687) [osmp:签字完成]
+ok
+test_d3_fence_and_compiler_diagnostics (tests.test_osmp_direct.TestOsmpDirect.test_d3_fence_and_compiler_diagnostics) ... STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)
+CHANGE: demo-flow
+SEMANTIC_SHA256: 50a496b19687ff35dc300bbdf88f868d92b59f7b90b09673dc5be37762f5061e
+LOGICAL_PLAN_HTML: openspec/changes/demo-flow/LOGICAL_PLAN.html
+ACTION_REQUIRED: 请在浏览器审阅 LOGICAL_PLAN.html 四视图，确认无误后执行签字锁定：
+  bash scripts/validate.sh osmp sign openspec/changes/demo-flow --sha256 50a496b19687ff35dc300bbdf88f868d92b59f7b90b09673dc5be37762f5061e
+SIGN: OK
+PASS osmp:已签字锁定 demo-flow (50a496b19687) [osmp:签字完成]
+ok
+test_d4_full_antipattern_registry_and_lifecycle (tests.test_osmp_direct.TestOsmpDirect.test_d4_full_antipattern_registry_and_lifecycle) ... ok
+test_d5_physical_compat_and_single_button_wiring (tests.test_osmp_direct.TestOsmpDirect.test_d5_physical_compat_and_single_button_wiring) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 15.602s
+
+OK

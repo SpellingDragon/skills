@@ -1,0 +1,101 @@
+test_d1_logical_plan_html_and_snapshot_lock (tests.test_osmp_direct.TestOsmpDirect.test_d1_logical_plan_html_and_snapshot_lock) ... FAIL
+test_d2_stateless_feeder_and_touch_set_merge (tests.test_osmp_direct.TestOsmpDirect.test_d2_stateless_feeder_and_touch_set_merge) ... FAIL
+test_d3_fence_and_compiler_diagnostics (tests.test_osmp_direct.TestOsmpDirect.test_d3_fence_and_compiler_diagnostics) ... FAIL
+test_d4_full_antipattern_registry_and_lifecycle (tests.test_osmp_direct.TestOsmpDirect.test_d4_full_antipattern_registry_and_lifecycle) ... FAIL
+test_d5_physical_compat_and_single_button_wiring (tests.test_osmp_direct.TestOsmpDirect.test_d5_physical_compat_and_single_button_wiring) ... FAIL
+
+======================================================================
+FAIL: test_d1_logical_plan_html_and_snapshot_lock (tests.test_osmp_direct.TestOsmpDirect.test_d1_logical_plan_html_and_snapshot_lock)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 26, in load_module
+    return __import__(name)
+           ^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 245, in test_d1_logical_plan_html_and_snapshot_lock
+    load_module("osmp")
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 28, in load_module
+    raise AssertionError(f"{name} 模块尚未实现：{exc}")
+AssertionError: osmp 模块尚未实现：No module named 'osmp'
+
+======================================================================
+FAIL: test_d2_stateless_feeder_and_touch_set_merge (tests.test_osmp_direct.TestOsmpDirect.test_d2_stateless_feeder_and_touch_set_merge)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 26, in load_module
+    return __import__(name)
+           ^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 287, in test_d2_stateless_feeder_and_touch_set_merge
+    load_module("osmp")
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 28, in load_module
+    raise AssertionError(f"{name} 模块尚未实现：{exc}")
+AssertionError: osmp 模块尚未实现：No module named 'osmp'
+
+======================================================================
+FAIL: test_d3_fence_and_compiler_diagnostics (tests.test_osmp_direct.TestOsmpDirect.test_d3_fence_and_compiler_diagnostics)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 26, in load_module
+    return __import__(name)
+           ^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 412, in test_d3_fence_and_compiler_diagnostics
+    load_module("osmp")
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 28, in load_module
+    raise AssertionError(f"{name} 模块尚未实现：{exc}")
+AssertionError: osmp 模块尚未实现：No module named 'osmp'
+
+======================================================================
+FAIL: test_d4_full_antipattern_registry_and_lifecycle (tests.test_osmp_direct.TestOsmpDirect.test_d4_full_antipattern_registry_and_lifecycle)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 26, in load_module
+    return __import__(name)
+           ^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'antipattern'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 452, in test_d4_full_antipattern_registry_and_lifecycle
+    antipattern = load_module("antipattern")
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 28, in load_module
+    raise AssertionError(f"{name} 模块尚未实现：{exc}")
+AssertionError: antipattern 模块尚未实现：No module named 'antipattern'
+
+======================================================================
+FAIL: test_d5_physical_compat_and_single_button_wiring (tests.test_osmp_direct.TestOsmpDirect.test_d5_physical_compat_and_single_button_wiring)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 26, in load_module
+    return __import__(name)
+           ^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 478, in test_d5_physical_compat_and_single_button_wiring
+    load_module("osmp")
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_direct.py", line 28, in load_module
+    raise AssertionError(f"{name} 模块尚未实现：{exc}")
+AssertionError: osmp 模块尚未实现：No module named 'osmp'
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.001s
+
+FAILED (failures=5)

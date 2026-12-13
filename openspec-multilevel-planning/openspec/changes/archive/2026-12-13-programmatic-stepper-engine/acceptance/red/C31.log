@@ -1,0 +1,18 @@
+
+test_load_and_validate_json_and_yaml_equivalence (tests.test_plan_ir.TestPlanIR.test_load_and_validate_json_and_yaml_equivalence) ... FAIL
+test_rejects_orphan_leaf_without_symptom (tests.test_plan_ir.TestPlanIR.test_rejects_orphan_leaf_without_symptom) ... ok
+test_rejects_test_consumer_and_mocked_symptom_anchor (tests.test_plan_ir.TestPlanIR.test_rejects_test_consumer_and_mocked_symptom_anchor) ... ok
+test_rejects_dependency_cycle (tests.test_plan_ir.TestPlanIR.test_rejects_dependency_cycle) ... ok
+
+======================================================================
+FAIL: test_load_and_validate_json_and_yaml_equivalence (tests.test_plan_ir.TestPlanIR.test_load_and_validate_json_and_yaml_equivalence)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_plan_ir.py", line 228, in test_load_and_validate_json_and_yaml_equivalence
+    self.assertEqual(len(h_json), 64)
+AssertionError: 32 != 64
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.017s
+
+FAILED (failures=1)

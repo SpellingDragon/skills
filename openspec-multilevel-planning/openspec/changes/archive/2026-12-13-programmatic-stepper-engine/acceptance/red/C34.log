@@ -1,0 +1,60 @@
+test_stateless_step_merges_overlapping_touches_and_dispatches_parallel (tests.test_osmp_stepper.TestOsmpStepper.test_stateless_step_merges_overlapping_touches_and_dispatches_parallel) ... FAIL
+test_step_emits_audit_envelope_and_is_byte_idempotent (tests.test_osmp_stepper.TestOsmpStepper.test_step_emits_audit_envelope_and_is_byte_idempotent) ... FAIL
+test_tampered_contract_after_sign_reverts_to_checkpoint (tests.test_osmp_stepper.TestOsmpStepper.test_tampered_contract_after_sign_reverts_to_checkpoint) ... FAIL
+
+======================================================================
+FAIL: test_stateless_step_merges_overlapping_touches_and_dispatches_parallel (tests.test_osmp_stepper.TestOsmpStepper.test_stateless_step_merges_overlapping_touches_and_dispatches_parallel)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 18, in load_osmp
+    import osmp
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 26, in test_stateless_step_merges_overlapping_touches_and_dispatches_parallel
+    load_osmp()
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 21, in load_osmp
+    raise AssertionError(f"osmp 尚未实现: {exc}")
+AssertionError: osmp 尚未实现: No module named 'osmp'
+
+======================================================================
+FAIL: test_step_emits_audit_envelope_and_is_byte_idempotent (tests.test_osmp_stepper.TestOsmpStepper.test_step_emits_audit_envelope_and_is_byte_idempotent)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 18, in load_osmp
+    import osmp
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 60, in test_step_emits_audit_envelope_and_is_byte_idempotent
+    load_osmp()
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 21, in load_osmp
+    raise AssertionError(f"osmp 尚未实现: {exc}")
+AssertionError: osmp 尚未实现: No module named 'osmp'
+
+======================================================================
+FAIL: test_tampered_contract_after_sign_reverts_to_checkpoint (tests.test_osmp_stepper.TestOsmpStepper.test_tampered_contract_after_sign_reverts_to_checkpoint)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 18, in load_osmp
+    import osmp
+ModuleNotFoundError: No module named 'osmp'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 93, in test_tampered_contract_after_sign_reverts_to_checkpoint
+    osmp = load_osmp()
+           ^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_osmp_stepper.py", line 21, in load_osmp
+    raise AssertionError(f"osmp 尚未实现: {exc}")
+AssertionError: osmp 尚未实现: No module named 'osmp'
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.001s
+
+FAILED (failures=3)

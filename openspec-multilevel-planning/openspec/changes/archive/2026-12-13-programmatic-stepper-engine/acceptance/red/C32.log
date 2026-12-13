@@ -1,0 +1,43 @@
+test_compile_passes_validate_review_and_preserves_proven_checkboxes (tests.test_plan_compile.TestPlanCompile.test_compile_passes_validate_review_and_preserves_proven_checkboxes) ... FAIL
+test_detects_manual_drift_on_compiled_artifact (tests.test_plan_compile.TestPlanCompile.test_detects_manual_drift_on_compiled_artifact) ... FAIL
+
+======================================================================
+FAIL: test_compile_passes_validate_review_and_preserves_proven_checkboxes (tests.test_plan_compile.TestPlanCompile.test_compile_passes_validate_review_and_preserves_proven_checkboxes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_plan_compile.py", line 17, in load_plan_compile
+    import plan_compile
+ModuleNotFoundError: No module named 'plan_compile'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_plan_compile.py", line 125, in test_compile_passes_validate_review_and_preserves_proven_checkboxes
+    plan_compile = load_plan_compile()
+                   ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_plan_compile.py", line 20, in load_plan_compile
+    raise AssertionError(f"plan_compile 尚未实现: {exc}")
+AssertionError: plan_compile 尚未实现: No module named 'plan_compile'
+
+======================================================================
+FAIL: test_detects_manual_drift_on_compiled_artifact (tests.test_plan_compile.TestPlanCompile.test_detects_manual_drift_on_compiled_artifact)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_plan_compile.py", line 17, in load_plan_compile
+    import plan_compile
+ModuleNotFoundError: No module named 'plan_compile'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_plan_compile.py", line 162, in test_detects_manual_drift_on_compiled_artifact
+    plan_compile = load_plan_compile()
+                   ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_plan_compile.py", line 20, in load_plan_compile
+    raise AssertionError(f"plan_compile 尚未实现: {exc}")
+AssertionError: plan_compile 尚未实现: No module named 'plan_compile'
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (failures=2)

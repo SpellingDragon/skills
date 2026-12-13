@@ -32,6 +32,7 @@ from verdict import fail, ok
 BASE = ("verifier", "scope", "inputs", "not-given", "commands", "frontier", "verdict")
 LATEST = ("envelope", "observations", "convergence")
 LEGACY = ("audit-envelope",)  # 内联包络时代的字段，只作分块界标
+OPTIONAL = ("completion",)
 ENVELOPE_KEYS = ("changed", "invariants", "exclusions", "probe-budget", "stop")
 CONVERGENCE = ("envelope-covered", "prior-root-causes", "frontier", "observations")
 SETTLED = ("yes", "closed", "empty", "disposed")
@@ -55,7 +56,7 @@ def blocks(text):
             continue
         match = FIELD.match(line)
         key = match.group(1) if match else ""
-        if key in BASE + LATEST + LEGACY:
+        if key in BASE + LATEST + LEGACY + OPTIONAL:
             current = key
             fields.setdefault(key, [match.group(2)])
         elif current:
@@ -84,7 +85,7 @@ def evidence(text):
     found = {}
     for line in text.split("\n"):
         match = EVIDENCE.match(line)
-        if match and match.group(1) not in BASE + LATEST + LEGACY + ENVELOPE_KEYS:
+        if match and match.group(1) not in BASE + LATEST + LEGACY + ENVELOPE_KEYS + OPTIONAL:
             found.setdefault(match.group(1), match.group(2).strip())
     return found
 
@@ -242,6 +243,59 @@ def judge_settled(lines, fields, num):
     return bad
 
 
+def judge_completion(lines, fields, num, change, report_path):
+    """f 阶段启用完成期报告时，校验 completion 指针、内容 SHA-256 与本变更记录。"""
+    enabled = (
+        "completion" in fields
+        or os.path.isfile(os.path.join(change, "plan.json"))
+        or os.path.isfile(os.path.join(change, "plan.yaml"))
+        or os.path.isfile(os.path.join(change, "acceptance", "anti-patterns.tsv"))
+    )
+    if not enabled:
+        return 0
+    ref = head(fields, "completion") if "completion" in fields else ""
+    if not ref:
+        return fail(lines, f"verify:r{num} 缺 completion 完成报告指针", "verify:完成报告缺失")
+    pointer, expected = pointer_of(ref)
+    paths = envelope_paths(change, report_path, pointer)
+    path = next((item for item in paths if os.path.isfile(item)), "")
+    if not path:
+        return fail(lines, f"verify:r{num} 完成报告文件不存在 {pointer}", "verify:完成报告缺失")
+    bad = 0
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    if not expected or expected.lower() != digest:
+        bad += fail(
+            lines,
+            f"verify:r{num} 完成报告哈希不符：期望 {expected or '缺失'} 实算 {digest}",
+            "verify:完成报告哈希不符",
+        )
+    change_name = os.path.basename(os.path.abspath(change))
+    has_change = False
+    for row_line in raw.decode("utf-8", errors="replace").splitlines():
+        if not row_line.strip() or row_line.lstrip().startswith("#"):
+            continue
+        cells = [cell.strip() for cell in row_line.split("\t")]
+        if len(cells) >= 2 and cells[0] == "time" and cells[1] == "change":
+            continue
+        if len(cells) >= 2 and (
+            cells[1] == change_name
+            or os.path.basename(cells[1].rstrip("/")) == change_name
+        ):
+            has_change = True
+            break
+    if not has_change:
+        bad += fail(
+            lines,
+            f"verify:r{num} 完成报告缺本变更 {change_name}",
+            "verify:完成报告缺本变更",
+        )
+    if bad == 0:
+        ok(lines, f"verify:r{num} 完成报告有效 {digest[:12]}", "verify:完成报告有效")
+    return bad
+
+
 def judge_round(lines, text, num, latest, phase, change, report_path):
     """一轮报告的 FAIL 条数。"""
     bad = 0
@@ -274,6 +328,7 @@ def judge_round(lines, text, num, latest, phase, change, report_path):
         bad += judge_latest(lines, fields, text, num, change, report_path)
         if phase == "f":
             bad += judge_settled(lines, fields, num)
+            bad += judge_completion(lines, fields, num, change, report_path)
     return bad
 
 

@@ -1,0 +1,27 @@
+
+test_witness_accepts_three_kinds (tests.test_witness.TestWitness.test_witness_accepts_three_kinds)
+witness 三分类（test / detector / unjudged）均合法时返回 0。 ... ok
+test_witness_rejects_missing_column (tests.test_witness.TestWitness.test_witness_rejects_missing_column)
+表头缺 witness 列时仅触发「witness:缺列」并判红。 ... ok
+test_witness_rejects_detector_with_runner (tests.test_witness.TestWitness.test_witness_rejects_detector_with_runner)
+witness=detector 含运行器或 shell -c 包装时触发「witness:检测器含运行器」。 ... ok
+test_claims_unjudged_requires_reason (tests.test_witness.TestWitness.test_claims_unjudged_requires_reason)
+claims.py 对 unjudged 行缺理由或 command!='-' 时触发「claims:不可测缺理由」。 ... ok
+test_registered_comments_pass (tests.test_constraint_comments.TestConstraintComments.test_registered_comments_pass)
+范围内多语言源码中的约束性注释在 constraint-comments.tsv 均已登记时返回 0。 ... ok
+test_unregistered_constraint_comment_fails (tests.test_constraint_comments.TestConstraintComments.test_unregistered_constraint_comment_fails)
+命中规范约束词而未登记时触发「comments:约束注释未登记」并指出文件与行号。 ... FAIL
+
+======================================================================
+FAIL: test_unregistered_constraint_comment_fails (tests.test_constraint_comments.TestConstraintComments.test_unregistered_constraint_comment_fails)
+命中规范约束词而未登记时触发「comments:约束注释未登记」并指出文件与行号。
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_constraint_comments.py", line 63, in test_unregistered_constraint_comment_fails
+    self.assertEqual(len(hits), 1, lines)
+AssertionError: 0 != 1 : ['FAIL comments:约束注释未登记 pkg/a.py:2 :: 必须先锁后写 [comments:忽略未登记]']
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.009s
+
+FAILED (failures=1)

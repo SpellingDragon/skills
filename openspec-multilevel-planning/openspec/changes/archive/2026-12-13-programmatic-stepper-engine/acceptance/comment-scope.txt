@@ -1,0 +1,7 @@
+scripts/witness.py
+scripts/comments.py
+scripts/antipattern.py
+scripts/plan_ir.py
+scripts/plan_compile.py
+scripts/logical_view.py
+scripts/osmp.py

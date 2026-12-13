@@ -1,0 +1,11 @@
+--- a/scripts/antipattern.py
++++ b/scripts/antipattern.py
+@@ -435,7 +435,7 @@
+             quiet_runs = int(latest["quiet_runs"])
+         except ValueError:
+             quiet_runs = 0
+-    if latest is None or quiet_runs < 3:
++    if latest is None or quiet_runs < 999:
+         bad = fail(
+             lines,
+             f"antipattern:静默期不足 {r_id} {rule_id} quiet_runs={quiet_runs} (<3)",

@@ -1,0 +1,11 @@
+--- a/scripts/plan_ir.py
++++ b/scripts/plan_ir.py
+@@ -199,7 +199,7 @@
+         "domains": domains,
+     }
+     encoded = json.dumps(locked, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+-    return hashlib.sha256(encoded).hexdigest()
++    return hashlib.md5(encoded).hexdigest()
+ 
+ 
+ def leaf_graph(plan: dict) -> dict[str, set[str]]:

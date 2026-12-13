@@ -1,0 +1,11 @@
+--- a/scripts/antipattern.py
++++ b/scripts/antipattern.py
+@@ -246,7 +246,7 @@
+         out.extend([
+             f"[✗{r_id} | {rule_id}] {msg}",
+             f"  实证(Location): {location}",
+-            f"  机理(Mechanism): {mechanism}",
++            f"  说明: {mechanism}",
+             f"  处置(Playbook): {playbook}",
+         ])
+     return out

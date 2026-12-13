@@ -1,0 +1,6 @@
+{
+  "state_key": "90cc3917b9d539c233396f11d5f85d375b842b6158e744b631f4c1bfd728a793:3:01-antipattern-engine#01.1,01-antipattern-engine#01.2,02-plan-ir-compiler#02.1,02-plan-ir-compiler#02.2,03-logical-plan-view#03.1,04-stepper-feeder#04.1,04-stepper-feeder#04.2,05-wiring-and-dogfood#05.1",
+  "round": 3,
+  "comp_sha": "6d310365abd2f873e5a7e7d49edad763487ac1596dc13bc9bfd81922eb98ae53",
+  "env_sha": "7a02b7e377a9e4f4945fd073cb20b2e135eb701b91b48d6f020449adab903f18"
+}

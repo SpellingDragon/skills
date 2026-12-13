@@ -1,0 +1,533 @@
+{
+  "change": "programmatic-stepper-engine",
+  "why": "解决反模式违例无处方、启动缺人类可审阅可视化逻辑计划、上下文膨胀后无状态单按钮推进失控三大原话痛点，严守零 state.json 第二真相原则。",
+  "symptom": {
+    "user_quotes": [
+      {
+        "id": "P1",
+        "quote": "反模式无工具验证，违例时不知违反哪条 R#、具体如何违例及建议处置手段，且缺 R01-R41 全覆盖与完成期退役/升层闭环。"
+      },
+      {
+        "id": "P2",
+        "quote": "启动变更缺少人类可理解、可讨论确认的离线可视化逻辑执行计划，易发生预期偏移。"
+      },
+      {
+        "id": "P3",
+        "quote": "推进过程仅靠长文档引导，上下文压缩后易失控跳步，缺少零会话记忆的单按钮自动喂食器与交单围栏。"
+      }
+    ],
+    "anchor_test": {
+      "command": "python3 -m unittest tests.test_osmp_direct -v",
+      "test_cases": [
+        "test_d1_logical_plan_html_and_snapshot_lock",
+        "test_d2_stateless_feeder_and_touch_set_merge",
+        "test_d3_fence_and_compiler_diagnostics",
+        "test_d4_full_antipattern_registry_and_lifecycle",
+        "test_d5_physical_compat_and_single_button_wiring"
+      ],
+      "red_log": "acceptance/red/osmp-day1.log"
+    },
+    "must_answer_no": {
+      "question": "若全部叶任务与门禁全绿归档，是否仍可能出现未确认计划就偷跑、签字后静默篡改契约、漏映射反模式或依赖 state.json 产生第二真相漂移？",
+      "answer": "不会——签字语义哈希锁死契约与禁边，R01-R41 全量注册且违例必出四要素处方，osmp 纯函数从磁盘与 Git Tree 幂等推导状态，全仓零 state.json。"
+    }
+  },
+  "architecture": {
+    "modules": [
+      {
+        "id": "verdict",
+        "path_prefix": "scripts/verdict.py",
+        "role": "底层统一判决出口与 OSMP_DEGRADE 降级钩子"
+      },
+      {
+        "id": "antipattern_suite",
+        "path_prefix": "scripts/antipattern.py",
+        "role": "R01-R41 全覆盖注册表、四要素处方富化与生命周期门控"
+      },
+      {
+        "id": "witness_comments",
+        "path_prefix": "scripts/witness.py",
+        "role": "承诺见证三分类与源码约束性注释门禁"
+      },
+      {
+        "id": "plan_ir",
+        "path_prefix": "scripts/plan_ir.py",
+        "role": "结构化计划真源解析、规划期反模式静态拦截与语义哈希"
+      },
+      {
+        "id": "plan_compile",
+        "path_prefix": "scripts/plan_compile.py",
+        "role": "向下物理层单向确定性编译器与手改漂移检测"
+      },
+      {
+        "id": "logical_view",
+        "path_prefix": "scripts/logical_view.py",
+        "role": "零外部依赖离线交互式 LOGICAL_PLAN.html 四视图渲染器"
+      },
+      {
+        "id": "osmp",
+        "path_prefix": "scripts/osmp.py",
+        "role": "无状态单按钮步进喂食器、连通分量合单与五重交单围栏"
+      }
+    ],
+    "allow_edges": [
+      {
+        "from": "plan_compile",
+        "to": "plan_ir",
+        "reason": "单向读取规范化 Plan IR 编译物理文件"
+      },
+      {
+        "from": "logical_view",
+        "to": "plan_ir",
+        "reason": "单向读取规范化 Plan IR 渲染四视图与合单 DAG"
+      },
+      {
+        "from": "osmp",
+        "to": "plan_ir",
+        "reason": "顶层门面校验计划真源与语义哈希"
+      },
+      {
+        "from": "osmp",
+        "to": "plan_compile",
+        "reason": "顶层门面触发确定性重编译与漂移检查"
+      },
+      {
+        "from": "osmp",
+        "to": "logical_view",
+        "reason": "顶层门面复用连通分量合单与 HTML 刷新"
+      },
+      {
+        "from": "osmp",
+        "to": "antipattern_suite",
+        "reason": "顶层门面富化四要素反模式诊断与生成完成期命中账"
+      }
+    ],
+    "forbidden_edges": [
+      {
+        "from": "plan_ir",
+        "to": "osmp",
+        "reason": "底层 Plan IR 禁止反向依赖顶层步进门面"
+      },
+      {
+        "from": "plan_ir",
+        "to": "plan_compile",
+        "reason": "底层 Plan IR 禁止反向依赖物理层编译器"
+      },
+      {
+        "from": "plan_ir",
+        "to": "logical_view",
+        "reason": "底层 Plan IR 禁止反向依赖 HTML 视图层"
+      },
+      {
+        "from": "plan_compile",
+        "to": "osmp",
+        "reason": "编译器禁止反向导入顶层喂食器"
+      },
+      {
+        "from": "logical_view",
+        "to": "osmp",
+        "reason": "视图层禁止反向导入顶层喂食器"
+      },
+      {
+        "from": "antipattern_suite",
+        "to": "osmp",
+        "reason": "反模式诊断底座禁止反向导入顶层喂食器"
+      }
+    ]
+  },
+  "dataflow": {
+    "before": [
+      "人工手写维护多份 Markdown/TSV -> 易漏锚、状态分裂与预期偏移",
+      "长会话上下文靠记忆推进 -> 压缩后跳步、并发触碰共享文件互踩",
+      "门禁仅吐裸规则名 -> 违例不知对应 R#、机理与标准处置步骤"
+    ],
+    "after": [
+      "plan.json 唯一真源 -> 向上生成离线 LOGICAL_PLAN.html 四视图供人类签字锁定",
+      "向下单向编译 OpenSpec 四件套 + 编译清单 SHA-256 拦截人工私改漂移",
+      "osmp step/done 纯函数从磁盘与 Git Tree 推导状态、按 touches 合单并通过五重围栏输出四要素处方"
+    ]
+  },
+  "contracts": [
+    {
+      "id": "C27",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "01-antipattern-engine",
+      "title": "承诺见证三分类强制闭合",
+      "when": "运行 witness.py 与 claims.py 校验承诺登记表",
+      "then": "强制区分 test/detector/unjudged，拦截无运行器 test、含运行器或 shell -c 的 detector 及缺理由 unjudged",
+      "witness": "test",
+      "leaf": "01-antipattern-engine#01.1",
+      "test": "test_witness_accepts_three_kinds",
+      "command": "python3 -m unittest tests.test_witness.TestWitness.test_witness_accepts_three_kinds tests.test_witness.TestWitness.test_witness_rejects_missing_column tests.test_witness.TestWitness.test_witness_rejects_detector_with_runner tests.test_witness.TestWitness.test_claims_unjudged_requires_reason tests.test_constraint_comments.TestConstraintComments.test_registered_comments_pass tests.test_constraint_comments.TestConstraintComments.test_unregistered_constraint_comment_fails -v",
+      "red_log": "acceptance/red/C27.log",
+      "mutation": "acceptance/mutations/C27.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C28",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "01-antipattern-engine",
+      "title": "约束性注释必须登记见证",
+      "when": "扫描范围内源码引号外注释命中规范性约束词",
+      "then": "未在 constraint-comments.tsv 登记 check: 或 unjudged: 者具名判红并定位文件与行号",
+      "witness": "test",
+      "leaf": "01-antipattern-engine#01.1",
+      "test": "test_unregistered_constraint_comment_fails",
+      "command": "python3 -m unittest tests.test_witness.TestWitness.test_witness_accepts_three_kinds tests.test_witness.TestWitness.test_witness_rejects_missing_column tests.test_witness.TestWitness.test_witness_rejects_detector_with_runner tests.test_witness.TestWitness.test_claims_unjudged_requires_reason tests.test_constraint_comments.TestConstraintComments.test_registered_comments_pass tests.test_constraint_comments.TestConstraintComments.test_unregistered_constraint_comment_fails -v",
+      "red_log": "acceptance/red/C28.log",
+      "mutation": "acceptance/mutations/C28.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C29",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "01-antipattern-engine",
+      "title": "R01-R41 全覆盖与四要素反模式处方诊断",
+      "when": "校验反模式注册表或格式化任意门禁 FAIL 判决行",
+      "then": "R01-R41 100% 绑定真实规则号或 unjudged 审计协议，且违例输出含 R#、file:line 实证、危害机理与标准处置步骤",
+      "witness": "test",
+      "leaf": "01-antipattern-engine#01.2",
+      "test": "test_full_r01_to_r41_coverage_and_four_tuple_diagnosis",
+      "command": "python3 -m unittest tests.test_antipattern.TestAntipattern.test_full_r01_to_r41_coverage_and_four_tuple_diagnosis tests.test_antipattern.TestAntipattern.test_retire_and_escalate_lifecycle tests.test_antipattern.TestAntipattern.test_missing_r_coverage_fails tests.test_antipattern.TestAntipattern.test_verify_f_requires_valid_completion_report -v",
+      "red_log": "acceptance/red/C29.log",
+      "mutation": "acceptance/mutations/C29.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C30",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "01-antipattern-engine",
+      "title": "完成期命中账哈希硬门与退役升层门控",
+      "when": "启用变更进入 verify f 或执行 antipattern retire/escalate",
+      "then": "verify f 强制校验 completion 报告存在且 SHA-256 相符，retire 与 escalate 满足静默期、负例回放与累计命中门控",
+      "witness": "test",
+      "leaf": "01-antipattern-engine#01.2",
+      "test": "test_retire_and_escalate_lifecycle",
+      "command": "python3 -m unittest tests.test_antipattern.TestAntipattern.test_full_r01_to_r41_coverage_and_four_tuple_diagnosis tests.test_antipattern.TestAntipattern.test_retire_and_escalate_lifecycle tests.test_antipattern.TestAntipattern.test_missing_r_coverage_fails tests.test_antipattern.TestAntipattern.test_verify_f_requires_valid_completion_report -v",
+      "red_log": "acceptance/red/C30.log",
+      "mutation": "acceptance/mutations/C30.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C31",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "02-plan-ir-compiler",
+      "title": "计划真源归一化与规划期反模式静态拦截",
+      "when": "加载 plan.json 或等价 plan.yaml 并执行规划期校验",
+      "then": "归一化语义哈希相等，静态拦截无症状溯源叶、指向测试的消费者锚、含 mock 的症状锚与依赖环",
+      "witness": "test",
+      "leaf": "02-plan-ir-compiler#02.1",
+      "test": "test_load_and_validate_json_and_yaml_equivalence",
+      "command": "python3 -m unittest tests.test_plan_ir.TestPlanIR.test_load_and_validate_json_and_yaml_equivalence tests.test_plan_ir.TestPlanIR.test_rejects_orphan_leaf_without_symptom tests.test_plan_ir.TestPlanIR.test_rejects_test_consumer_and_mocked_symptom_anchor tests.test_plan_ir.TestPlanIR.test_rejects_dependency_cycle -v",
+      "red_log": "acceptance/red/C31.log",
+      "mutation": "acceptance/mutations/C31.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C32",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "02-plan-ir-compiler",
+      "title": "向下单向确定性编译兼容物理门禁且防手改漂移",
+      "when": "从合法 Plan IR 编译物理层 OpenSpec 产物并执行漂移检查",
+      "then": "生成产物 100% 通过 validate.sh review 与 witness.py，保留台账已证勾选态并拦截任何人工私改派生文件",
+      "witness": "test",
+      "leaf": "02-plan-ir-compiler#02.2",
+      "test": "test_compile_passes_validate_review_and_preserves_proven_checkboxes",
+      "command": "python3 -m unittest tests.test_plan_compile.TestPlanCompile.test_compile_passes_validate_review_and_preserves_proven_checkboxes tests.test_plan_compile.TestPlanCompile.test_detects_manual_drift_on_compiled_artifact -v",
+      "red_log": "acceptance/red/C32.log",
+      "mutation": "acceptance/mutations/C32.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C33",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "03-logical-plan-view",
+      "title": "离线四视图、合单 DAG 与签字锁横幅可视化",
+      "when": "从 Plan IR 渲染 LOGICAL_PLAN.html",
+      "then": "零外部 CDN 依赖渲染症状契约 Diff、架构禁边 SVG、数据流对比、合单工单 DAG 下钻抽屉与 UNSIGNED/SIGNED/DRIFTED 横幅",
+      "witness": "test",
+      "leaf": "03-logical-plan-view#03.1",
+      "test": "test_renders_self_contained_html_with_four_views_and_merged_work_orders",
+      "command": "python3 -m unittest tests.test_logical_view.TestLogicalView.test_renders_self_contained_html_with_four_views_and_merged_work_orders tests.test_logical_view.TestLogicalView.test_flags_unsigned_or_drifted_lock_banner -v",
+      "red_log": "acceptance/red/C33.log",
+      "mutation": "acceptance/mutations/C33.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C34",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "04-stepper-feeder",
+      "title": "无状态步进、签字篡改打回、触碰集合单与幂等包络投喂",
+      "when": "零会话上下文运行 osmp step/sign",
+      "then": "不创建 state.json，篡改契约打回检查点，touches 相交自动合单并发吐单，全叶绿后冻结 M'' 包络且重复调用逐字节幂等",
+      "witness": "test",
+      "leaf": "04-stepper-feeder#04.1",
+      "test": "test_stateless_step_merges_overlapping_touches_and_dispatches_parallel",
+      "command": "python3 -m unittest tests.test_osmp_stepper.TestOsmpStepper.test_stateless_step_merges_overlapping_touches_and_dispatches_parallel tests.test_osmp_stepper.TestOsmpStepper.test_step_emits_audit_envelope_and_is_byte_idempotent tests.test_osmp_stepper.TestOsmpStepper.test_tampered_contract_after_sign_reverts_to_checkpoint -v",
+      "red_log": "acceptance/red/C34.log",
+      "mutation": "acceptance/mutations/C34.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C35",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "04-stepper-feeder",
+      "title": "交单五重反模式围栏拦截与四要素处方输出",
+      "when": "子代理运行 osmp done 交单",
+      "then": "依次核验写面白名单、架构禁止依赖边、锁定症状锚 AST、约束注释登记与运行器真实事件，任一违例拒收并输出四要素处方",
+      "witness": "test",
+      "leaf": "04-stepper-feeder#04.2",
+      "test": "test_done_fence_passes_clean_work_order_and_updates_ledger",
+      "command": "python3 -m unittest tests.test_osmp_fence.TestOsmpFence.test_done_fence_passes_clean_work_order_and_updates_ledger tests.test_osmp_fence.TestOsmpFence.test_done_rejects_out_of_bounds_touch_and_forbidden_import tests.test_osmp_fence.TestOsmpFence.test_done_rejects_tampered_symptom_anchor_and_unregistered_comment -v",
+      "red_log": "acceptance/red/C35.log",
+      "mutation": "acceptance/mutations/C35.diff",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C36",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "05-wiring-and-dogfood",
+      "title": "单按钮喂食器协议、追问卡三要素规范与本变更自举闭合",
+      "when": "检查 SKILL.md、apply-orchestration.md、review-checklist.md 与本变更自举产物",
+      "then": "完整接入 osmp step/sign/done 与追问卡三要素规范，保留 C26 wave 兼容，且本变更自身生成 plan.json 与 LOGICAL_PLAN.html",
+      "witness": "test",
+      "leaf": "05-wiring-and-dogfood#05.1",
+      "test": "test_skill_wires_osmp_single_button_and_question_cards",
+      "command": "python3 -m unittest tests.test_docs_wiring.TestDocsWiring.test_skill_and_apply_wire_wave tests.test_docs_wiring.TestDocsWiring.test_skill_wires_osmp_single_button_and_question_cards tests.test_docs_wiring.TestDocsWiring.test_docs_wiring_rejects_missing_mention -v",
+      "red_log": "acceptance/red/C36.log",
+      "mutation": "acceptance/mutations/C36.diff",
+      "require": "-",
+      "forbid": "-"
+    }
+  ],
+  "domains": [
+    {
+      "id": "01-antipattern-engine",
+      "milestone": "M1: 见证分类、约束注释门与 R01-R41 诊断引擎",
+      "responsibility": "见证三分类、约束注释门、R01-R41 全覆盖注册表、四要素处方诊断与完成期生命周期",
+      "depends_on": [],
+      "interface": "witness.check_change / comments.check_change / antipattern.diagnose_lines / antipattern.report",
+      "forbidden": "禁止破坏存量 11 列 claims.tsv 或无报告存量 verify f 夹具，禁止反向导入 osmp",
+      "capability": "gates",
+      "design_notes": "01.1 与 01.2 写面完全正交，W1 并行实施。",
+      "leaves": [
+        {
+          "id": "01.1",
+          "goal": "实现承诺见证三分类与约束性注释门禁",
+          "symptom_ids": ["P1"],
+          "depends_on": [],
+          "touches": [
+            "scripts/witness.py",
+            "scripts/comments.py",
+            "scripts/claims.py",
+            "tests/test_witness.py",
+            "tests/test_constraint_comments.py"
+          ],
+          "verify": "python3 -m unittest tests.test_witness.TestWitness.test_witness_accepts_three_kinds tests.test_witness.TestWitness.test_witness_rejects_missing_column tests.test_witness.TestWitness.test_witness_rejects_detector_with_runner tests.test_witness.TestWitness.test_claims_unjudged_requires_reason tests.test_constraint_comments.TestConstraintComments.test_registered_comments_pass tests.test_constraint_comments.TestConstraintComments.test_unregistered_constraint_comment_fails -v",
+          "anchors": {
+            "pos": ["test_witness_accepts_three_kinds", "test_registered_comments_pass"],
+            "neg": [
+              "test_witness_rejects_missing_column",
+              "test_witness_rejects_detector_with_runner",
+              "test_claims_unjudged_requires_reason",
+              "test_unregistered_constraint_comment_fails"
+            ],
+            "consumer": "scripts/validate.sh#witness"
+          }
+        },
+        {
+          "id": "01.2",
+          "goal": "实现 R01-R41 全覆盖反模式注册表、四要素诊断富化与完成期生命周期",
+          "symptom_ids": ["P1"],
+          "depends_on": [],
+          "touches": [
+            "scripts/antipattern.py",
+            "references/anti-patterns/registry.tsv",
+            "scripts/verify.py",
+            "tests/test_antipattern.py"
+          ],
+          "verify": "python3 -m unittest tests.test_antipattern.TestAntipattern.test_full_r01_to_r41_coverage_and_four_tuple_diagnosis tests.test_antipattern.TestAntipattern.test_retire_and_escalate_lifecycle tests.test_antipattern.TestAntipattern.test_missing_r_coverage_fails tests.test_antipattern.TestAntipattern.test_verify_f_requires_valid_completion_report -v",
+          "anchors": {
+            "pos": ["test_full_r01_to_r41_coverage_and_four_tuple_diagnosis", "test_retire_and_escalate_lifecycle"],
+            "neg": ["test_missing_r_coverage_fails", "test_verify_f_requires_valid_completion_report"],
+            "consumer": "scripts/validate.sh#antipattern"
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-plan-ir-compiler",
+      "milestone": "M2: 结构化计划真源解析校验与向下单向编译器",
+      "responsibility": "plan.json/plan.yaml 解析归一化、规划期反模式静态校验、语义哈希与物理层单向编译器",
+      "depends_on": [],
+      "interface": "plan_ir.load_plan / plan_ir.validate_plan / plan_ir.semantic_hash / plan_compile.compile_change / plan_compile.check_drift",
+      "forbidden": "禁止引入非标准库硬依赖，禁止持久化第二份可变计划真相，禁止反向导入 osmp",
+      "capability": "gates",
+      "design_notes": "02.1 在 W1 先行，解锁 W2 的 02.2 与 03.1 并发推进。",
+      "leaves": [
+        {
+          "id": "02.1",
+          "goal": "实现结构化计划真源解析与规划期反模式静态校验",
+          "symptom_ids": ["P1", "P2"],
+          "depends_on": [],
+          "touches": ["scripts/plan_ir.py", "tests/test_plan_ir.py"],
+          "verify": "python3 -m unittest tests.test_plan_ir.TestPlanIR.test_load_and_validate_json_and_yaml_equivalence tests.test_plan_ir.TestPlanIR.test_rejects_orphan_leaf_without_symptom tests.test_plan_ir.TestPlanIR.test_rejects_test_consumer_and_mocked_symptom_anchor tests.test_plan_ir.TestPlanIR.test_rejects_dependency_cycle -v",
+          "anchors": {
+            "pos": ["test_load_and_validate_json_and_yaml_equivalence"],
+            "neg": [
+              "test_rejects_orphan_leaf_without_symptom",
+              "test_rejects_test_consumer_and_mocked_symptom_anchor",
+              "test_rejects_dependency_cycle"
+            ],
+            "consumer": "scripts/validate.sh#osmp"
+          }
+        },
+        {
+          "id": "02.2",
+          "goal": "实现 Plan IR 向下物理层单向确定性编译器",
+          "symptom_ids": ["P2", "P3"],
+          "depends_on": ["02.1"],
+          "touches": ["scripts/plan_compile.py", "tests/test_plan_compile.py"],
+          "verify": "python3 -m unittest tests.test_plan_compile.TestPlanCompile.test_compile_passes_validate_review_and_preserves_proven_checkboxes tests.test_plan_compile.TestPlanCompile.test_detects_manual_drift_on_compiled_artifact -v",
+          "anchors": {
+            "pos": ["test_compile_passes_validate_review_and_preserves_proven_checkboxes"],
+            "neg": ["test_detects_manual_drift_on_compiled_artifact"],
+            "consumer": "scripts/validate.sh#osmp"
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-logical-plan-view",
+      "milestone": "M3: 离线交互式逻辑执行计划静态网页 LOGICAL_PLAN.html",
+      "responsibility": "零外部依赖渲染 LOGICAL_PLAN.html 四大视图、触碰集合单工单 DAG、叶下钻抽屉与签字锁横幅",
+      "depends_on": ["02-plan-ir-compiler#02.1"],
+      "interface": "logical_view.render_html / logical_view.compute_work_orders / logical_view.ready_work_orders",
+      "forbidden": "禁止引用外部网络 CDN 脚本或样式，禁止反向导入 osmp",
+      "capability": "gates",
+      "design_notes": "与 02.2 写面零相交并行构建。",
+      "leaves": [
+        {
+          "id": "03.1",
+          "goal": "实现自包含交互式逻辑执行计划网页渲染器",
+          "symptom_ids": ["P2"],
+          "depends_on": ["02-plan-ir-compiler#02.1"],
+          "touches": ["scripts/logical_view.py", "tests/test_logical_view.py"],
+          "verify": "python3 -m unittest tests.test_logical_view.TestLogicalView.test_renders_self_contained_html_with_four_views_and_merged_work_orders tests.test_logical_view.TestLogicalView.test_flags_unsigned_or_drifted_lock_banner -v",
+          "anchors": {
+            "pos": ["test_renders_self_contained_html_with_four_views_and_merged_work_orders"],
+            "neg": ["test_flags_unsigned_or_drifted_lock_banner"],
+            "consumer": "scripts/validate.sh#osmp"
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-stepper-feeder",
+      "milestone": "M4: 无状态单按钮步进喂食器与五重交单围栏",
+      "responsibility": "无状态单按钮喂食器 osmp step/sign/done、触碰集合单、五重交单围栏与 M''/F 自动核验",
+      "depends_on": ["01-antipattern-engine", "02-plan-ir-compiler", "03-logical-plan-view"],
+      "interface": "osmp.main / osmp.cmd_step / osmp.cmd_sign / osmp.cmd_done",
+      "forbidden": "禁止创建 state.json 等持久状态指针文件，禁止未签字或首日未红即吐单，禁止绕过运行器事件造凭据",
+      "capability": "gates",
+      "design_notes": "04.1 与 04.2 共享 scripts/osmp.py，构成真实 touches 合单样本。",
+      "leaves": [
+        {
+          "id": "04.1",
+          "goal": "实现无状态单按钮喂食器、签字快照锁与触碰集连通分量合单",
+          "symptom_ids": ["P3"],
+          "depends_on": [],
+          "touches": ["scripts/osmp.py", "tests/test_osmp_stepper.py"],
+          "verify": "python3 -m unittest tests.test_osmp_stepper.TestOsmpStepper.test_stateless_step_merges_overlapping_touches_and_dispatches_parallel tests.test_osmp_stepper.TestOsmpStepper.test_step_emits_audit_envelope_and_is_byte_idempotent tests.test_osmp_stepper.TestOsmpStepper.test_tampered_contract_after_sign_reverts_to_checkpoint -v",
+          "anchors": {
+            "pos": [
+              "test_stateless_step_merges_overlapping_touches_and_dispatches_parallel",
+              "test_step_emits_audit_envelope_and_is_byte_idempotent"
+            ],
+            "neg": ["test_tampered_contract_after_sign_reverts_to_checkpoint"],
+            "consumer": "scripts/validate.sh#osmp"
+          }
+        },
+        {
+          "id": "04.2",
+          "goal": "实现子代理交单五重反模式围栏与 F 收尾核验",
+          "symptom_ids": ["P1", "P3"],
+          "depends_on": ["04.1"],
+          "touches": ["scripts/osmp.py", "tests/test_osmp_fence.py"],
+          "verify": "python3 -m unittest tests.test_osmp_fence.TestOsmpFence.test_done_fence_passes_clean_work_order_and_updates_ledger tests.test_osmp_fence.TestOsmpFence.test_done_rejects_out_of_bounds_touch_and_forbidden_import tests.test_osmp_fence.TestOsmpFence.test_done_rejects_tampered_symptom_anchor_and_unregistered_comment -v",
+          "anchors": {
+            "pos": ["test_done_fence_passes_clean_work_order_and_updates_ledger"],
+            "neg": [
+              "test_done_rejects_out_of_bounds_touch_and_forbidden_import",
+              "test_done_rejects_tampered_symptom_anchor_and_unregistered_comment"
+            ],
+            "consumer": "scripts/validate.sh#osmp"
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-wiring-and-dogfood",
+      "milestone": "M5: SKILL 单按钮协议接线、追问卡规范与本变更自举核验",
+      "responsibility": "SKILL.md 单按钮入口接线、追问卡三要素规范、C26 wave 兼容与本变更自举狗食",
+      "depends_on": ["04-stepper-feeder"],
+      "interface": "SKILL.md / apply-orchestration.md / review-checklist.md / LOGICAL_PLAN.html",
+      "forbidden": "禁止删除 C26 validate.sh wave 兼容行，禁止篡改底层检查器判定语义",
+      "capability": "gates",
+      "design_notes": "全功能就绪后完成文档接线与本变更自身 plan.json + LOGICAL_PLAN.html 自举。",
+      "leaves": [
+        {
+          "id": "05.1",
+          "goal": "实现 SKILL 单按钮协议接线、追问卡规范与本变更自举核验",
+          "symptom_ids": ["P2", "P3"],
+          "depends_on": ["04-stepper-feeder#04.2"],
+          "touches": [
+            "SKILL.md",
+            "apply-orchestration.md",
+            "review-checklist.md",
+            "tests/test_docs_wiring.py"
+          ],
+          "verify": "python3 -m unittest tests.test_docs_wiring.TestDocsWiring.test_skill_and_apply_wire_wave tests.test_docs_wiring.TestDocsWiring.test_skill_wires_osmp_single_button_and_question_cards tests.test_docs_wiring.TestDocsWiring.test_docs_wiring_rejects_missing_mention -v",
+          "anchors": {
+            "pos": ["test_skill_and_apply_wire_wave", "test_skill_wires_osmp_single_button_and_question_cards"],
+            "neg": ["test_docs_wiring_rejects_missing_mention"],
+            "consumer": "SKILL.md#validate.sh"
+          }
+        }
+      ]
+    }
+  ],
+  "f_gates": {
+    "allowed_roots": [
+      "openspec",
+      "scripts",
+      "tests",
+      "references",
+      "SKILL.md",
+      "apply-orchestration.md",
+      "review-checklist.md"
+    ],
+    "f2_command": "bash scripts/validate.sh selftest && bash scripts/validate.sh checkcov scripts/rules.tsv",
+    "f3_command": "bash scripts/validate.sh claims openspec/changes/programmatic-stepper-engine f && bash scripts/validate.sh verify openspec/changes/programmatic-stepper-engine f",
+    "f4_command": "bash scripts/validate.sh review openspec/changes/programmatic-stepper-engine"
+  }
+}

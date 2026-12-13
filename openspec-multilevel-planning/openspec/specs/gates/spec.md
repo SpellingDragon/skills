@@ -145,3 +145,43 @@
 #### Scenario: 调度闭环接线 [C26]
 - 当阅读 SKILL 的 ⚙ 列表与 apply §九
 - 则 wave 命令在列，且 M' 明写回收后先跑 wave、就绪 ≥2 时并发派发；接线测试对缺失即判红
+
+#### Scenario: 承诺见证三分类强制闭合 [C27]
+- 当 运行 witness.py 与 claims.py 校验承诺登记表
+- 则 强制区分 test/detector/unjudged，拦截无运行器 test、含运行器或 shell -c 的 detector 及缺理由 unjudged
+
+#### Scenario: 约束性注释必须登记见证 [C28]
+- 当 扫描范围内源码引号外注释命中规范性约束词
+- 则 未在 constraint-comments.tsv 登记 check: 或 unjudged: 者具名判红并定位文件与行号
+
+#### Scenario: R01-R41 全覆盖与四要素反模式处方诊断 [C29]
+- 当 校验反模式注册表或格式化任意门禁 FAIL 判决行
+- 则 R01-R41 100% 绑定真实规则号或 unjudged 审计协议，且违例输出含 R#、file:line 实证、危害机理与标准处置步骤
+
+#### Scenario: 完成期命中账哈希硬门与退役升层门控 [C30]
+- 当 启用变更进入 verify f 或执行 antipattern retire/escalate
+- 则 verify f 强制校验 completion 报告存在且 SHA-256 相符，retire 与 escalate 满足静默期、负例回放与累计命中门控
+
+#### Scenario: 计划真源归一化与规划期反模式静态拦截 [C31]
+- 当 加载 plan.json 或等价 plan.yaml 并执行规划期校验
+- 则 归一化语义哈希相等，静态拦截无症状溯源叶、指向测试的消费者锚、含 mock 的症状锚与依赖环
+
+#### Scenario: 向下单向确定性编译兼容物理门禁且防手改漂移 [C32]
+- 当 从合法 Plan IR 编译物理层 OpenSpec 产物并执行漂移检查
+- 则 生成产物 100% 通过 validate.sh review 与 witness.py，保留台账已证勾选态并拦截任何人工私改派生文件
+
+#### Scenario: 离线四视图、合单 DAG 与签字锁横幅可视化 [C33]
+- 当 从 Plan IR 渲染 LOGICAL_PLAN.html
+- 则 零外部 CDN 依赖渲染症状契约 Diff、架构禁边 SVG、数据流对比、合单工单 DAG 下钻抽屉与 UNSIGNED/SIGNED/DRIFTED 横幅
+
+#### Scenario: 无状态步进、签字篡改打回、触碰集合单与幂等包络投喂 [C34]
+- 当 零会话上下文运行 osmp step/sign
+- 则 不创建 state.json，篡改契约打回检查点，touches 相交自动合单并发吐单，全叶绿后冻结 M'' 包络且重复调用逐字节幂等
+
+#### Scenario: 交单五重反模式围栏拦截与四要素处方输出 [C35]
+- 当 子代理运行 osmp done 交单
+- 则 依次核验写面白名单、架构禁止依赖边、锁定症状锚 AST、约束注释登记与运行器真实事件，任一违例拒收并输出四要素处方
+
+#### Scenario: 单按钮喂食器协议、追问卡三要素规范与本变更自举闭合 [C36]
+- 当 检查 SKILL.md、apply-orchestration.md、review-checklist.md 与本变更自举产物
+- 则 完整接入 osmp step/sign/done 与追问卡三要素规范，保留 C26 wave 兼容，且本变更自身生成 plan.json 与 LOGICAL_PLAN.html

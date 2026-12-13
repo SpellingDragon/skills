@@ -1,0 +1,11 @@
+--- a/scripts/witness.py
++++ b/scripts/witness.py
+@@ -21,7 +21,7 @@
+ from runner import kind_of, split_chain  # noqa: E402
+ from verdict import fail, ok  # noqa: E402
+ 
+-VALID_WITNESS = ("test", "detector", "unjudged")
++VALID_WITNESS = ("test", "detector")
+ 
+ 
+ def check_change(change_dir):

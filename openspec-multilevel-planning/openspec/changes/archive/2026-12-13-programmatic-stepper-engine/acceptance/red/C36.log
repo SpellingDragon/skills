@@ -1,0 +1,33 @@
+test_skill_and_apply_wire_wave (tests.test_docs_wiring.TestDocsWiring.test_skill_and_apply_wire_wave) ... ok
+test_skill_wires_osmp_single_button_and_question_cards (tests.test_docs_wiring.TestDocsWiring.test_skill_wires_osmp_single_button_and_question_cards) ... FAIL
+test_docs_wiring_rejects_missing_mention (tests.test_docs_wiring.TestDocsWiring.test_docs_wiring_rejects_missing_mention) ... ok
+
+======================================================================
+FAIL: test_skill_wires_osmp_single_button_and_question_cards (tests.test_docs_wiring.TestDocsWiring.test_skill_wires_osmp_single_button_and_question_cards)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_docs_wiring.py", line 64, in test_skill_wires_osmp_single_button_and_question_cards
+    self.assertEqual(
+AssertionError: Lists differ: [] != ['SKILL.md 缺 validate.sh osmp step', 'SKIL[371 chars]tsv']
+
+Second list contains 11 additional elements.
+First extra element 0:
+'SKILL.md 缺 validate.sh osmp step'
+
+- []
++ ['SKILL.md 缺 validate.sh osmp step',
++  'SKILL.md 缺 validate.sh osmp sign',
++  'SKILL.md 缺 validate.sh osmp done',
++  'SKILL.md 缺 LOGICAL_PLAN.html',
++  'SKILL.md 缺 plan.json',
++  'SKILL.md 缺追问卡「背景、选项及影响、推荐」三要素规范',
++  'apply-orchestration.md 缺 validate.sh osmp step',
++  'apply-orchestration.md 缺 validate.sh osmp done',
++  'review-checklist.md 缺 LOGICAL_PLAN.html',
++  'review-checklist.md 缺 witness',
++  'review-checklist.md 缺 anti-patterns.tsv']
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.002s
+
+FAILED (failures=1)
