@@ -4,7 +4,7 @@
 
 | 目录 | 说明 | 来源与许可 |
 |---|---|---|
-| `openspec-multilevel-planning/` | 多级变更的规划、执行与验收方法论，附可执行的验收检查器与自测；入口是其中的 `SKILL.md`。 | 本仓库自有，MIT |
+| `openspec-multilevel-planning/` | 多级变更的规划、执行与验收方法论，附单一计划真源编译器（`plan.json` → `LOGICAL_PLAN.html` 与物理四件套）、无状态单按钮步进喂食器（`osmp`）、`R01–R41` 四要素处方诊断与可执行验收门禁自测；入口是其中的 `SKILL.md`。 | 本仓库自有，MIT |
 | `mattpocock-skills/` | 以 git 子模块引用的上游合集 Skills for Real Engineers，钉住其主分支的一个提交。 | 上游 `mattpocock/skills`，MIT；内容不进入本仓库的历史 |
 | `x-api-skill/` | 以 git 子模块引用的单技能仓库。 | 上游 `jarrodwatts/x-api-skill`，上游未声明许可证；内容不进入本仓库的历史 |
 | `cursor-plugins/` | 以 git 子模块引用的 Cursor 官方插件合集，技能为主。 | 上游 `cursor/plugins`，上游未声明许可证；内容不进入本仓库的历史 |

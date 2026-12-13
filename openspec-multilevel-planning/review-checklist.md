@@ -1,6 +1,6 @@
 # S5 自审 ≔ ⚙review 先行 ; 人审表（符号见 [SKILL.md §〇](SKILL.md)）
 
-⚙：`scripts/validate.sh review <top-dir>` exit 0（结构面零人工，⊘ 以目测替代；⚙ 已拦项不入下表，表=纯语义人审）；∀产品域另跑 `scripts/validate.sh closure <domain-dir>` exit 0。
+⚙：`scripts/validate.sh review <top-dir>`、`scripts/validate.sh witness <top-dir>`、`scripts/validate.sh comments <top-dir>` exit 0（`plan.json` 变更先过 `validate.sh osmp compile <top-dir>` 静态拦截孤儿叶/测试消费者锚/症状锚含 mock/依赖成环并渲染 `LOGICAL_PLAN.html`；结构面零人工，⊘ 以目测替代；⚙ 已拦项不入下表，表=纯语义人审）；∀产品域另跑 `scripts/validate.sh closure <domain-dir>` exit 0。
 □ 修复纪律 ≔ 发现→即修（文档级<5min）→ ⚙复跑 → 交付列「已修（A 结构∨B 粒度）+残余不修项附理由」→ 补项标源（【P1 回写】）→ R 回写先 ⚙r-ids（接续 max，⊘ 重排）
 □ 断言面扫描 ≔ 收集约束注释+结构清单，逐项过反事实/溯源/对齐；⊘ 穷举错误类别。
 
@@ -17,10 +17,10 @@
 □c9 多阶段账目 ≔ 前段产物 = 后段假设输入 ≢ 结论真源；历史文件不可变 ∧ 推翻记后段汇总（双证据均留）；各阶段 F 分号（F1–F4/F5–F8）互不覆盖；后段逐条列「已废判据」⊘ 沿用被推翻判据
 □c10 verify 可判定 ✗R29 ≔ α⁺（测试名 ≡ `-run`/`-t`/`-k` 正则逐字符，改名=零匹配空转而 exit 0；非空转⊢用例数>0）∧ α⁻（具名错误路径，入任务行验证面=勾选硬门）∧ αᶜ（生产入口调用⊢；组件绿 ≢ 消费者成立 ∧ 测试手工补接线 ≢ 生产消费者）∧ 三锚随任务行冻结；机器可拦项→⚙；语义偏差交评审
 □c11 条件强度 ≔ ∀强度主张（有界/保证/恒/永不/封顶…）→ ①canonical 家唯一（他处只引用不复述）∧ ②条件句（成立条件＋失败形态具名）∧ ③见证锚成对：正常路径绿锚＋故障路径可破可观测锚（两者共同钉死语义；单绿锚=语义只钉一半）∧ ④发现清单已审（强度词扫描 warn-only，词表可绕过⇒主约束是①②非词表）⊘ 以 ⚙绿 宣称语义正确；条件充分性（故障注入是否覆盖真实失效模式）不可机器判定→本表与 M'' 唯一判据
-□c12 生产闭环 ≔ ∀产品 Go 叶（纯 CI/文档/纯测试叶不强制）→ `acceptance/closure.tsv` 一条{leaf_id，非 `_test.go` 生产 entry_file，去注释后 func/method/type/var/const 声明的 entry_symbol，E2E/失败 Test，post_disk/post_memory/post_retry，recovery（Test 或生产符号），derived} ∧ E2E 函数体引用入口 ∧ **小写内部 func/method 去掉声明后仍有生产代码引用**（⊘ 仅测试直调；导出公共入口可无仓内生产调用）∧ 先做最小端到端垂直切片（真实 OpenTier/Commit/Invoke 等）红转绿，再扩失败矩阵；机判：`validate.sh closure <domain|top>`，绿只证明引用/证据项在场
+□c12 生产闭环 ≔ ∀产品叶（Go/Python/Rust 生产源码；纯 CI/文档/纯测试叶不强制）→ `acceptance/closure.tsv` 一条{leaf_id，非测试生产 entry_file，去注释后真实声明的 entry_symbol，E2E/失败 Test，post_disk/post_memory/post_retry，recovery（Test 或生产符号），derived} ∧ E2E 函数体引用入口 ∧ **小写内部 func/method 去掉声明后仍有生产代码引用**（⊘ 仅测试直调；导出公共入口可无仓内生产调用）∧ 先做最小端到端垂直切片（真实 OpenTier/Commit/Invoke 等）红转绿，再扩失败矩阵；机判：`validate.sh closure <domain|top>`，绿只证明引用/证据项在场
 □c13 生命周期 ≔ ∀产品叶过三问{谁在生产调用？失败后磁盘/内存/重试分别是什么？重开与后续写是否一致？} ∧ post_* 写失败后磁盘、内存/资源、重试/重开不变量 ∧ recovery 与后续写一致；条件充分性归 S5/M''/独立审计，机器只判非空
 □c14 派生结构 ≔ `closure.derived`（可空）每项在 `acceptance/derived.tsv` 登记{structure, authority, invalidated_by, rebuilt_by, evidence_file} ∧ authority 唯一 ∧ invalidate/rebuild 入口在 evidence_file 真实声明 ∧ authority 是唯一真源，派生只可重建 ⊘ 第二真相
-□c15 断言面闭合 ✗R36–R38 ≔ ∀design/spec 的 MUST/MUST NOT → ∃可复跑断言（改承诺即红）∨ 显式不可测裁决 ∧ `claims.tsv` 具备 `witness` 三分类（`test/detector/unjudged`，机判：`validate.sh witness <dir>`）∧ 源码约束性注释均在 `constraint-comments.tsv` 登记见证（机判：`validate.sh comments <dir>`）∧ 关键术语有可判定定义（含反例）∧ 实现注释与 spec 无矛盾；清单未覆盖的 MUST = 缺锚（机判：`validate.sh claims <dir> s5|f`；人审只剩术语定义与不可测裁决）
+□c15 断言面闭合 ✗R36–R38 ≔ ∀design/spec 的 MUST/MUST NOT → ∃可复跑断言（改承诺即红）∨ 显式不可测裁决 ∧ `claims.tsv` 具备 `witness` 三分类（`test/detector/unjudged`，机判：`validate.sh witness <dir>`）∧ `acceptance/comment-scope.txt` 覆盖范围内的源码约束性注释均在 `constraint-comments.tsv` 登记 `check:` 或 `unjudged:` 见证（机判：`validate.sh comments <dir>`）∧ 关键术语有可判定定义（含反例）∧ 实现注释与 spec 无矛盾；清单未覆盖的 MUST = 缺锚（机判：`validate.sh claims <dir> s5|f`；人审只剩术语定义与不可测裁决）
 □c16 独立验证已派发 ✗R39/R41 ≔ 规划启动前人类已审阅 `LOGICAL_PLAN.html` 四视图并通过 `osmp sign` 锁定语义哈希 ∧ 触发点（**规划收口提前派发**/波次收尾/修复批次后/归档前；语义由子代理替代人）必有 round-N 报告 ∧ verifier 独立≠实施者、无历史输入 ∧ 派发令含契约源+机判命令+隔离复现+只读+审核包络 ∧ blocker 逐条挂不变量与生产入口最小反例、同根因变体合并 ∧ 包络外项入 observations ∧ 末轮 frontier 空+收敛依据+逐项证据+完成期反模式命中报告 `acceptance/anti-patterns.tsv` SHA-256 绑定 ∧ ⚙claims 与子代理报告齐备才进 F（机判：`validate.sh verify <dir> f`；仅汇报不入档=未派发）
 □c17 真机证据新鲜度 ✗R40 ≔ 设备验收前 manifest 含 source/artifact/installed 的 SHA-256 ∧ `validate.sh runtime-evidence <manifest.tsv>` exit 0 ∧ artifact=installed ∧ artifact mtime≥全部 source；持久化状态另用新路径/新身份隔离旧索引；缺一项即证据作废
 

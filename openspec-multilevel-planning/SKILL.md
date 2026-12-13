@@ -1,6 +1,6 @@
 ---
 name: openspec-multilevel-planning
-description: Plans and executes large implementation work as multi-level OpenSpec changes — a top-level orchestrating change plus self-contained sub-changes and leaf tasks with frozen verification anchors. Use when splitting work into domains/tasks, building orchestration waves, or executing/reviewing a plan; independent review follows a frozen audit envelope and ends only when its coverage, root-cause closure, observations, and empty frontier are evidenced.
+description: Plans and executes large implementation work as multi-level OpenSpec changes — a top-level orchestrating change plus self-contained sub-changes and leaf tasks with frozen verification anchors, driven by a single Plan IR (plan.json/plan.yaml), offline LOGICAL_PLAN.html review/signing, stateless osmp single-button stepper/feeder with five-layer fences, and R01-R41 four-tuple prescription diagnostics. Use when splitting work into domains/tasks, building orchestration waves, or executing/reviewing a plan; independent review follows a frozen audit envelope and ends only when its coverage, root-cause closure, observations, completion report binding, and empty frontier are evidenced.
 ---
 
 # OpenSpec 多级变更规划（符号化状态机）
@@ -23,15 +23,18 @@ R# 全案与实证：[references/anti-patterns/README.md](references/anti-patter
 
 ```
 openspec/changes/<top>/                      # 一级：CLI 跟踪
+├── plan.json / LOGICAL_PLAN.html            # 唯一结构化计划真源（兼容 plan.yaml）与离线四视图签字页
+├── .osmp/plan.lock.json / compiled-manifest.json # 签字语义锁+首日症状锚 AST 与派生防漂移清单（零 state.json）
 ├── proposal.md / design.md / tasks.md / ORCHESTRATION.md
 ├── specs/orchestration/spec.md              # 一级仅编排契约
+├── acceptance/                              # claims.tsv(含 witness) / constraint-comments.tsv / ledger.tsv / anti-patterns.tsv / red/ / mutations/ / verification/
 └── changes/<NN-domain>/                     # 域×N：CLI 不识别 ≔ 有意（可无损提升为顶层）
     ├── proposal.md / design.md / tasks.md   # proposal ∋ 边界与依赖节
     ├── acceptance/closure.tsv / derived.tsv # 产品域生产闭环与派生账
     └── specs/<capability>/spec.md           # 验收契约下沉域级
 ```
 
-□ 一级 specs ≡ orchestration only（否则 CLI 4/4 不全）∧ 进度 = 一级 checkbox ≔ 叶状态派生视图（⚙leaf status 核对后由 Ω 更新；清单行勾选 ⊘ 凭记忆）
+□ 一级 specs ≡ orchestration only（否则 CLI 4/4 不全）∧ 进度 = 一级 checkbox ≔ 叶状态派生视图（⚙leaf status 核对后由 Ω 更新，或由 `plan.json` 单向编译刷新；清单行勾选 ⊘ 凭记忆；派生文件 ⊘ 手改 ✗R36，`ORCHESTRATION.md` 第四节台账跨重编保留）
 □ 三档文档边界：specs/orchestration ≡ 可验收契约 ｜ design ≡ 静态决策（D 表）｜ ORCHESTRATION ≡ 驱动方式+当场账
 
 ## 二 状态机 M（主流程）
@@ -53,12 +56,12 @@ stateDiagram-v2
 | # | 转移 | 表达式（卫 g / 动作 a） |
 |---|---|---|
 | t1 | S1─▶S2 澄清 | g：症状三件 ≔ {①问题定义∈用户原话 ②直译测试草案（用户视角端到端）③必答一问预答} ∧ 用户确认⊢ ∧ ✗R34（交接方案→候选修法，逐叶溯源症状）；a：问≤4{裁剪面，规模档，规范遵守度，症状锚} ∧ 重要问题一律发**追问卡**（必含三要素：**背景**、**选项及影响**、**推荐**；⊘ 静默收窄需求） |
-| t2 | S2─▶S3 一级 | g：openspec new⊢ ∧ ⚙top；a：四件套{proposal；design ∋ D2 域表/D3 波次表（波次=汇报分组，解锁=依赖入 main）/D4 合并规则/D5 三级验收；specs/orchestration；tasks} |
+| t2 | S2─▶S3 一级 | g：openspec new⊢ ∧ ⚙top；a：立 `plan.json`（兼容 `plan.yaml`，静态拦截无症状溯源叶/测试消费者锚/症状锚含 mock/依赖成环）单向编译或手写四件套{proposal；design ∋ D2 域表/D3 波次表（波次=汇报分组，解锁=依赖入 main）/D4 合并规则/D5 三级验收；specs/orchestration；tasks} |
 | t3 | S3─▶S4 域⟲ | g：D2 冻结 ∧ ∀域: ⚙sub；a：每域四件套 ∧ proposal ∋ 边界与依赖{依赖（接口常数∨实现依赖），被依赖方，接口面，禁止} ∧ 叶行三要素{编号，动词开头产出+关键约束，`—— 验证：命令`} ∧ 三锚随叶行冻结 ✗R29 ✗R2 |
-| t4 | S4─▶S5 落档 | g：⚙orch；a：tasks.md（mermaid+头部三行{只编排，启动门，波次语义}+清单行含叶级前置）+ ORCHESTRATION.md（金字塔四层⊘倒装：结论→四问→明细→台账）✗R27 ✗R1 |
-| t5 | S5─▶S6 自审⟲ | g：⚙review ∧ ∀产品域: ⚙closure ∧ 独立语义审查 round-1（⚙verify s5 结构；语义偏差由子代理替代人，提前暴露）∧ 人审全绿（[review-checklist.md](review-checklist.md)）∧ 最小端到端垂直切片（真实 OpenTier/Commit/Invoke 等）先红转绿，再扩失败矩阵 ∧ 必答一问→「不会」∧ 证据=直译测试已存在∧红⊢；缺陷→即修⟲ ✗R10–R14 ✗R33–R35 |
-| t6 | S6─▶F 执行 | g：DoD⊢ ∧ ∀产品叶: {谁在生产调用？失败后磁盘/内存/重试分别是什么？重开与后续写是否一致？}已答⊢；a：M' 调度循环+M'' 放行环（[apply-orchestration.md](apply-orchestration.md)）∧ ◉∈{资源门缺凭据，提交归档需明示，重大取向裁定，blocked，DoD}→停+列清单 ✗R31 |
-| t7 | F─▶归档 | F1 契约 diff=∅⊢ ；F2 全量门禁 exit0⊢ ；F3 DoD 逐条⊢ ∧ 直译锚红转绿双证据⊢ ∧ 独立验证报告（⚙verify f）⊢ ∧ 真机证据当前构建绑定（⚙runtime-evidence，✗R40） ；F4 archive+导览（run-id 逐字符核对）□ DoD 未过⊘归档 |
+| t4 | S4─▶S5 落档 | g：⚙orch；a：tasks.md（mermaid+头部三行{只编排，启动门，波次语义}+清单行含叶级前置）+ ORCHESTRATION.md（金字塔四层⊘倒装：结论→四问→明细→台账）+ `LOGICAL_PLAN.html` 四视图渲染 ✗R27 ✗R1 |
+| t5 | S5─▶S6 自审⟲ | g：⚙review ∧ ⚙witness ∧ ⚙comments ∧ ∀产品域: ⚙closure ∧ 独立语义审查 round-1（⚙verify s5 结构；语义偏差由子代理替代人，提前暴露）∧ 人审全绿（[review-checklist.md](review-checklist.md)）∧ 浏览器审阅 `LOGICAL_PLAN.html` 四视图后 `osmp sign` 锁定语义哈希与首日红锚 AST⊢ ∧ 最小端到端垂直切片（真实 OpenTier/Commit/Invoke 等）先红转绿，再扩失败矩阵 ∧ 必答一问→「不会」∧ 证据=直译测试已存在∧红⊢；缺陷→即修⟲ ✗R10–R14 ✗R33–R35 |
+| t6 | S6─▶F 执行 | g：DoD⊢ ∧ ∀产品叶: {谁在生产调用？失败后磁盘/内存/重试分别是什么？重开与后续写是否一致？}已答⊢；a：`osmp step` 无状态 `touches` 合单吐单+`osmp done` 五重围栏交单 / M' 调度循环+M'' 放行环（[apply-orchestration.md](apply-orchestration.md)）∧ ◉∈{资源门缺凭据，提交归档需明示，重大取向裁定，blocked，DoD}→停+列清单 ✗R31 |
+| t7 | F─▶归档 | F1 契约 diff=∅⊢ ；F2 全量门禁 exit0⊢ ；F3 DoD 逐条⊢ ∧ 直译锚红转绿双证据⊢ ∧ 完成期反模式报告 `acceptance/anti-patterns.tsv` 哈希绑定独立验证报告（⚙verify f）⊢ ∧ 真机证据当前构建绑定（⚙runtime-evidence，✗R40）∧ `osmp step` 幂等收敛 `F_READY_TO_ARCHIVE`（自动勾 F1–F3，停于 ◉ F4）；F4 主 spec 转正+archive+导览（run-id 逐字符核对）□ DoD 未过⊘归档 |
 
 ## 三 内嵌机（定义位在 apply，⊘ 此处重复）
 
@@ -72,22 +75,23 @@ M' 调度循环 → [apply §九](apply-orchestration.md) ✗R28 ｜ M'' 放行�
 □ 语义偏移（保证强度漂移，如「有界」滑成无条件保证）≡ 条件语义问题，检测分四层：①锚作法院（正常绿锚＋故障可破锚成对钉死语义，措辞越界即与锚矛盾）②承诺登记表＋引用闭合（每条性质 id/claim/condition/anchors，canonical 家唯一，他处只引用）③强度词扫描器＝发现清单（warn-only，词表可绕过 ⊘ 当门）④条件充分性归 S5 c11 与 M'' 人审，永不宣布风险消除
 □ 审核收敛 ✗R41 ≔ 每轮派发前冻结审核包络{待验声明，T，不变量，排除，探针预算，收敛判据}；blocker 入 frontier，包络外观察入 observations，同根因变体合并；放行须包络全覆盖+frontier 空+根因关闭+观察处置（[apply §十一](apply-orchestration.md)）
 □ 常见结构 FAIL（已拦项自查）：验证并入 `- [ ]` 行内（缩进续行=红）｜ORCHESTRATION 用「一、结论/二、编排四问/三、明细/四、台账」字面｜域 proposal 四要素含「接口面」｜逐叶锚缺项（命令为空、三锚不同行、命令漏点名锚、消费者锚不可解析）｜一级 tasks 混入叶形行｜已勾叶无台账凭据（台账存在时）
-□ 归档级联（实测）：`openspec archive` CLI 只合**一级** delta，二级域 delta 须人工转正主 spec（原字节搬运，禁 `## ADDED` 直写）；转正后主 spec **首次进入** spec-hygiene/doc-links/doc-budget 扫描集 ⇒ 归档提交前预跑 `check-openspec.sh`＋`check_spec_hygiene.py`＋`check_doc_budget.py`（规格转正的结构增长走 raises 具名登记）；hygiene 是变异门 control，红则 mutations 作废并连坐 required/preflight。归档目录冻结：F 勾选须在 archive **之前**完成，否则凭据只能记在 PR/commit（只附勘误不改写）
+□ 归档级联（实测）：`openspec archive` CLI 只合**一级** delta，二级域 delta 须人工转正主 spec（原字节搬运，禁 `## ADDED` 直写；直写 `#### Scenario:` 规格的变更在转正主 `openspec/specs/`、刷新 `leaf guard` 与编译勾选 `F4` 后，以 `openspec archive <name> --yes --skip-specs --no-validate` 归档）；转正后主 spec **首次进入** spec-hygiene/doc-links/doc-budget 扫描集 ⇒ 归档提交前预跑 `check-openspec.sh`＋`check_spec_hygiene.py`＋`check_doc_budget.py`（规格转正的结构增长走 raises 具名登记）；hygiene 是变异门 control，红则 mutations 作废并连坐 required/preflight。归档目录冻结：`claims`/`verify` 按活跃路径三层深度与变更名解析，全通凭据与 F 勾选须在 `archive` **之前**落盘冻结，否则凭据只能记在 PR/commit（只附勘误不改写）
 
 □ 单按钮喂食器（零 `state.json` 第二真相）：以 `plan.json`（兼容 `plan.yaml`）为唯一结构化计划真源，向上渲染自包含离线交互式网页 `LOGICAL_PLAN.html`（四大视图+合单 DAG+签字锁横幅），向下单向编译物理四件套；任何时刻（新建/签字后/交单后/上下文恢复）运行 `scripts/validate.sh osmp step <change-dir>` 纯函数推导当前唯一动作，人类审阅网页后运行 `scripts/validate.sh osmp sign <change-dir> --sha256 <hex>` 锁定契约快照，子代理完成工单运行 `scripts/validate.sh osmp done <change-dir> --order <WO>` 过五重反模式围栏并输出 `R01–R41` 四要素诊断处方。
 
 ```
-scripts/validate.sh osmp step <change-dir>           # 无状态单按钮步进喂食器：编译真源 / 刷新 LOGICAL_PLAN.html / touches 合单并发吐单 / 冻结 M'' 包络
+scripts/validate.sh osmp step <change-dir>           # 无状态单按钮步进喂食器：编译真源 / 刷新 LOGICAL_PLAN.html / touches 合单并发吐单 / 冻结 M'' 包络 / 收敛 F_READY_TO_ARCHIVE
 scripts/validate.sh osmp sign <change-dir> --sha256 <hex> # 人类确认 LOGICAL_PLAN.html 后锁定语义哈希与首日症状锚 AST
 scripts/validate.sh osmp done <change-dir> --order <WO>   # 子代理交单五重围栏：写面越界 / 禁止依赖边 / 症状锚防篡改 / 约束注释见证 / 运行器真实事件
+scripts/validate.sh osmp compile|view|status <change-dir> # 单向编译物理四件套与防漂移清单 / 重绘 LOGICAL_PLAN.html / 只读输出签字锁与已证叶摘要
 scripts/validate.sh witness <change-dir>             # 承诺见证三分类硬门：test / detector / unjudged
 scripts/validate.sh comments <change-dir> [--root DIR] # 约束性注释见证登记门（防 ✗R37）
 scripts/validate.sh antipattern coverage|diagnose|report|retire|escalate ... # R01–R41 全覆盖注册表、四要素诊断富化与退役/升层生命周期
 scripts/validate.sh top|sub|orch|sub/orch|review <dir> # 规划结构；sub/orch 传顶层目录；逐叶锚与一级叶形行由 anchors.py 判
 scripts/validate.sh r-ids references/anti-patterns/  # R 定义唯一+max+文件名编号一致（回写守追加）
-scripts/validate.sh claims <change-dir> <s5|f>     # 承诺登记表机判：spec [Cn] 双向闭合 / 非空转 / 运行器事件归属与测试声明 / red-green 真实 / 首日红日志 / require-forbid / 变异击杀
-scripts/validate.sh closure <change-dir>              # 产品叶覆盖 / Go 声明 / 内部入口生产引用 / E2E 入口引用 / 三态 / 恢复 / 派生闭合
-scripts/validate.sh verify <change-dir> <s5|f>     # 独立验证报告机判：字段与顺序无关 / 末轮包络文件五键与逐条凭据 / frontier 空+verdict 放行
+scripts/validate.sh claims <change-dir> <s5|f>     # 承诺登记表机判（12 列含 witness）：spec [Cn] 双向闭合 / 非空转 / 运行器事件归属与测试声明 / red-green 真实 / 首日红日志 / require-forbid / 变异击杀
+scripts/validate.sh closure <change-dir>              # 产品叶覆盖 / Go·Py·Rs 声明 / 内部入口生产引用 / E2E 入口引用 / 三态 / 恢复 / 派生闭合
+scripts/validate.sh verify <change-dir> <s5|f>     # 独立验证报告机判：字段与顺序无关 / 末轮包络五键与完成报告哈希绑定 / frontier 空+verdict 放行
 scripts/validate.sh constants <change-dir>           # 契约常数闭合：[K<n>] 恰一个定义点，字面值不得在定义点以外出现
 scripts/validate.sh checkcov <rules.tsv>            # 元门：逐条登记规则做降级变异，负例必须变红；表所在目录内引用判决出口的模块，其未登记判决判红
 scripts/validate.sh runtime-evidence <manifest.tsv> # 真机证据绑定 source/artifact/installed SHA-256

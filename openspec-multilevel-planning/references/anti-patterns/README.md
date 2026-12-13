@@ -3,6 +3,8 @@
 符号（✗R#/⚙/⊢/⊘/◉…）见 [SKILL.md §〇](../SKILL.md)。本目录=故障排查层：每个反模式一个文件（`R<NN>-<语义名>.md`），各自说明**危害**与**正例**，并附原文教训留档；各反模式之间的关系见 [relations.md](relations.md)（mermaid）。SKILL 转移表与两 SOP 引用 ✗R# 时至此取证。
 
 □ 编号约定 ≔ R# = 跨文档引用锚，只追加 ⊘ 重排 ∧ frontier 编号按轮独立，引用必携轮次前缀（r4 N1、r6 N1）∧ 追加性机器验证 ⚙ `scripts/validate.sh r-ids references/anti-patterns/`（目录模式：首行 `# R<N> <语义名>` 为定义，文件名编号须与首行一致；输出 max，新条目≔R<max+1>）
+□ 全覆盖注册表与四要素处方 ≔ [registry.tsv](registry.tsv)（TAB 七列：`r_id / rule_id / witness_kind / phase / mechanism / prescription / status`）将 `R01–Rmax` 100% 绑定至真实判决规则号（`scripts/rules.tsv`）或 `unjudged` 独立审计协议（⚙ `scripts/validate.sh antipattern coverage`）；任一门禁 `FAIL` 经 `antipattern diagnose`（`osmp` 自动调用）富化为「违例守卫 `R#` + `file:line` 实证定位 + 危害机理 + 标准处置步骤」四要素处方块
+□ 完成期命中账与退役/升层闭环 ≔ 收尾生成 `acceptance/anti-patterns.tsv`（⚙ `antipattern report`）并在 `M''` 末轮报告以 `completion: acceptance/anti-patterns.tsv sha256=<hex>` 硬门绑定（⚙ `verify f`）；连续 ≥5 个归档周期零命中且负例回放仍能击杀者可经 `antipattern retire` 退役，累计 ≥3 次命中者经 `antipattern escalate` 升层至规划期静态门
 
 ## 守卫索引（✗R# → 状态机挂点）
 
