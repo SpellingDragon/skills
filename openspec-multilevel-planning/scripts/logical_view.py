@@ -143,8 +143,21 @@ def _all_leaf_records(plan: dict) -> tuple:
     return records, by_id, graph
 
 
+def normalize_touch(path: str) -> str:
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.rstrip("/")
+
+
+def touches_overlap(a: str, b: str) -> bool:
+    """与交单白名单同义：目录条目覆盖其下全部文件，祖先目录与其内文件视为相交。"""
+    na, nb = normalize_touch(a), normalize_touch(b)
+    return na == nb or na.startswith(nb + "/") or nb.startswith(na + "/")
+
+
 def group_touch_components(leaf_records: list, proven_set=None) -> list:
-    """对一组候选叶按 T(u) ∩ T(v) != ∅ 计算无向连通分量，生成确定性原子工单。"""
+    """对一组候选叶按 touches 相交（含目录祖先覆盖）计算无向连通分量，生成写面互斥的确定性原子工单。"""
     proven = set(proven_set or ())
     n = len(leaf_records)
     visited = [False] * n
@@ -159,9 +172,11 @@ def group_touch_components(leaf_records: list, proven_set=None) -> list:
         while queue:
             cur = queue.pop(0)
             comp_indices.append(cur)
-            cur_touches = set(leaf_records[cur]["touches"])
+            cur_touches = leaf_records[cur]["touches"]
             for j in range(n):
-                if not visited[j] and (cur_touches & set(leaf_records[j]["touches"])):
+                if not visited[j] and any(
+                    touches_overlap(a, b) for a in cur_touches for b in leaf_records[j]["touches"]
+                ):
                     visited[j] = True
                     queue.append(j)
         comp_indices.sort()

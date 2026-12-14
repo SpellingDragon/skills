@@ -75,6 +75,16 @@ class TestLogicalView(unittest.TestCase):
             self.assertLess(html.index('id="view-architecture"'), html.index('id="view-logic"'))
             self.assertLess(html.index('id="view-logic"'), html.index('id="view-dag"'))
 
+    def test_directory_touch_merges_with_files_beneath_it(self):
+        logical_view = load_logical_view()
+        records = [
+            {"full_id": "01-a#01.1", "touches": ["pkg/"], "wave": 1},
+            {"full_id": "02-b#02.1", "touches": ["./pkg/a.py"], "wave": 1},
+            {"full_id": "03-c#03.1", "touches": ["pkgx/a.py"], "wave": 1},
+        ]
+        orders = logical_view.group_touch_components(records)
+        self.assertEqual([wo["leaves"] for wo in orders], [["01-a#01.1", "02-b#02.1"], ["03-c#03.1"]])
+
     def test_flags_unsigned_or_drifted_lock_banner(self):
         logical_view = load_logical_view()
         import plan_ir

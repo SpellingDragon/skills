@@ -2015,7 +2015,7 @@ def _check_symptom_ast_fence(repo: Path, lock: dict, lines: list) -> int:
 
 def _matches_whitelist(rel_path: str, whitelist: list) -> bool:
     for item in whitelist:
-        norm = item.replace("\\", "/").rstrip("/")
+        norm = logical_view.normalize_touch(item)
         if rel_path == norm or rel_path.startswith(norm + "/"):
             return True
     return False
