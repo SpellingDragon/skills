@@ -1,0 +1,11 @@
+--- a/scripts/plan_ir.py
++++ b/scripts/plan_ir.py
+@@ -348,7 +348,7 @@
+         carrier = _clean_text(st.get("carrier")) or "状态载体"
+         if kind == "authority":
+             st_title = f"{op_zh}权威真源状态「{st.get('id', '')}」（载体：{carrier}）"
+-            st_detail = f"由模块 {owner} 独占维护该权威真源状态，不从其他上游状态派生。"
++            st_detail = f"owner={owner} | derived_from=-"
+         elif kind == "projection":
+             derived = _clean_text(st.get("derived_from")) or "上游权威状态"
+             invalidated = _clean_text(st.get("invalidated_by")) or "上游状态变化时"

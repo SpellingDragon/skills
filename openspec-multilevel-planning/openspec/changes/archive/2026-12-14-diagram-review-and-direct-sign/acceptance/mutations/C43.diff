@@ -1,0 +1,11 @@
+--- a/scripts/logical_view.py
++++ b/scripts/logical_view.py
+@@ -294,7 +294,7 @@
+         "validate_sh": validate_sh_abs,
+         "change_dir": change_abs,
+         "review_cmd": f"bash {q_sh} osmp review {q_dir}",
+-        "sign_cmd": f"bash {q_sh} osmp sign {q_dir} --sha256 {q_sha} --ack {q_ack}",
++        "sign_cmd": f"bash scripts/validate.sh osmp sign openspec/changes/demo --sha256 {q_sha} --ack {q_ack}",
+         "step_cmd": f"bash {q_sh} osmp step {q_dir}",
+     }
+ 

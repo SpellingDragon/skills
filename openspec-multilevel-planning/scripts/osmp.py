@@ -10,8 +10,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shlex
 import subprocess
 import sys
+import threading
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -117,7 +123,7 @@ def _rel_change(change_dir: Path, repo: Path) -> str:
         return str(change_dir)
 
 
-def _locate_symptom_test_file(command: str, repo: Path) -> str:
+def _locate_symptom_test_file(command: str, repo: Path, test_cases=()) -> str:
     direct = re.search(r"(tests/[A-Za-z0-9_./-]+\.py)\b", command)
     if direct and (repo / direct.group(1)).is_file():
         return direct.group(1)
@@ -127,15 +133,58 @@ def _locate_symptom_test_file(command: str, repo: Path) -> str:
             candidate = "/".join(parts[:end]) + ".py"
             if (repo / candidate).is_file():
                 return candidate
+    go_pkg = re.search(r"\bgo\s+test\s+(?:-[^\s]+\s+)*\./([A-Za-z0-9_./-]+)", command)
+    if go_pkg:
+        pkg_dir = repo / go_pkg.group(1).rstrip("/.")
+        if pkg_dir.is_dir():
+            for tf in sorted(pkg_dir.glob("*_test.go")):
+                txt = tf.read_text(encoding="utf-8", errors="replace")
+                if test_cases and all(re.search(rf"\bfunc\s+{re.escape(tc)}\s*\(", txt) for tc in test_cases):
+                    return tf.relative_to(repo).as_posix()
     if direct:
         return direct.group(1)
     return ""
+
+
+def _extract_go_test_case_hashes(text: str, wanted: set) -> tuple:
+    clean = _strip_go_comments_preserve_lines(text)
+    lines = clean.splitlines()
+    found, linenos = {}, {}
+    i, n = 0, len(lines)
+    while i < n:
+        m = re.match(r"^\s*func\s+([A-Za-z_]\w*)\s*\(", lines[i])
+        if not m or m.group(1) not in wanted:
+            i += 1
+            continue
+        name = m.group(1)
+        start_ln = i + 1
+        buf = []
+        depth = 0
+        opened = False
+        while i < n:
+            ln_txt = lines[i]
+            buf.append(ln_txt)
+            opens = ln_txt.count("{")
+            closes = ln_txt.count("}")
+            if opens > 0:
+                opened = True
+            depth += opens - closes
+            i += 1
+            if opened and depth <= 0:
+                break
+        norm_body = re.sub(r"\s+", " ", "\n".join(buf)).strip()
+        found[name] = _sha256_bytes(norm_body.encode("utf-8"))
+        linenos[name] = start_ln
+    return found, linenos
 
 
 def _compute_symptom_ast_hashes(repo: Path, rel_file: str, test_cases: list) -> dict:
     if not rel_file or not (repo / rel_file).is_file():
         return {"test_file": rel_file, "cases": {}}
     text = (repo / rel_file).read_text(encoding="utf-8", errors="replace")
+    if rel_file.endswith(".go"):
+        cases, _ = _extract_go_test_case_hashes(text, set(test_cases))
+        return {"test_file": rel_file, "cases": cases}
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -185,12 +234,14 @@ def _git_dirty_files(repo: Path) -> list:
     return sorted(dirty)
 
 
+def _file_state_token(fpath: Path) -> str:
+    return _sha256_file(fpath) if fpath.is_file() else "__DELETED__"
+
+
 def _snapshot_file_hashes(repo: Path, rel_paths: list) -> dict:
     hashes = {}
     for rel in rel_paths:
-        fpath = repo / rel
-        if fpath.is_file():
-            hashes[rel] = _sha256_file(fpath)
+        hashes[rel] = _file_state_token(repo / rel)
     return hashes
 
 
@@ -320,6 +371,32 @@ def _check_f_gates(cdir: Path, repo: Path, plan: dict) -> tuple:
     return (len(gate_failures) == 0), gate_failures
 
 
+def _resolved_cli_commands(change_dir, sha: str, ack_token: str = "<在网页图上全选审阅单元解锁>") -> dict:
+    """构造绑定真实绝对路径 validate.sh 与 change_dir 的直跑命令字典。"""
+    validate_sh_abs = str((Path(SCRIPTS_DIR) / "validate.sh").resolve())
+    change_abs = str(Path(change_dir).resolve())
+    vq = shlex.quote(validate_sh_abs)
+    cq = shlex.quote(change_abs)
+    sq = shlex.quote(sha)
+    fallback = {
+        "validate_sh": validate_sh_abs,
+        "change_dir": change_abs,
+        "review_cmd": f"bash {vq} osmp review {cq}",
+        "sign_cmd": f"bash {vq} osmp sign {cq} --sha256 {sq} --ack {ack_token}",
+        "step_cmd": f"bash {vq} osmp step {cq}",
+    }
+    if hasattr(logical_view, "build_cli_commands"):
+        built = logical_view.build_cli_commands(change_abs, sha, ack_token)
+        if isinstance(built, dict):
+            resolved = dict(fallback)
+            for key in ("validate_sh", "change_dir", "review_cmd", "sign_cmd", "step_cmd"):
+                val = built.get(key)
+                if isinstance(val, str) and val.strip():
+                    resolved[key] = val
+            return resolved
+    return fallback
+
+
 def cmd_step(change_dir, repo_root=None) -> tuple:
     """单按钮纯函数状态推导与动作投喂，返回 (rc, lines, rendered_output)。"""
     cdir = Path(change_dir).resolve()
@@ -353,21 +430,34 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
         plan_compile.compile_change(str(cdir), repo_root=str(repo))
         logical_view.render_html(str(cdir))
         checkpoints = plan_ir.derive_review_checkpoints(plan)
+        units = plan_ir.derive_review_units(plan)
+        ack_mask = "<在网页图上全选审阅单元解锁>"
+        cmds = _resolved_cli_commands(cdir, sha, ack_mask)
+        review_cmd = cmds["review_cmd"]
+        sign_cmd_masked = cmds["sign_cmd"].replace(shlex.quote(ack_mask), ack_mask)
         ok(lines, "osmp:等待人类在 LOGICAL_PLAN.html 逐项勾选审阅焦点并签字", "osmp:待签字检查点")
         out = "\n".join([
             *_routing_header("STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)", "HUMAN_SIGN_CHECKPOINT"),
             f"CHANGE: {plan['change']}",
             f"SEMANTIC_SHA256: {sha}",
             f"REVIEW_CHECKPOINTS: {len(checkpoints)}",
+            f"REVIEW_UNITS: {len(units)}",
             f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html",
-            f"ACTION_REQUIRED: 请在浏览器打开 {rel_cdir}/LOGICAL_PLAN.html 逐项勾选全部 {len(checkpoints)} 项审阅焦点以解锁含 --ack 的签字命令：",
-            f"  bash scripts/validate.sh osmp sign {rel_cdir} --sha256 {sha} --ack <在网页审阅台全选解锁>",
+            f"REVIEW_SERVER_CMD: {review_cmd}",
+            f"ACTION_REQUIRED: 请启动本地审阅服务在图上勾选全部 {len(units)} 个决策单元（覆盖 {len(checkpoints)} 项审阅焦点）后一键直签，或执行绝对路径静态签字命令：",
+            f"  {review_cmd}",
+            f"  {sign_cmd_masked}",
         ]) + "\n"
         return 0, lines, out
 
     if lock_info["status"] == "DRIFTED":
         logical_view.render_html(str(cdir))
         checkpoints = plan_ir.derive_review_checkpoints(plan)
+        units = plan_ir.derive_review_units(plan)
+        ack_mask = "<在网页图上全选审阅单元解锁>"
+        cmds = _resolved_cli_commands(cdir, sha, ack_mask)
+        review_cmd = cmds["review_cmd"]
+        sign_cmd_masked = cmds["sign_cmd"].replace(shlex.quote(ack_mask), ack_mask)
         locked_ack = lock_info.get("locked_ack_digest") or "<缺失>"
         fail(
             lines,
@@ -381,9 +471,12 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
             f"LOCKED_SHA256: {lock_info['locked_sha256']}",
             f"CURRENT_SHA256: {sha}",
             f"REVIEW_CHECKPOINTS: {len(checkpoints)}",
+            f"REVIEW_UNITS: {len(units)}",
             f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html",
-            f"RECOVER_OR_RESIGN: 请在 {rel_cdir}/LOGICAL_PLAN.html 重新勾选全部 {len(checkpoints)} 项审阅焦点以解锁 --ack 并重签：",
-            f"  bash scripts/validate.sh osmp sign {rel_cdir} --sha256 {sha} --ack <在网页审阅台全选解锁>",
+            f"REVIEW_SERVER_CMD: {review_cmd}",
+            f"RECOVER_OR_RESIGN: 请启动本地审阅服务重新在图上勾选全部 {len(units)} 个决策单元（覆盖 {len(checkpoints)} 项审阅焦点）一键重签，或执行绝对路径静态重签命令：",
+            f"  {review_cmd}",
+            f"  {sign_cmd_masked}",
         ]
         return 1, lines, _format_with_diagnosis(header, lines)
 
@@ -550,7 +643,7 @@ def cmd_sign(change_dir, given_sha: str, given_ack: str = None, repo_root=None) 
         red_path.parent.mkdir(parents=True, exist_ok=True)
         red_path.write_text(combined, encoding="utf-8")
 
-    sym_file = _locate_symptom_test_file(anchor["command"], repo)
+    sym_file = _locate_symptom_test_file(anchor["command"], repo, anchor["test_cases"])
     sym_ast = _compute_symptom_ast_hashes(repo, sym_file, anchor["test_cases"])
     baseline_dirty = _snapshot_file_hashes(repo, _git_dirty_files(repo))
 
@@ -574,6 +667,251 @@ def cmd_sign(change_dir, given_sha: str, given_ack: str = None, repo_root=None) 
     return 0, lines
 
 
+class _ReviewHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def create_review_http_server(
+    change_dir,
+    repo_root=None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    once: bool = False,
+) -> tuple[ThreadingHTTPServer, str, str]:
+    """创建仅绑定本地回环接口的一次性令牌审阅直签 HTTP 服务，返回 (server, token, url)。"""
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"osmp review 仅允许绑定回环地址 127.0.0.1/localhost，拒绝绑定: {host}")
+
+    cdir = Path(change_dir).resolve()
+    repo = _infer_repo_root(cdir, repo_root)
+    plan = plan_ir.load_plan(str(cdir))
+    v_rc, v_lines = plan_ir.validate_plan(plan, repo_root=str(repo), change_dir=str(cdir))
+    if v_rc != 0:
+        raise ValueError("\n".join(v_lines))
+
+    token = secrets.token_urlsafe(24)
+    html_path = cdir / "LOGICAL_PLAN.html"
+    if not html_path.is_file():
+        plan_compile.compile_change(str(cdir), repo_root=str(repo))
+        logical_view.render_html(str(cdir))
+
+    sign_lock = threading.Lock()
+
+    class _ReviewHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send_bytes(self, status_code: int, content_type: str, body: bytes):
+            self.send_response(status_code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def _send_json(self, status_code: int, payload_obj: dict):
+            raw = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status_code, "application/json; charset=utf-8", raw)
+
+        def _send_html(self, status_code: int, html_text: str):
+            self._send_bytes(status_code, "text/html; charset=utf-8", html_text.encode("utf-8"))
+
+        def do_GET(self):
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path in ("", "/", "/index.html", "/LOGICAL_PLAN.html"):
+                if not html_path.is_file():
+                    logical_view.render_html(str(cdir))
+                raw_html = html_path.read_text(encoding="utf-8")
+                live_cfg = {
+                    "token": token,
+                    "signUrl": "/api/sign",
+                    "sign_url": "/api/sign",
+                    "statusUrl": "/api/status",
+                    "status_url": "/api/status",
+                }
+                cfg_json = json.dumps(live_cfg, ensure_ascii=False).replace("</", "<\\/")
+                inject_tag = f"<script>window.__OSMP_LIVE_REVIEW__ = {cfg_json};</script>"
+                if "</head>" in raw_html:
+                    live_html = raw_html.replace("</head>", f"{inject_tag}\n</head>", 1)
+                elif "</HEAD>" in raw_html:
+                    live_html = raw_html.replace("</HEAD>", f"{inject_tag}\n</HEAD>", 1)
+                else:
+                    live_html = f"{inject_tag}\n{raw_html}"
+                self._send_html(200, live_html)
+                return
+
+            if req_path == "/api/status":
+                cur_plan = plan_ir.load_plan(str(cdir))
+                lock_info = logical_view.lock_status_of(cdir, plan=cur_plan)
+                units = plan_ir.derive_review_units(cur_plan)
+                self._send_json(200, {
+                    "ok": True,
+                    "change": cur_plan["change"],
+                    **lock_info,
+                    "required_units": [u["unit_id"] for u in units],
+                })
+                return
+
+            self._send_json(404, {"ok": False, "error": f"not found: {req_path}"})
+
+        def do_POST(self):
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path != "/api/sign":
+                self._send_json(404, {"ok": False, "error": f"not found: {req_path}"})
+                return
+
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+
+            raw_body = self.rfile.read(max(0, length))
+            try:
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except (UnicodeDecodeError, ValueError) as exc:
+                self._send_json(400, {"ok": False, "error": f"invalid JSON: {exc}"})
+                return
+
+            if not isinstance(payload, dict):
+                self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                return
+
+            header_tok = self.headers.get("X-OSMP-Token")
+            has_body_tok = "token" in payload
+            body_tok = payload.get("token") if has_body_tok else None
+            if header_tok is not None and has_body_tok:
+                token_valid = (
+                    isinstance(header_tok, str)
+                    and isinstance(body_tok, str)
+                    and bool(header_tok)
+                    and bool(body_tok)
+                    and secrets.compare_digest(header_tok, token)
+                    and secrets.compare_digest(body_tok, token)
+                )
+            elif header_tok is not None:
+                token_valid = (
+                    isinstance(header_tok, str)
+                    and bool(header_tok)
+                    and secrets.compare_digest(header_tok, token)
+                )
+            elif has_body_tok:
+                token_valid = (
+                    isinstance(body_tok, str)
+                    and bool(body_tok)
+                    and secrets.compare_digest(body_tok, token)
+                )
+            else:
+                token_valid = False
+
+            if not token_valid:
+                err_lines = []
+                if fail(err_lines, "osmp:审阅会话令牌非法 拒绝未授权本地签字请求 (✗R42)", "osmp:审阅会话令牌非法") != 0:
+                    diag = antipattern.diagnose_lines(err_lines)
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": err_lines[0],
+                        "lines": err_lines,
+                        "diagnosis": diag,
+                    })
+                    return
+
+            cur_plan = plan_ir.load_plan(str(cdir))
+            required_ids = [u["unit_id"] for u in plan_ir.derive_review_units(cur_plan)]
+            approved_raw = payload.get("approved_units")
+            if isinstance(approved_raw, list):
+                approved_set = {str(item) for item in approved_raw}
+                missing = [uid for uid in required_ids if uid not in approved_set]
+            else:
+                missing = list(required_ids)
+
+            if not isinstance(approved_raw, list) or len(missing) > 0:
+                err_lines = []
+                if fail(
+                    err_lines,
+                    f"osmp:审阅焦点未确认 尚有 {len(missing)} 个图表决策单元未批准: {', '.join(missing)} (✗R42)",
+                    "osmp:审阅焦点未确认",
+                ) != 0:
+                    diag = antipattern.diagnose_lines(err_lines)
+                    self._send_json(400, {
+                        "ok": False,
+                        "error": err_lines[0],
+                        "missing_units": missing,
+                        "lines": err_lines,
+                        "diagnosis": diag,
+                    })
+                    return
+
+            with sign_lock:
+                rc, sign_lines = cmd_sign(
+                    str(cdir),
+                    given_sha=str(payload.get("sha256") or ""),
+                    given_ack=str(payload.get("ack") or ""),
+                    repo_root=str(repo),
+                )
+
+            if rc != 0:
+                self._send_json(400, {
+                    "ok": False,
+                    "error": sign_lines[0] if sign_lines else "sign rejected",
+                    "lines": sign_lines,
+                    "diagnosis": antipattern.diagnose_lines(sign_lines),
+                })
+                return
+
+            self._send_json(200, {
+                "ok": True,
+                "status": "SIGNED",
+                "lines": sign_lines,
+            })
+            if once:
+                threading.Thread(target=server.shutdown, daemon=True).start()
+
+    server = _ReviewHTTPServer((host, int(port)), _ReviewHandler)
+    actual_port = server.server_address[1]
+    url_host = "127.0.0.1" if host == "127.0.0.1" else "localhost"
+    url = f"http://{url_host}:{actual_port}/"
+    return server, token, url
+
+
+def cmd_review_server(
+    change_dir,
+    repo_root=None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    open_browser: bool = True,
+    once: bool = False,
+) -> tuple[int, list[str], str]:
+    """启动本地回环审阅微服务端，并在浏览器中打开一次性会话令牌审阅页面。"""
+    server, _token, url = create_review_http_server(
+        change_dir,
+        repo_root=repo_root,
+        host=host,
+        port=port,
+        once=once,
+    )
+    lines = []
+    cdir = Path(change_dir).resolve()
+    ok(lines, f"osmp:审阅微服务端已就绪 {url} ({cdir.name})", "osmp:审阅服务就绪")
+    print(f"REVIEW_SERVER_URL: {url}", flush=True)
+    print(f"LOGICAL_PLAN_HTML: {cdir / 'LOGICAL_PLAN.html'}", flush=True)
+    print(f"REVIEW_HINT: 请在浏览器打开 {url} 完成图表原位点批并点击「一键批准签字」", flush=True)
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception as exc:
+            print(f"WARN: webbrowser.open skipped: {exc}", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0, lines, url
+
+
 def _module_py_files(repo: Path, path_prefix: str) -> list:
     target = repo / path_prefix
     if target.is_file() and target.suffix == ".py":
@@ -581,6 +919,201 @@ def _module_py_files(repo: Path, path_prefix: str) -> list:
     if target.is_dir():
         return sorted(target.rglob("*.py"))
     return []
+
+
+def _go_module_path(repo: Path) -> str:
+    gomod = repo / "go.mod"
+    if not gomod.is_file():
+        return ""
+    text = gomod.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"(?m)^\s*module\s+(\S+)", text)
+    return m.group(1).strip() if m else ""
+
+
+def _module_go_files(repo: Path, path_prefix: str, all_prefixes=()) -> list:
+    clean_self = path_prefix.replace("\\", "/").strip("/")
+    child_prefixes = [
+        p for p in (x.replace("\\", "/").strip("/") for x in all_prefixes)
+        if p and p != clean_self and (not clean_self or p.startswith(clean_self + "/"))
+    ]
+    target = repo / clean_self if clean_self else repo
+    if target.is_file() and target.suffix == ".go" and not target.name.endswith("_test.go"):
+        return [target]
+    if not target.is_dir():
+        return []
+    out = []
+    for fpath in sorted(target.rglob("*.go")):
+        if fpath.name.endswith("_test.go"):
+            continue
+        rel = fpath.relative_to(repo).as_posix()
+        if any(rel == cp or rel.startswith(cp + "/") for cp in child_prefixes):
+            continue
+        # Skip nested independent go.mod subtrees unless path_prefix itself sits inside them
+        parent = fpath.parent
+        nested_mod = False
+        while parent != target and parent != repo and parent in fpath.parents:
+            if (parent / "go.mod").is_file():
+                nested_mod = True
+                break
+            parent = parent.parent
+        if not nested_mod:
+            out.append(fpath)
+    return out
+
+
+def _strip_go_comments_preserve_lines(text: str) -> str:
+    out = []
+    i, n = 0, len(text)
+    state = "NORMAL"
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "NORMAL":
+            if ch == "/" and nxt == "/":
+                state = "LINE"
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                state = "BLOCK"
+                out.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                state = "DQUOTE"
+            elif ch == "`":
+                state = "RAW"
+            elif ch == "'":
+                state = "RUNE"
+            out.append(ch)
+            i += 1
+        elif state == "LINE":
+            if ch == "\n":
+                out.append("\n")
+                state = "NORMAL"
+            i += 1
+        elif state == "BLOCK":
+            if ch == "*" and nxt == "/":
+                out.append("  ")
+                state = "NORMAL"
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif state == "DQUOTE":
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+            else:
+                if ch == '"':
+                    state = "NORMAL"
+                i += 1
+        elif state == "RAW":
+            out.append(ch)
+            if ch == "`":
+                state = "NORMAL"
+            i += 1
+        elif state == "RUNE":
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+            else:
+                if ch == "'":
+                    state = "NORMAL"
+                i += 1
+    return "".join(out)
+
+
+def _iter_go_imports(fpath: Path) -> list:
+    clean = _strip_go_comments_preserve_lines(fpath.read_text(encoding="utf-8", errors="replace"))
+    found = []
+    in_block = False
+    for lineno, line in enumerate(clean.splitlines(), 1):
+        stripped = line.strip()
+        if not in_block:
+            if re.match(r"^import\s*\(", stripped):
+                in_block = ")" not in stripped
+                for m in re.finditer(r'["`]([^"`]+)["`]', stripped):
+                    found.append((lineno, m.group(1)))
+            elif re.match(r"^import\s+", stripped):
+                m = re.search(r'["`]([^"`]+)["`]', stripped)
+                if m:
+                    found.append((lineno, m.group(1)))
+        else:
+            for m in re.finditer(r'["`]([^"`]+)["`]', stripped):
+                found.append((lineno, m.group(1)))
+            if ")" in stripped:
+                in_block = False
+    return found
+
+
+def _resolve_go_import_module(imp_path: str, go_mod_path: str, modules_list: list) -> str:
+    if not go_mod_path:
+        return ""
+    best_id = ""
+    best_len = -1
+    for mod in modules_list:
+        prefix = mod.get("path_prefix", "").replace("\\", "/").strip("/")
+        if prefix.endswith(".go"):
+            prefix = str(Path(prefix).parent).replace("\\", "/").strip("/.")
+        pkg = f"{go_mod_path}/{prefix}" if prefix else go_mod_path
+        if imp_path == pkg or imp_path.startswith(pkg + "/"):
+            if len(prefix) > best_len:
+                best_len = len(prefix)
+                best_id = mod["id"]
+    return best_id
+
+
+def _go_import_matches_prefix(imp_path: str, dst_prefix: str, go_mod_path: str) -> bool:
+    if not go_mod_path:
+        return False
+    clean = dst_prefix.replace("\\", "/").strip("/")
+    if clean.endswith(".go"):
+        clean = str(Path(clean).parent).replace("\\", "/").strip("/.")
+    pkg = f"{go_mod_path}/{clean}" if clean else go_mod_path
+    return imp_path == pkg or imp_path.startswith(pkg + "/")
+
+
+def _collect_go_exported_symbols(go_files: list) -> set:
+    symbols = set()
+    for fpath in go_files:
+        clean = _strip_go_comments_preserve_lines(fpath.read_text(encoding="utf-8", errors="replace"))
+        for m in re.finditer(r"(?m)^\s*func\s+(?:\([^)]*\)\s*)?([A-Z]\w*)\s*(?:\[|\()", clean):
+            symbols.add(m.group(1))
+        for m in re.finditer(r"(?m)^\s*type\s+([A-Z]\w*)\b", clean):
+            symbols.add(m.group(1))
+        for m in re.finditer(r"(?m)^\s*(?:var|const)\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)", clean):
+            for name in (tok.strip() for tok in m.group(1).split(",")):
+                if name and "A" <= name[0] <= "Z":
+                    symbols.add(name)
+        in_decl = None
+        depth = 0
+        for line in clean.splitlines():
+            if in_decl is None:
+                m_blk = re.match(r"^\s*(type|const|var)\s*\(", line)
+                if m_blk:
+                    delta = line.count("(") - line.count(")")
+                    if delta > 0:
+                        in_decl = m_blk.group(1)
+                        depth = delta
+                continue
+            if depth == 1:
+                if in_decl == "type":
+                    mt = re.match(r"^\s*([A-Z]\w*)\b", line)
+                    if mt:
+                        symbols.add(mt.group(1))
+                else:
+                    mv = re.match(r"^\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)", line)
+                    if mv:
+                        for name in (tok.strip() for tok in mv.group(1).split(",")):
+                            if name and "A" <= name[0] <= "Z":
+                                symbols.add(name)
+            depth += line.count("(") - line.count(")")
+            if depth <= 0:
+                in_decl = None
+                depth = 0
+    return symbols
 
 
 def _module_matches_import(imp_name: str, dst_prefix: str, src_file: Path = None, repo: Path = None) -> bool:
@@ -683,8 +1216,659 @@ def _collect_exported_symbols(py_files: list) -> set:
     return symbols
 
 
+JS_EXTS = (".mjs", ".js", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx")
+JS_TEST_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$")
+JS_REGEX_PREV_KEYWORDS = {
+    "return", "case", "throw", "in", "instanceof", "typeof", "void",
+    "delete", "new", "yield", "await", "of", "do", "else",
+}
+JS_REGEX_NON_PREV_PUNCTS = {")", "]", "}", "++", "--"}
+JS_DECL_STOP_KEYWORDS = {
+    "export", "import", "function", "async", "class", "const", "let", "var",
+    "interface", "type", "enum", "declare", "abstract", "if", "for", "while",
+    "try", "switch", "return", "throw",
+}
+JS_LINE_CONT_PREV = {
+    "=", "+", "-", "*", "/", "%", "?", ":", ",", ".", "&&", "||", "??", "=>",
+    "(", "[", "{", "&", "|", "^", "<", ">", "!", "~", "==", "===", "!=", "!==",
+    "<=", ">=", "**", "?.",
+}
+JS_LINE_CONT_NEXT = {
+    ".", "?.", "?", ":", "&&", "||", "??", "+", "-", "*", "/", "%", "**",
+    "==", "===", "!=", "!==", "<=", ">=", "<", ">", "=>", "(", "[",
+}
+
+
+def _module_js_files(repo: Path, path_prefix: str, all_prefixes=()) -> list:
+    clean_self = path_prefix.replace("\\", "/").strip("/")
+    child_prefixes = [
+        p for p in (x.replace("\\", "/").strip("/") for x in all_prefixes)
+        if p and p != clean_self and (not clean_self or p.startswith(clean_self + "/"))
+    ]
+    target = repo / clean_self if clean_self else repo
+    if target.is_file() and target.suffix in JS_EXTS:
+        return [target]
+    if not target.is_dir():
+        return []
+    out = []
+    for fpath in sorted(target.rglob("*")):
+        if not fpath.is_file() or fpath.suffix not in JS_EXTS:
+            continue
+        if JS_TEST_RE.search(fpath.name):
+            continue
+        parts = set(fpath.relative_to(repo).parts)
+        if "node_modules" in parts or ".git" in parts or "__tests__" in parts:
+            continue
+        rel = fpath.relative_to(repo).as_posix()
+        if any(rel == cp or rel.startswith(cp + "/") for cp in child_prefixes):
+            continue
+        out.append(fpath)
+    return out
+
+
+def _tokenize_js(text: str) -> list:
+    tokens = []
+    i, n = 0, len(text)
+    lineno = 1
+    brace_depth = 0
+    in_template = False
+    tmpl_stack = []
+
+    def prev_allows_regex() -> bool:
+        if not tokens:
+            return True
+        pk, pv, _ = tokens[-1]
+        if pk == "IDENT":
+            return pv in JS_REGEX_PREV_KEYWORDS
+        if pk == "PUNCT":
+            return pv not in JS_REGEX_NON_PREV_PUNCTS
+        return False
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if in_template:
+            if ch == "\\" and i + 1 < n:
+                if nxt == "\n":
+                    lineno += 1
+                i += 2
+                continue
+            if ch == "`":
+                in_template = False
+                tokens.append(("OTHER", "TMPL", lineno))
+                i += 1
+                continue
+            if ch == "$" and nxt == "{":
+                tmpl_stack.append(brace_depth)
+                brace_depth += 1
+                in_template = False
+                tokens.append(("PUNCT", "${", lineno))
+                i += 2
+                continue
+            if ch == "\n":
+                lineno += 1
+            i += 1
+            continue
+
+        if ch in " \t\r\f\v":
+            i += 1
+            continue
+        if ch == "\n":
+            lineno += 1
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                if text[i] == "\n":
+                    lineno += 1
+                i += 1
+            continue
+
+        if ch == "/" and prev_allows_regex():
+            start_ln = lineno
+            j = i + 1
+            in_cls = False
+            closed = False
+            while j < n and text[j] != "\n":
+                cj = text[j]
+                if cj == "\\" and j + 1 < n and text[j + 1] != "\n":
+                    j += 2
+                    continue
+                if cj == "[":
+                    in_cls = True
+                elif cj == "]":
+                    in_cls = False
+                elif cj == "/" and not in_cls:
+                    j += 1
+                    while j < n and text[j].isalpha():
+                        j += 1
+                    closed = True
+                    break
+                j += 1
+            if closed:
+                tokens.append(("OTHER", "REGEX", start_ln))
+                i = j
+                continue
+
+        if ch in ('"', "'"):
+            quote = ch
+            start_ln = lineno
+            i += 1
+            buf = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        lineno += 1
+                    else:
+                        buf.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                if c == "\n":
+                    lineno += 1
+                buf.append(c)
+                i += 1
+            tokens.append(("STRING", "".join(buf), start_ln))
+            continue
+
+        if ch == "`":
+            in_template = True
+            i += 1
+            continue
+
+        if ch.isalpha() or ch in ("_", "$"):
+            start_ln = lineno
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
+                j += 1
+            tokens.append(("IDENT", text[i:j], start_ln))
+            i = j
+            continue
+
+        if ch.isdigit():
+            start_ln = lineno
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in ("_", ".")):
+                j += 1
+            tokens.append(("OTHER", text[i:j], start_ln))
+            i = j
+            continue
+
+        if ch == "{":
+            brace_depth += 1
+            tokens.append(("PUNCT", "{", lineno))
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            tokens.append(("PUNCT", "}", lineno))
+            if tmpl_stack and brace_depth == tmpl_stack[-1]:
+                tmpl_stack.pop()
+                in_template = True
+            i += 1
+            continue
+
+        three = text[i : i + 3]
+        if three in ("...", "===", "!=="):
+            tokens.append(("PUNCT", three, lineno))
+            i += 3
+            continue
+        two = text[i : i + 2]
+        if two in ("=>", "++", "--", "&&", "||", "??", "==", "!=", "<=", ">=", "**", "?."):
+            tokens.append(("PUNCT", two, lineno))
+            i += 2
+            continue
+        tokens.append(("PUNCT", ch, lineno))
+        i += 1
+
+    return tokens
+
+
+def _iter_js_imports(fpath: Path) -> list:
+    tokens = _tokenize_js(fpath.read_text(encoding="utf-8", errors="replace"))
+    found = []
+    n = len(tokens)
+    i = 0
+    while i < n:
+        kind, val, ln = tokens[i]
+        prev_is_dot = i > 0 and tokens[i - 1][0] == "PUNCT" and tokens[i - 1][1] in (".", "?.")
+
+        if kind == "IDENT" and val == "import" and not prev_is_dot:
+            if i + 1 < n and tokens[i + 1][0] == "STRING":
+                found.append((ln, tokens[i + 1][1]))
+                i += 2
+                continue
+            if i + 2 < n and tokens[i + 1] == ("PUNCT", "(", tokens[i + 1][2]) and tokens[i + 2][0] == "STRING":
+                found.append((ln, tokens[i + 2][1]))
+                i += 3
+                continue
+            j = i + 1
+            depth = 0
+            while j < n:
+                jk, jv, _ = tokens[j]
+                if jk == "PUNCT" and jv == "{":
+                    depth += 1
+                elif jk == "PUNCT" and jv == "}":
+                    depth = max(0, depth - 1)
+                elif depth == 0 and jk == "PUNCT" and jv == ";":
+                    break
+                elif depth == 0 and jk == "IDENT" and jv == "from" and j + 1 < n and tokens[j + 1][0] == "STRING":
+                    found.append((ln, tokens[j + 1][1]))
+                    j += 1
+                    break
+                elif depth == 0 and jk == "IDENT" and jv in ("import", "export", "function", "class", "const", "let", "var"):
+                    break
+                j += 1
+            i = j + 1
+            continue
+
+        if kind == "IDENT" and val == "export" and not prev_is_dot:
+            j = i + 1
+            if j < n and tokens[j][0] == "IDENT" and tokens[j][1] == "type":
+                j += 1
+            if j < n and tokens[j][0] == "PUNCT" and tokens[j][1] in ("*", "{"):
+                depth = 0
+                while j < n:
+                    jk, jv, _ = tokens[j]
+                    if jk == "PUNCT" and jv == "{":
+                        depth += 1
+                    elif jk == "PUNCT" and jv == "}":
+                        depth = max(0, depth - 1)
+                    elif depth == 0 and jk == "PUNCT" and jv == ";":
+                        break
+                    elif depth == 0 and jk == "IDENT" and jv == "from" and j + 1 < n and tokens[j + 1][0] == "STRING":
+                        found.append((ln, tokens[j + 1][1]))
+                        j += 1
+                        break
+                    elif depth == 0 and jk == "IDENT" and jv in ("import", "export", "function", "class", "const", "let", "var"):
+                        break
+                    j += 1
+                i = j + 1
+                continue
+
+        if kind == "IDENT" and val == "require" and not prev_is_dot:
+            if (
+                i + 3 < n
+                and tokens[i + 1][0] == "PUNCT" and tokens[i + 1][1] == "("
+                and tokens[i + 2][0] == "STRING"
+                and tokens[i + 3][0] == "PUNCT" and tokens[i + 3][1] == ")"
+            ):
+                found.append((ln, tokens[i + 2][1]))
+                i += 4
+                continue
+
+        i += 1
+    return found
+
+
+def _strip_js_ext(rel_path: str) -> str:
+    clean = rel_path.replace("\\", "/").strip("/")
+    for ext in JS_EXTS:
+        if clean.endswith(ext):
+            clean = clean[: -len(ext)]
+            break
+    if clean.endswith("/index"):
+        clean = clean[:-6]
+    return clean
+
+
+def _resolve_js_import_module(imp_spec: str, fpath: Path, repo: Path, modules_list: list) -> str:
+    if not imp_spec or imp_spec.startswith("node:"):
+        return ""
+    spec = imp_spec.split("?", 1)[0].split("#", 1)[0]
+    rel_cand = None
+    if spec.startswith("./") or spec.startswith("../") or spec in (".", ".."):
+        try:
+            resolved = (fpath.resolve().parent / spec).resolve()
+            rel_cand = resolved.relative_to(repo.resolve()).as_posix()
+        except ValueError:
+            return ""
+    elif "/" in spec and not spec.startswith("@"):
+        rel_cand = spec.lstrip("/")
+    else:
+        return ""
+
+    rel_no_ext = _strip_js_ext(rel_cand)
+    best_id = ""
+    best_len = -1
+    for mod in modules_list:
+        prefix = mod.get("path_prefix", "").replace("\\", "/").strip("/")
+        if not prefix:
+            continue
+        is_file_prefix = any(prefix.endswith(ext) for ext in JS_EXTS)
+        matched = False
+        if is_file_prefix:
+            matched = rel_cand == prefix or rel_no_ext == _strip_js_ext(prefix)
+        else:
+            matched = rel_cand == prefix or rel_cand.startswith(prefix + "/") or rel_no_ext == prefix
+        if matched and len(prefix) > best_len:
+            best_len = len(prefix)
+            best_id = mod["id"]
+    return best_id
+
+
+def _js_import_matches_module(imp_spec: str, dst_mod: dict, fpath: Path, repo: Path, modules_list: list) -> bool:
+    resolved = _resolve_js_import_module(imp_spec, fpath, repo, modules_list)
+    if resolved:
+        return resolved == dst_mod.get("id")
+    return False
+
+
+def _collect_js_pattern_names(tokens: list, idx: int, symbols: set) -> int:
+    n = len(tokens)
+    if idx >= n:
+        return idx
+    kind, val, _ = tokens[idx]
+    if kind == "IDENT":
+        symbols.add(val)
+        return idx + 1
+    if kind == "PUNCT" and val == "{":
+        idx += 1
+        while idx < n:
+            if tokens[idx][0] == "PUNCT" and tokens[idx][1] == "}":
+                return idx + 1
+            if tokens[idx][0] == "PUNCT" and tokens[idx][1] in (",", "..."):
+                idx += 1
+                continue
+            if tokens[idx][0] in ("IDENT", "STRING"):
+                name_tok = tokens[idx]
+                idx += 1
+                if idx < n and tokens[idx][0] == "PUNCT" and tokens[idx][1] == ":":
+                    idx = _collect_js_pattern_names(tokens, idx + 1, symbols)
+                elif name_tok[0] == "IDENT":
+                    symbols.add(name_tok[1])
+            else:
+                idx += 1
+            if idx < n and tokens[idx][0] == "PUNCT" and tokens[idx][1] == "=":
+                idx += 1
+                dp = db = dk = 0
+                while idx < n:
+                    tk, tv, _ = tokens[idx]
+                    if tk == "PUNCT":
+                        if tv == "(":
+                            dp += 1
+                        elif tv == ")":
+                            dp = max(0, dp - 1)
+                        elif tv in ("{", "${"):
+                            db += 1
+                        elif tv == "}":
+                            if dp == 0 and db == 0 and dk == 0:
+                                break
+                            db = max(0, db - 1)
+                        elif tv == "[":
+                            dk += 1
+                        elif tv == "]":
+                            dk = max(0, dk - 1)
+                        elif tv == "," and dp == 0 and db == 0 and dk == 0:
+                            break
+                    idx += 1
+        return idx
+    if kind == "PUNCT" and val == "[":
+        idx += 1
+        while idx < n:
+            if tokens[idx][0] == "PUNCT" and tokens[idx][1] == "]":
+                return idx + 1
+            if tokens[idx][0] == "PUNCT" and tokens[idx][1] in (",", "..."):
+                idx += 1
+                continue
+            idx = _collect_js_pattern_names(tokens, idx, symbols)
+            if idx < n and tokens[idx][0] == "PUNCT" and tokens[idx][1] == "=":
+                idx += 1
+                dp = db = dk = 0
+                while idx < n:
+                    tk, tv, _ = tokens[idx]
+                    if tk == "PUNCT":
+                        if tv == "(":
+                            dp += 1
+                        elif tv == ")":
+                            dp = max(0, dp - 1)
+                        elif tv in ("{", "${"):
+                            db += 1
+                        elif tv == "}":
+                            db = max(0, db - 1)
+                        elif tv == "[":
+                            dk += 1
+                        elif tv == "]":
+                            if dp == 0 and db == 0 and dk == 0:
+                                break
+                            dk = max(0, dk - 1)
+                        elif tv == "," and dp == 0 and db == 0 and dk == 0:
+                            break
+                    idx += 1
+        return idx
+    return idx + 1
+
+
+def _collect_js_exported_symbols(js_files: list) -> set:
+    symbols = set()
+    for fpath in js_files:
+        tokens = _tokenize_js(fpath.read_text(encoding="utf-8", errors="replace"))
+        n = len(tokens)
+        i = 0
+        brace_depth = 0
+        paren_depth = 0
+        bracket_depth = 0
+
+        while i < n:
+            kind, val, ln = tokens[i]
+            at_top = brace_depth == 0 and paren_depth == 0 and bracket_depth == 0
+
+            if at_top and kind == "IDENT":
+                if val == "export":
+                    if i + 1 < n and tokens[i + 1][0] == "PUNCT" and tokens[i + 1][1] == "{":
+                        j = i + 2
+                        while j < n and not (tokens[j][0] == "PUNCT" and tokens[j][1] == "}"):
+                            if tokens[j][0] == "IDENT" and tokens[j][1] == "type" and j + 1 < n and tokens[j + 1][0] == "IDENT":
+                                j += 1
+                            if j < n and tokens[j][0] == "IDENT":
+                                sym = tokens[j][1]
+                                j += 1
+                                if j + 1 < n and tokens[j][0] == "IDENT" and tokens[j][1] == "as" and tokens[j + 1][0] == "IDENT":
+                                    sym = tokens[j + 1][1]
+                                    j += 2
+                                symbols.add(sym)
+                            else:
+                                j += 1
+                        i = j + 1
+                        continue
+                    if (
+                        i + 3 < n
+                        and tokens[i + 1][0] == "PUNCT" and tokens[i + 1][1] == "*"
+                        and tokens[i + 2][0] == "IDENT" and tokens[i + 2][1] == "as"
+                        and tokens[i + 3][0] == "IDENT"
+                    ):
+                        symbols.add(tokens[i + 3][1])
+                        i += 4
+                        continue
+                    i += 1
+                    continue
+
+                if val in ("default", "declare", "abstract", "async"):
+                    i += 1
+                    continue
+
+                if val == "function":
+                    j = i + 1
+                    if j < n and tokens[j][0] == "PUNCT" and tokens[j][1] == "*":
+                        j += 1
+                    if j < n and tokens[j][0] == "IDENT":
+                        symbols.add(tokens[j][1])
+                        i = j + 1
+                        continue
+
+                if val in ("class", "interface", "type", "enum"):
+                    if i + 1 < n and tokens[i + 1][0] == "IDENT":
+                        symbols.add(tokens[i + 1][1])
+                        i += 2
+                        continue
+
+                if val in ("const", "let", "var"):
+                    j = i + 1
+                    while j < n:
+                        j = _collect_js_pattern_names(tokens, j, symbols)
+                        if j < n and tokens[j][0] == "PUNCT" and tokens[j][1] == ":":
+                            j += 1
+                            dp = db = dk = 0
+                            while j < n:
+                                tk, tv, _ = tokens[j]
+                                if tk == "PUNCT":
+                                    if tv == "(":
+                                        dp += 1
+                                    elif tv == ")":
+                                        dp = max(0, dp - 1)
+                                    elif tv in ("{", "${"):
+                                        db += 1
+                                    elif tv == "}":
+                                        db = max(0, db - 1)
+                                    elif tv == "[":
+                                        dk += 1
+                                    elif tv == "]":
+                                        dk = max(0, dk - 1)
+                                    elif tv in ("=", ",", ";") and dp == 0 and db == 0 and dk == 0:
+                                        break
+                                j += 1
+                        if j < n and tokens[j][0] == "PUNCT" and tokens[j][1] == "=":
+                            j += 1
+                            dp = db = dk = 0
+                            while j < n:
+                                tk, tv, tln = tokens[j]
+                                if dp == 0 and db == 0 and dk == 0:
+                                    if tk == "PUNCT" and tv in (",", ";"):
+                                        break
+                                    if j > i + 1 and tln > tokens[j - 1][2]:
+                                        prev_k, prev_v, _ = tokens[j - 1]
+                                        if prev_v not in JS_LINE_CONT_PREV and not (tk == "PUNCT" and tv in JS_LINE_CONT_NEXT):
+                                            break
+                                        if tk == "IDENT" and tv in JS_DECL_STOP_KEYWORDS and prev_v not in JS_LINE_CONT_PREV:
+                                            break
+                                if tk == "PUNCT":
+                                    if tv == "(":
+                                        dp += 1
+                                    elif tv == ")":
+                                        dp = max(0, dp - 1)
+                                    elif tv in ("{", "${"):
+                                        db += 1
+                                    elif tv == "}":
+                                        db = max(0, db - 1)
+                                    elif tv == "[":
+                                        dk += 1
+                                    elif tv == "]":
+                                        dk = max(0, dk - 1)
+                                j += 1
+                        if j < n and tokens[j][0] == "PUNCT" and tokens[j][1] == ",":
+                            j += 1
+                            continue
+                        if j < n and tokens[j][0] == "PUNCT" and tokens[j][1] == ";":
+                            j += 1
+                        break
+                    i = j
+                    continue
+
+                if val == "exports" and i + 3 < n and tokens[i + 1][1] == "." and tokens[i + 2][0] == "IDENT" and tokens[i + 3][1] == "=":
+                    symbols.add(tokens[i + 2][1])
+                    i += 4
+                    continue
+
+                if val == "module" and i + 2 < n and tokens[i + 1][1] == "." and tokens[i + 2][0] == "IDENT" and tokens[i + 2][1] == "exports":
+                    if i + 5 < n and tokens[i + 3][1] == "." and tokens[i + 4][0] == "IDENT" and tokens[i + 5][1] == "=":
+                        symbols.add(tokens[i + 4][1])
+                        i += 6
+                        continue
+                    if i + 4 < n and tokens[i + 3][1] == "=" and tokens[i + 4][1] == "{":
+                        j = i + 5
+                        db = 1
+                        dp = dk = 0
+                        expect_key = True
+                        while j < n and db > 0:
+                            tk, tv, _ = tokens[j]
+                            if db == 1 and dp == 0 and dk == 0 and expect_key and tk == "IDENT":
+                                if j + 1 < n and tokens[j + 1][0] == "PUNCT" and tokens[j + 1][1] in (":", ",", "}", "("):
+                                    symbols.add(tv)
+                                    expect_key = False
+                            if tk == "PUNCT":
+                                if tv in ("{", "${"):
+                                    db += 1
+                                elif tv == "}":
+                                    db -= 1
+                                elif tv == "(":
+                                    dp += 1
+                                elif tv == ")":
+                                    dp = max(0, dp - 1)
+                                elif tv == "[":
+                                    dk += 1
+                                elif tv == "]":
+                                    dk = max(0, dk - 1)
+                                elif tv == "," and db == 1 and dp == 0 and dk == 0:
+                                    expect_key = True
+                            j += 1
+                        i = j
+                        continue
+
+            if kind == "PUNCT":
+                if val in ("{", "${"):
+                    brace_depth += 1
+                elif val == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                elif val == "(":
+                    paren_depth += 1
+                elif val == ")":
+                    paren_depth = max(0, paren_depth - 1)
+                elif val == "[":
+                    bracket_depth += 1
+                elif val == "]":
+                    bracket_depth = max(0, bracket_depth - 1)
+            i += 1
+    return symbols
+
+
+def _iter_module_imports(repo: Path, src_mod: dict, all_prefixes: list):
+    prefix = src_mod.get("path_prefix", "")
+    for fpath in _module_py_files(repo, prefix):
+        rel = str(fpath.relative_to(repo)).replace("\\", "/")
+        for lineno, cands in _iter_py_imports(fpath, repo):
+            yield "py", fpath, rel, lineno, cands
+    for fpath in _module_go_files(repo, prefix, all_prefixes):
+        rel = str(fpath.relative_to(repo)).replace("\\", "/")
+        for lineno, imp_path in _iter_go_imports(fpath):
+            yield "go", fpath, rel, lineno, [imp_path]
+    for fpath in _module_js_files(repo, prefix, all_prefixes):
+        rel = str(fpath.relative_to(repo)).replace("\\", "/")
+        for lineno, imp_spec in _iter_js_imports(fpath):
+            yield "js", fpath, rel, lineno, [imp_spec]
+
+
+def _import_hits_module(lang: str, cands: list, dst_mod: dict, fpath: Path, repo: Path, go_mod_path: str, modules_list: list) -> bool:
+    if lang == "py":
+        return any(_module_matches_import(c, dst_mod["path_prefix"], fpath, repo) for c in cands)
+    if lang == "js":
+        imp_spec = cands[0] if cands else ""
+        return _js_import_matches_module(imp_spec, dst_mod, fpath, repo, modules_list)
+    imp_path = cands[0] if cands else ""
+    resolved = _resolve_go_import_module(imp_path, go_mod_path, modules_list)
+    if resolved:
+        return resolved == dst_mod.get("id")
+    return _go_import_matches_prefix(imp_path, dst_mod.get("path_prefix", ""), go_mod_path)
+
+
 def _check_forbidden_edges(repo: Path, plan: dict, lines: list) -> int:
-    modules = {m["id"]: m for m in plan["architecture"].get("modules", [])}
+    modules_list = [m for m in plan["architecture"].get("modules", []) if isinstance(m, dict) and m.get("id")]
+    modules = {m["id"]: m for m in modules_list}
+    all_prefixes = [m.get("path_prefix", "") for m in modules_list]
+    go_mod_path = _go_module_path(repo)
     forbidden = plan["architecture"].get("forbidden_edges", [])
     bad = 0
     for edge in forbidden:
@@ -692,16 +1876,13 @@ def _check_forbidden_edges(repo: Path, plan: dict, lines: list) -> int:
         dst_mod = modules.get(edge.get("to"))
         if not src_mod or not dst_mod:
             continue
-        dst_prefix = dst_mod["path_prefix"]
-        for fpath in _module_py_files(repo, src_mod["path_prefix"]):
-            rel = str(fpath.relative_to(repo)).replace("\\", "/")
-            for lineno, cands in _iter_py_imports(fpath, repo):
-                if any(_module_matches_import(c, dst_prefix, fpath, repo) for c in cands):
-                    bad += fail(
-                        lines,
-                        f"osmp:触犯禁止依赖边 {rel}:{lineno} ({edge['from']} -> {edge['to']}: {edge.get('reason', '')}) (✗R02)",
-                        "osmp:触犯禁止依赖边",
-                    )
+        for lang, fpath, rel, lineno, cands in _iter_module_imports(repo, src_mod, all_prefixes):
+            if _import_hits_module(lang, cands, dst_mod, fpath, repo, go_mod_path, modules_list):
+                bad += fail(
+                    lines,
+                    f"osmp:触犯禁止依赖边 {rel}:{lineno} ({edge['from']} -> {edge['to']}: {edge.get('reason', '')}) (✗R02)",
+                    "osmp:触犯禁止依赖边",
+                )
     return bad
 
 
@@ -710,6 +1891,8 @@ def _check_architecture_refinement(repo: Path, plan: dict, candidate_proven: set
     arch = plan.get("architecture") or {}
     modules_list = [m for m in arch.get("modules", []) if isinstance(m, dict) and m.get("id")]
     modules = {m["id"]: m for m in modules_list}
+    all_prefixes = [m.get("path_prefix", "") for m in modules_list]
+    go_mod_path = _go_module_path(repo)
     edges = [e for e in arch.get("edges", []) if isinstance(e, dict)]
     forbidden = [e for e in arch.get("forbidden_edges", []) if isinstance(e, dict)]
     proven_set = set(candidate_proven or ())
@@ -725,16 +1908,13 @@ def _check_architecture_refinement(repo: Path, plan: dict, candidate_proven: set
         src_mod, dst_mod = modules.get(src_id), modules.get(dst_id)
         if not src_mod or not dst_mod:
             continue
-        dst_prefix = dst_mod["path_prefix"]
-        for fpath in _module_py_files(repo, src_mod["path_prefix"]):
-            rel = str(fpath.relative_to(repo)).replace("\\", "/")
-            for lineno, cands in _iter_py_imports(fpath, repo):
-                if any(_module_matches_import(c, dst_prefix, fpath, repo) for c in cands):
-                    bad += fail(
-                        lines,
-                        f"osmp:删除边残留依赖 {rel}:{lineno} ({src_id} -X-> {dst_id}) (✗R43)",
-                        "osmp:删除边残留依赖",
-                    )
+        for lang, fpath, rel, lineno, cands in _iter_module_imports(repo, src_mod, all_prefixes):
+            if _import_hits_module(lang, cands, dst_mod, fpath, repo, go_mod_path, modules_list):
+                bad += fail(
+                    lines,
+                    f"osmp:删除边残留依赖 {rel}:{lineno} ({src_id} -X-> {dst_id}) (✗R43)",
+                    "osmp:删除边残留依赖",
+                )
 
     if arch.get("strict_edges"):
         forbid_pairs = {(e.get("from"), e.get("to")) for e in forbidden}
@@ -743,40 +1923,47 @@ def _check_architecture_refinement(repo: Path, plan: dict, candidate_proven: set
             if src_mod.get("op") == "remove":
                 continue
             src_id = src_mod["id"]
-            for fpath in _module_py_files(repo, src_mod["path_prefix"]):
-                rel = str(fpath.relative_to(repo)).replace("\\", "/")
-                for lineno, cands in _iter_py_imports(fpath, repo):
-                    for dst_mod in modules_list:
-                        dst_id = dst_mod["id"]
-                        if dst_id == src_id:
-                            continue
-                        if (src_id, dst_id) in forbid_pairs or (src_id, dst_id) in declared_pairs:
-                            continue
-                        if any(_module_matches_import(c, dst_mod["path_prefix"], fpath, repo) for c in cands):
-                            bad += fail(
-                                lines,
-                                f"osmp:未声明跨模块暗边 {rel}:{lineno} ({src_id} -> {dst_id}) (✗R43)",
-                                "osmp:未声明跨模块暗边",
-                            )
+            for lang, fpath, rel, lineno, cands in _iter_module_imports(repo, src_mod, all_prefixes):
+                for dst_mod in modules_list:
+                    dst_id = dst_mod["id"]
+                    if dst_id == src_id:
+                        continue
+                    if (src_id, dst_id) in forbid_pairs or (src_id, dst_id) in declared_pairs:
+                        continue
+                    if _import_hits_module(lang, cands, dst_mod, fpath, repo, go_mod_path, modules_list):
+                        bad += fail(
+                            lines,
+                            f"osmp:未声明跨模块暗边 {rel}:{lineno} ({src_id} -> {dst_id}) (✗R43)",
+                            "osmp:未声明跨模块暗边",
+                        )
 
     for mod in modules_list:
         if mod.get("op") == "remove":
             continue
         py_files = _module_py_files(repo, mod["path_prefix"])
+        go_files = _module_go_files(repo, mod["path_prefix"], all_prefixes)
+        js_files = _module_js_files(repo, mod["path_prefix"], all_prefixes)
+        src_files = py_files + go_files + js_files
         exported = None
-        rel_default = str(py_files[0].relative_to(repo)).replace("\\", "/") if py_files else mod["path_prefix"].replace("\\", "/")
+        rel_default = str(src_files[0].relative_to(repo)).replace("\\", "/") if src_files else mod["path_prefix"].replace("\\", "/")
         for port in mod.get("ports") or []:
             if not isinstance(port, dict):
                 continue
             pop = port.get("op")
             port_leaves = set(port.get("leaves") or [])
             should_check = (pop in ("add", "modify") and bool(port_leaves) and port_leaves.issubset(proven_set)) or (
-                pop == "keep" and len(py_files) > 0
+                pop == "keep" and len(src_files) > 0
             )
             if not should_check:
                 continue
             if exported is None:
-                exported = _collect_exported_symbols(py_files)
+                exported = set()
+                if py_files:
+                    exported |= _collect_exported_symbols(py_files)
+                if go_files:
+                    exported |= _collect_go_exported_symbols(go_files)
+                if js_files:
+                    exported |= _collect_js_exported_symbols(js_files)
             for sym in port.get("symbols") or []:
                 if sym not in exported:
                     bad += fail(
@@ -798,17 +1985,20 @@ def _check_symptom_ast_fence(repo: Path, lock: dict, lines: list) -> int:
     if not fpath.is_file():
         return fail(lines, f"osmp:篡改锁定症状锚 {rel_file}:1 文件被删除 (✗R38)", "osmp:篡改锁定症状锚")
     text = fpath.read_text(encoding="utf-8", errors="replace")
-    try:
-        tree = ast.parse(text)
-    except SyntaxError as exc:
-        return fail(lines, f"osmp:篡改锁定症状锚 {rel_file}:{exc.lineno or 1} 语法损坏 (✗R38)", "osmp:篡改锁定症状锚")
+    if rel_file.endswith(".go"):
+        found, linenos = _extract_go_test_case_hashes(text, set(locked_cases))
+    else:
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as exc:
+            return fail(lines, f"osmp:篡改锁定症状锚 {rel_file}:{exc.lineno or 1} 语法损坏 (✗R38)", "osmp:篡改锁定症状锚")
 
-    found = {}
-    linenos = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in locked_cases:
-            found[node.name] = _sha256_bytes(ast.dump(node, include_attributes=False).encode("utf-8"))
-            linenos[node.name] = node.lineno
+        found = {}
+        linenos = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in locked_cases:
+                found[node.name] = _sha256_bytes(ast.dump(node, include_attributes=False).encode("utf-8"))
+                linenos[node.name] = node.lineno
 
     bad = 0
     for case_name, expected_digest in sorted(locked_cases.items()):
@@ -882,8 +2072,8 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
             continue
         if _matches_whitelist(dirty_rel, wo["touches"]):
             continue
-        cur_hash = _sha256_file(repo / dirty_rel) if (repo / dirty_rel).is_file() else ""
-        if cur_hash and (proven_hashes.get(dirty_rel) == cur_hash or baseline_hashes.get(dirty_rel) == cur_hash):
+        cur_hash = _file_state_token(repo / dirty_rel)
+        if proven_hashes.get(dirty_rel) == cur_hash or baseline_hashes.get(dirty_rel) == cur_hash:
             continue
         bad += fail(
             lines,
@@ -898,8 +2088,9 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
     # 围栏 ③：已锁定首日症状锚 AST 零篡改（✗R38）
     bad += _check_symptom_ast_fence(repo, lock, lines)
 
-    # 围栏 ④：约束性注释必须登记见证（✗R37）
-    c_rc, c_lines = comments.check_change(str(cdir), root=str(repo), files=wo["touches"])
+    # 围栏 ④：约束性注释必须登记见证（✗R37；已物理删除的写面条目不计范围文件缺失）
+    existing_touches = [rel for rel in wo["touches"] if (repo / rel).is_file()]
+    c_rc, c_lines = comments.check_change(str(cdir), root=str(repo), files=existing_touches)
     if c_rc != 0:
         for cln in c_lines:
             if cln.startswith("FAIL "):
@@ -960,8 +2151,8 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
 
 def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
-    if len(args) < 2 or args[0] not in ("step", "sign", "done", "compile", "view", "status"):
-        print("usage: osmp.py <step|sign|done|compile|view|status> <change-dir> [--sha256 HEX] [--ack HEX] [--order WO] [--repo DIR]")
+    if len(args) < 2 or args[0] not in ("step", "sign", "done", "compile", "view", "status", "review"):
+        print("usage: osmp.py <step|sign|done|compile|view|status|review> <change-dir> [--sha256 HEX] [--ack HEX] [--order WO] [--repo DIR] [--host HOST] [--port PORT] [--no-browser] [--once]")
         return 2
 
     subcmd, change_dir = args[0], args[1]
@@ -976,6 +2167,39 @@ def main(argv=None) -> int:
         rc, _, out = cmd_step(change_dir, repo_root=repo)
         sys.stdout.write(out)
         return rc
+
+    if subcmd == "review":
+        host = "127.0.0.1"
+        if "--host" in args:
+            at = args.index("--host")
+            if at + 1 >= len(args):
+                return 2
+            host = args[at + 1]
+        port = 0
+        if "--port" in args:
+            at = args.index("--port")
+            if at + 1 >= len(args):
+                return 2
+            try:
+                port = int(args[at + 1])
+            except ValueError:
+                print(f"invalid --port: {args[at + 1]}", file=sys.stderr)
+                return 2
+        open_browser = "--no-browser" not in args
+        once = "--once" in args
+        try:
+            rc, _, _ = cmd_review_server(
+                change_dir,
+                repo_root=repo,
+                host=host,
+                port=port,
+                open_browser=open_browser,
+                once=once,
+            )
+            return rc
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
     if subcmd == "sign":
         if "--sha256" not in args:

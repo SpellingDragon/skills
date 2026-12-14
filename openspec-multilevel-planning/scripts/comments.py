@@ -274,6 +274,18 @@ def check_change(change_dir, root=None, files=None):
         else:
             rows, problems = [], 0
 
+    proven_deleted = set()
+    proven_path = os.path.join(change, ".osmp", "proven-touches.json")
+    if os.path.isfile(proven_path):
+        try:
+            import json
+            with open(proven_path, encoding="utf-8") as ph:
+                pdata = json.load(ph)
+            if isinstance(pdata, dict):
+                proven_deleted = { _norm_rel(k) for k, v in pdata.items() if v == "__DELETED__" }
+        except Exception:
+            proven_deleted = set()
+
     for item in targets:
         if os.path.isabs(item):
             abs_path = os.path.abspath(item)
@@ -282,6 +294,8 @@ def check_change(change_dir, root=None, files=None):
             relative = _norm_rel(item)
             abs_path = os.path.join(repo, relative)
         if not os.path.isfile(abs_path):
+            if relative in proven_deleted:
+                continue
             problems += fail(lines, f"comments:范围文件缺失 {relative}", "comments:范围文件缺失")
             continue
         ext = os.path.splitext(abs_path)[1].lower()

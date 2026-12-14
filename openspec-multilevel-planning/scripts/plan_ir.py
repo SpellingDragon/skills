@@ -253,8 +253,286 @@ def semantic_hash(plan: dict) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+_OP_LABELS = {
+    "add": "新增",
+    "modify": "调整",
+    "remove": "移除",
+    "keep": "保留",
+}
+_EQUIV_LABELS = {
+    "behavioral_change": "行为有预期变更",
+    "observational_equivalent": "外部可观测行为保持等价",
+}
+
+
+def _clean_text(val) -> str:
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped and stripped != "-":
+            return stripped
+    return ""
+
+
+def _collect_unit_leaves(checkpoints: list[dict]) -> list[str]:
+    leaves: list[str] = []
+    seen: set[str] = set()
+    for cp in checkpoints:
+        for lf in cp.get("leaves") or []:
+            if _is_nonempty_str(lf) and lf not in seen:
+                seen.add(lf)
+                leaves.append(lf)
+    return leaves if leaves else ["-"]
+
+
+def _format_leaves_hint(leaves: list[str]) -> str:
+    if leaves == ["-"]:
+        return "未绑定具体叶任务"
+    return f"承载叶范围：{', '.join(leaves)}"
+
+
+def derive_review_units(plan: dict) -> list[dict]:
+    """按 ADR、架构与状态主权、时序分叉、状态机四类图表认知决策单元确定性导出原位审阅清单。"""
+    norm = normalize_plan(plan)
+    units: list[dict] = []
+
+    for adr_idx, adr in enumerate(norm.get("adrs") or []):
+        if not isinstance(adr, dict):
+            continue
+        raw_adr_id = adr.get("id", "")
+        adr_id = str(raw_adr_id) if _is_nonempty_str(raw_adr_id) else f"adr-{adr_idx}"
+        unit_id = f"unit:adr:{adr_id}"
+        high_risk = bool(adr.get("high_risk"))
+        risk_prefix = "高风险架构决策" if high_risk else "架构决策"
+        cp_title = f"{risk_prefix} {raw_adr_id}：{adr.get('title', '')}".strip()
+        cp = {
+            "id": f"adr:{raw_adr_id}",
+            "unit_id": unit_id,
+            "category": "adr",
+            "high_risk": high_risk,
+            "title": cp_title,
+            "detail": f"采纳方案：{adr.get('decision', '')}（权衡取舍：{adr.get('tradeoff', '')}）",
+            "leaves": list(adr.get("leaves") or []),
+        }
+        unit_cps = [cp]
+        unit_leaves = _collect_unit_leaves(unit_cps)
+        rej_count = len([a for a in (adr.get("rejected_alternatives") or []) if isinstance(a, dict)])
+        risk_hint = "属高风险全局设计取舍" if high_risk else "属常规设计取舍"
+        units.append({
+            "unit_id": unit_id,
+            "kind": "adr",
+            "view_id": "view-review",
+            "target_id": f"adr-{adr_id}",
+            "title": cp_title,
+            "impact_hint": f"{risk_hint}，已对比排除 {rej_count} 项备选路径，{_format_leaves_hint(unit_leaves)}。",
+            "high_risk": high_risk,
+            "checkpoint_ids": [cp["id"]],
+            "checkpoints": unit_cps,
+            "leaves": unit_leaves,
+        })
+
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    arch_unit_id = "unit:architecture:diff"
+    arch_cps: list[dict] = []
+    n_state = 0
+    n_port = 0
+    n_breaking = 0
+    n_edge = 0
+
+    for st in arch.get("state_ownership") or []:
+        if not isinstance(st, dict) or st.get("op") == "keep":
+            continue
+        n_state += 1
+        op_zh = _OP_LABELS.get(str(st.get("op") or ""), str(st.get("op") or "变更"))
+        kind = st.get("kind")
+        owner = _clean_text(st.get("owner_module")) or "对应模块"
+        carrier = _clean_text(st.get("carrier")) or "状态载体"
+        if kind == "authority":
+            st_title = f"{op_zh}权威真源状态「{st.get('id', '')}」（载体：{carrier}）"
+            st_detail = f"由模块 {owner} 独占维护该权威真源状态，不从其他上游状态派生。"
+        elif kind == "projection":
+            derived = _clean_text(st.get("derived_from")) or "上游权威状态"
+            invalidated = _clean_text(st.get("invalidated_by")) or "上游状态变化时"
+            rebuilt = _clean_text(st.get("rebuilt_by")) or "按需重算"
+            st_title = f"{op_zh}派生投影状态「{st.get('id', '')}」（载体：{carrier}）"
+            st_detail = f"由模块 {owner} 承载，自 {derived} 单向派生；当 {invalidated} 时失效，通过 {rebuilt} 重建。"
+        else:
+            st_title = f"{op_zh}状态归属「{st.get('id', '')}」（载体：{carrier}）"
+            st_detail = f"由模块 {owner} 负责维护该状态。"
+        arch_cps.append({
+            "id": f"state_ownership:{st.get('id', '')}",
+            "unit_id": arch_unit_id,
+            "category": "state_ownership",
+            "title": st_title,
+            "detail": st_detail,
+            "leaves": list(st.get("leaves") or []),
+        })
+
+    for mod in arch.get("modules") or []:
+        if not isinstance(mod, dict):
+            continue
+        for port in mod.get("ports") or []:
+            if not isinstance(port, dict):
+                continue
+            if not port.get("breaking") and port.get("op") == "keep":
+                continue
+            n_port += 1
+            is_breaking = bool(port.get("breaking"))
+            if is_breaking:
+                n_breaking += 1
+            op_zh = _OP_LABELS.get(str(port.get("op") or ""), str(port.get("op") or "变更"))
+            port_nature = "破坏性接口端口" if is_breaking else "模块接口端口"
+            syms = "、".join(str(s) for s in (port.get("symbols") or []) if _is_nonempty_str(s)) or "无"
+            sig = _clean_text(port.get("signature")) or "未声明接口形式"
+            arch_cps.append({
+                "id": f"breaking_port:{mod.get('id', '')}.{port.get('name', '')}",
+                "unit_id": arch_unit_id,
+                "category": "breaking_port",
+                "breaking": is_breaking,
+                "title": f"{op_zh}{port_nature} {mod.get('id', '')}.{port.get('name', '')}",
+                "detail": f"公开符号为 {syms}，接口形式：{sig}。",
+                "leaves": list(port.get("leaves") or []),
+            })
+
+    for edge in arch.get("edges") or []:
+        if not isinstance(edge, dict) or edge.get("op") == "keep":
+            continue
+        n_edge += 1
+        op_zh = _OP_LABELS.get(str(edge.get("op") or ""), str(edge.get("op") or "变更"))
+        reason = _clean_text(edge.get("reason")) or "调整跨模块调用边界"
+        arch_cps.append({
+            "id": f"arch_edge:{edge.get('from', '')}->{edge.get('to', '')}:{edge.get('contract', '')}",
+            "unit_id": arch_unit_id,
+            "category": "arch_edge",
+            "title": f"{op_zh}跨模块依赖：{edge.get('from', '')} 调用 {edge.get('to', '')}（经端口 {edge.get('contract', '')}）",
+            "detail": f"调用理由与边界说明：{reason}。",
+            "leaves": list(edge.get("leaves") or []),
+        })
+
+    if arch_cps:
+        arch_high_risk = any(bool(cp.get("breaking")) for cp in arch_cps)
+        arch_leaves = _collect_unit_leaves(arch_cps)
+        summary_parts = []
+        if n_state:
+            summary_parts.append(f"{n_state} 项状态主权变更")
+        if n_port:
+            brk_clause = f"（含 {n_breaking} 项破坏性端口）" if n_breaking else ""
+            summary_parts.append(f"{n_port} 项端口契约变更{brk_clause}")
+        if n_edge:
+            summary_parts.append(f"{n_edge} 条跨模块依赖边调整")
+        risk_clause = (
+            "含破坏性接口调整，需核对调用方兼容"
+            if arch_high_risk
+            else "无破坏性接口签名变更，需核对模块边界与状态派生流向"
+        )
+        units.append({
+            "unit_id": arch_unit_id,
+            "kind": "architecture",
+            "view_id": "view-architecture",
+            "target_id": "arch-svg",
+            "title": "架构拓扑、端口契约与状态主权增量图",
+            "impact_hint": f"汇总 {'、'.join(summary_parts)}；{risk_clause}，{_format_leaves_hint(arch_leaves)}。",
+            "high_risk": arch_high_risk,
+            "checkpoint_ids": [cp["id"] for cp in arch_cps],
+            "checkpoints": arch_cps,
+            "leaves": arch_leaves,
+        })
+
+    core_logic = norm.get("core_logic") if isinstance(norm.get("core_logic"), dict) else {}
+    for seq_idx, seq in enumerate(core_logic.get("sequences") or []):
+        if not isinstance(seq, dict):
+            continue
+        raw_seq_id = seq.get("id", "")
+        seq_id = str(raw_seq_id) if _is_nonempty_str(raw_seq_id) else f"seq-{seq_idx}"
+        seq_unit_id = f"unit:sequence:{seq_id}"
+        fork = seq.get("fork") if isinstance(seq.get("fork"), dict) else {}
+        div_pt = _clean_text(fork.get("divergence_point")) or "关键控制流分叉处"
+        g_before = _clean_text(fork.get("guard_before")) or "既有分支"
+        g_after = _clean_text(fork.get("guard_after")) or "新分支"
+        eq_raw = _clean_text(fork.get("equivalence"))
+        eq_clause = f"（{_EQUIV_LABELS.get(eq_raw, eq_raw)}）" if eq_raw else ""
+        seq_cp = {
+            "id": f"sequence_fork:{raw_seq_id}",
+            "unit_id": seq_unit_id,
+            "category": "sequence_fork",
+            "title": f"时序控制流分叉 {raw_seq_id}：{seq.get('title', '')}".strip(),
+            "detail": f"围绕「{div_pt}」，由变更前「{g_before}」切换为变更后「{g_after}」{eq_clause}。",
+            "leaves": list(seq.get("leaves") or []),
+        }
+        seq_cps = [seq_cp]
+        seq_leaves = _collect_unit_leaves(seq_cps)
+        participants = [str(p) for p in (seq.get("participants") or []) if _is_nonempty_str(p)]
+        part_clause = f"跨越 {'、'.join(participants)} 等参与者，" if participants else ""
+        units.append({
+            "unit_id": seq_unit_id,
+            "kind": "sequence",
+            "view_id": "view-logic",
+            "target_id": f"seq-{seq_id}",
+            "title": f"时序分叉图 {seq_id}：{seq.get('title', '')}".strip(),
+            "impact_hint": f"{part_clause}在「{div_pt}」处切换执行路径，{_format_leaves_hint(seq_leaves)}。",
+            "high_risk": False,
+            "checkpoint_ids": [seq_cp["id"]],
+            "checkpoints": seq_cps,
+            "leaves": seq_leaves,
+        })
+
+    for sm_idx, sm in enumerate(core_logic.get("state_machines") or []):
+        if not isinstance(sm, dict):
+            continue
+        raw_sm_id = sm.get("id", "")
+        sm_id = str(raw_sm_id) if _is_nonempty_str(raw_sm_id) else f"sm-{sm_idx}"
+        sm_unit_id = f"unit:state_machine:{sm_id}"
+        sm_cps: list[dict] = []
+        for tr in sm.get("transitions") or []:
+            if not isinstance(tr, dict) or tr.get("op") == "keep":
+                continue
+            op_zh = _OP_LABELS.get(str(tr.get("op") or ""), str(tr.get("op") or "变更"))
+            fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
+            ev = _clean_text(tr.get("event")) or "触发事件"
+            disk_state = _clean_text(fp.get("disk")) or "无磁盘副作用"
+            mem_state = _clean_text(fp.get("memory")) or "无内存残留"
+            retry_policy = _clean_text(fp.get("retry")) or "支持重试恢复"
+            sm_cps.append({
+                "id": f"state_machine:{raw_sm_id}:{tr.get('id', '')}",
+                "unit_id": sm_unit_id,
+                "category": "state_machine",
+                "title": (
+                    f"{op_zh}状态转移 {raw_sm_id}.{tr.get('id', '')}："
+                    f"由 {tr.get('from_state', '')} 迁移至 {tr.get('to_state', '')}"
+                ),
+                "detail": (
+                    f"当触发「{ev}」失败或被拦截时："
+                    f"磁盘态——{disk_state}；内存态——{mem_state}；重试恢复策略——{retry_policy}。"
+                ),
+                "leaves": list(tr.get("leaves") or []),
+            })
+        if sm_cps:
+            sm_leaves = _collect_unit_leaves(sm_cps)
+            units.append({
+                "unit_id": sm_unit_id,
+                "kind": "state_machine",
+                "view_id": "view-logic",
+                "target_id": f"sm-{sm_id}",
+                "title": f"状态机异常转移图 {sm_id}：{sm.get('title', '')}".strip(),
+                "impact_hint": (
+                    f"含 {len(sm_cps)} 条非保留状态转移，属高风险异常三态恢复契约，"
+                    f"需核对失败时磁盘态、内存态与重试策略，{_format_leaves_hint(sm_leaves)}。"
+                ),
+                "high_risk": True,
+                "checkpoint_ids": [cp["id"] for cp in sm_cps],
+                "checkpoints": sm_cps,
+                "leaves": sm_leaves,
+            })
+
+    return units
+
+
 def derive_review_checkpoints(plan: dict) -> list[dict]:
-    """确定性导出需人类主动审阅勾选确认的高风险设计焦点清单。"""
+    """确定性导出面向人类决策的通顺人话审阅焦点清单，每项绑定所属图表决策单元 unit_id。"""
+    return [cp for unit in derive_review_units(plan) for cp in unit["checkpoints"]]
+
+
+def _canonical_ack_checkpoints(plan: dict) -> list[dict]:
+    """生成用于 review_ack_digest 的确定性规范结构投影，覆盖全部非 keep 设计增量。"""
     norm = normalize_plan(plan)
     checkpoints: list[dict] = []
 
@@ -353,10 +631,10 @@ def derive_review_checkpoints(plan: dict) -> list[dict]:
 
 
 def review_ack_digest(plan: dict) -> str:
-    """基于语义哈希与规范化审阅焦点清单计算确定性 64 位小写 hex 确认摘要。"""
+    """基于语义哈希与规范化审阅焦点投影计算确定性 64 位小写 hex 确认摘要。"""
     payload = {
         "semantic_sha256": semantic_hash(plan),
-        "checkpoints": derive_review_checkpoints(plan),
+        "checkpoints": _canonical_ack_checkpoints(plan),
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

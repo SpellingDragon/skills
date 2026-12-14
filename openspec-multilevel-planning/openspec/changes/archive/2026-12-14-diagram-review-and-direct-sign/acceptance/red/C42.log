@@ -1,0 +1,16 @@
+test_derives_human_readable_checkpoints_and_diagram_review_units (tests.test_plan_ir.TestPlanIR.test_derives_human_readable_checkpoints_and_diagram_review_units) ... FAIL
+test_validates_v2_arch_ownership_core_logic_and_derives_checkpoints (tests.test_plan_ir.TestPlanIR.test_validates_v2_arch_ownership_core_logic_and_derives_checkpoints) ... ok
+test_rejects_delta_without_leaf_refinement_mapping (tests.test_plan_ir.TestPlanIR.test_rejects_delta_without_leaf_refinement_mapping) ... ok
+
+======================================================================
+FAIL: test_derives_human_readable_checkpoints_and_diagram_review_units (tests.test_plan_ir.TestPlanIR.test_derives_human_readable_checkpoints_and_diagram_review_units)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_plan_ir.py", line 289, in test_derives_human_readable_checkpoints_and_diagram_review_units
+    self.assertTrue(hasattr(plan_ir, "derive_review_units"), "plan_ir 缺少 derive_review_units")
+AssertionError: False is not true : plan_ir 缺少 derive_review_units
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.011s
+
+FAILED (failures=1)

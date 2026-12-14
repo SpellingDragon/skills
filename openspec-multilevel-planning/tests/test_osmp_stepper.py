@@ -1,16 +1,34 @@
 """无状态单按钮喂食器、签字快照锁与触碰集合单测试（04.1 [C34]）。"""
 import hashlib
 import json
+import os
+import queue
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+
+
+def _post_json_local(opener, url: str, payload: dict, token: str = None) -> tuple[int, dict]:
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if token is not None:
+        headers["X-OSMP-Token"] = token
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with opener.open(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 def load_osmp():
@@ -413,6 +431,251 @@ class TestOsmpStepper(unittest.TestCase):
             self.assertIn("PRIOR_AUDIT_ROUND: round-1", out_r2a)
             self.assertIn("NEXT_TASK_TYPE: SUBAGENT_READONLY_AUDIT", out_r2a)
             self.assertIn("round-1", out_r2a)
+
+    def test_review_server_signs_on_full_unit_approval_and_step_emits_resolved_paths(self):
+        osmp = load_osmp()
+        import logical_view
+        import plan_ir
+        from tests.test_osmp_direct import setup_demo_repo
+
+        validate_sh_abs = str((SCRIPTS / "validate.sh").resolve())
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as unrelated_dir:
+            repo, change, env = setup_demo_repo(tmp)
+            env_with_py = dict(env, PATH=f"{Path(sys.executable).parent}:{env.get('PATH', '')}")
+            change_abs = str(change.resolve())
+
+            step_proc = subprocess.run(
+                ["bash", validate_sh_abs, "osmp", "step", change_abs],
+                cwd=unrelated_dir, env=env_with_py, capture_output=True, text=True,
+            )
+            self.assertEqual(step_proc.returncode, 0, step_proc.stdout + step_proc.stderr)
+            step_out = step_proc.stdout
+            self.assertIn("STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)", step_out)
+            self.assertIn("NEXT_TASK_TYPE: HUMAN_SIGN_CHECKPOINT", step_out)
+            self.assertIn("CHANGE: demo-flow", step_out)
+            self.assertIn("SEMANTIC_SHA256:", step_out)
+            self.assertIn("LOGICAL_PLAN_HTML:", step_out)
+
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            self.assertIn(validate_sh_abs, step_out)
+            self.assertIn(change_abs, step_out)
+            self.assertIn("osmp review", step_out)
+            self.assertIn(f"--sha256 {sha}", step_out)
+            self.assertIn("--ack <", step_out)
+            self.assertNotIn(f"--ack {ack}", step_out)
+            self.assertNotIn(ack, step_out)
+
+            self.assertTrue(hasattr(osmp, "create_review_http_server"), "osmp 缺少 create_review_http_server")
+            units = plan_ir.derive_review_units(plan)
+            all_unit_ids = [u["unit_id"] for u in units]
+            self.assertGreaterEqual(len(all_unit_ids), 2)
+
+            server, token, url = osmp.create_review_http_server(
+                str(change), repo_root=str(repo), host="127.0.0.1", port=0,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(server.server_address[0], "127.0.0.1")
+                self.assertTrue(isinstance(token, str) and bool(token.strip()))
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+                with opener.open(url, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    live_html = resp.read().decode("utf-8")
+                self.assertIn("window.__OSMP_LIVE_REVIEW__", live_html)
+                self.assertIn(token, live_html)
+                self.assertIn("/api/sign", live_html)
+                self.assertIn("/api/status", live_html)
+                html_path = change / "LOGICAL_PLAN.html"
+                self.assertNotIn(token, html_path.read_text(encoding="utf-8"))
+
+                with opener.open(url.rstrip("/") + "/api/status", timeout=10) as status_resp:
+                    self.assertEqual(status_resp.status, 200)
+                    status_data = json.loads(status_resp.read().decode("utf-8"))
+                self.assertIs(status_data.get("ok"), True)
+                self.assertEqual(status_data.get("status"), "UNSIGNED")
+                self.assertEqual(status_data.get("required_units"), all_unit_ids)
+
+                code_200, resp_200 = _post_json_local(
+                    opener,
+                    url.rstrip("/") + "/api/sign",
+                    {"token": token, "sha256": sha, "ack": ack, "approved_units": all_unit_ids},
+                    token,
+                )
+                self.assertEqual(code_200, 200, json.dumps(resp_200, ensure_ascii=False))
+                self.assertIs(resp_200.get("ok"), True)
+                self.assertEqual(resp_200.get("status"), "SIGNED")
+
+                lock_path = change / ".osmp" / "plan.lock.json"
+                self.assertTrue(lock_path.is_file())
+                lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+                self.assertEqual(lock_data.get("semantic_sha256"), sha)
+                self.assertEqual(lock_data.get("ack_digest"), ack)
+                self.assertEqual(logical_view.lock_status_of(change)["status"], "SIGNED")
+                signed_html = html_path.read_text(encoding="utf-8")
+                self.assertIn("SIGNED", signed_html)
+                self.assertNotIn(token, signed_html)
+
+                mutated = json.loads((change / "plan.json").read_text(encoding="utf-8"))
+                mutated["contracts"][0]["then"] = "测试漂移态绝对路径引导"
+                (change / "plan.json").write_text(json.dumps(mutated, ensure_ascii=False, indent=2), encoding="utf-8")
+                rc_drift, _, drift_out = osmp.cmd_step(str(change), repo_root=str(repo))
+                self.assertNotEqual(rc_drift, 0)
+                self.assertIn("STATE: S5_HUMAN_CHECKPOINT (DRIFTED)", drift_out)
+                self.assertIn("NEXT_TASK_TYPE: HUMAN_DRIFT_RULING", drift_out)
+                self.assertIn(validate_sh_abs, drift_out)
+                self.assertIn(change_abs, drift_out)
+                self.assertIn("osmp review", drift_out)
+                self.assertNotIn(f"--ack {ack}", drift_out)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+        with tempfile.TemporaryDirectory() as tmp2, tempfile.TemporaryDirectory() as unrelated_dir2:
+            repo2, change2, env2 = setup_demo_repo(tmp2)
+            env2_with_py = dict(env2, PATH=f"{Path(sys.executable).parent}:{env2.get('PATH', '')}")
+            plan2 = plan_ir.load_plan(str(change2))
+            sha2 = plan_ir.semantic_hash(plan2)
+            ack2 = plan_ir.review_ack_digest(plan2)
+            all_unit_ids2 = [u["unit_id"] for u in plan_ir.derive_review_units(plan2)]
+
+            proc = subprocess.Popen(
+                ["bash", validate_sh_abs, "osmp", "review", str(change2), "--no-browser", "--once"],
+                cwd=unrelated_dir2,
+                env=env2_with_py,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            url_q: queue.Queue[str] = queue.Queue()
+
+            def _read_url():
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if line.startswith("REVIEW_SERVER_URL:"):
+                        url_q.put(line.split("REVIEW_SERVER_URL:", 1)[1].strip())
+                        return
+
+            reader = threading.Thread(target=_read_url, daemon=True)
+            reader.start()
+            try:
+                live_url = url_q.get(timeout=10)
+                self.assertTrue(live_url.startswith("http://127.0.0.1:"), live_url)
+                opener2 = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener2.open(live_url, timeout=10) as resp2:
+                    self.assertEqual(resp2.status, 200)
+                    html2 = resp2.read().decode("utf-8")
+                m_cfg = re.search(r"window\.__OSMP_LIVE_REVIEW__\s*=\s*(\{.*?\});", html2)
+                self.assertIsNotNone(m_cfg, html2[:400])
+                live_token = json.loads(m_cfg.group(1))["token"]
+
+                code2, body2 = _post_json_local(
+                    opener2,
+                    live_url.rstrip("/") + "/api/sign",
+                    {"token": live_token, "sha256": sha2, "ack": ack2, "approved_units": all_unit_ids2},
+                    live_token,
+                )
+                self.assertEqual(code2, 200, json.dumps(body2, ensure_ascii=False))
+                self.assertEqual(body2.get("status"), "SIGNED")
+                rc_cli = proc.wait(timeout=10)
+                self.assertEqual(rc_cli, 0, proc.stderr.read() if proc.stderr else "")
+                self.assertTrue((change2 / ".osmp" / "plan.lock.json").is_file())
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_review_server_rejects_invalid_token_and_partial_units(self):
+        osmp = load_osmp()
+        import plan_ir
+        from tests.test_osmp_direct import setup_demo_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _ = setup_demo_repo(tmp)
+            osmp.cmd_step(str(change), repo_root=str(repo))
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            all_unit_ids = [u["unit_id"] for u in plan_ir.derive_review_units(plan)]
+            self.assertGreaterEqual(len(all_unit_ids), 2)
+
+            self.assertTrue(hasattr(osmp, "create_review_http_server"), "osmp 缺少 create_review_http_server")
+            with self.assertRaises(ValueError):
+                osmp.create_review_http_server(str(change), repo_root=str(repo), host="0.0.0.0", port=0)
+
+            server, token, url = osmp.create_review_http_server(
+                str(change), repo_root=str(repo), host="127.0.0.1", port=0,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                sign_url = url.rstrip("/") + "/api/sign"
+                lock_path = change / ".osmp" / "plan.lock.json"
+
+                code_missing, resp_missing = _post_json_local(
+                    opener,
+                    sign_url,
+                    {"sha256": sha, "ack": ack, "approved_units": all_unit_ids},
+                    token=None,
+                )
+                self.assertEqual(code_missing, 403, json.dumps(resp_missing, ensure_ascii=False))
+                self.assertIn("[osmp:审阅会话令牌非法]", json.dumps(resp_missing, ensure_ascii=False))
+                self.assertFalse(lock_path.exists())
+
+                code_wrong, resp_wrong = _post_json_local(
+                    opener,
+                    sign_url,
+                    {"token": "wrong-session-token", "sha256": sha, "ack": ack, "approved_units": all_unit_ids},
+                    token="wrong-session-token",
+                )
+                self.assertEqual(code_wrong, 403, json.dumps(resp_wrong, ensure_ascii=False))
+                self.assertIn("[osmp:审阅会话令牌非法]", json.dumps(resp_wrong, ensure_ascii=False))
+                self.assertFalse(lock_path.exists())
+
+                code_mismatch, resp_mismatch = _post_json_local(
+                    opener,
+                    sign_url,
+                    {"token": "wrong-body-token", "sha256": sha, "ack": ack, "approved_units": all_unit_ids},
+                    token=token,
+                )
+                self.assertEqual(code_mismatch, 403, json.dumps(resp_mismatch, ensure_ascii=False))
+                self.assertIn("[osmp:审阅会话令牌非法]", json.dumps(resp_mismatch, ensure_ascii=False))
+                self.assertFalse(lock_path.exists())
+
+                code_partial, resp_partial = _post_json_local(
+                    opener,
+                    sign_url,
+                    {"token": token, "sha256": sha, "ack": ack, "approved_units": all_unit_ids[:-1]},
+                    token=token,
+                )
+                self.assertEqual(code_partial, 400, json.dumps(resp_partial, ensure_ascii=False))
+                ser_partial = json.dumps(resp_partial, ensure_ascii=False)
+                self.assertIn("[osmp:审阅焦点未确认]", ser_partial)
+                self.assertIn("R42", ser_partial)
+                self.assertFalse(lock_path.exists())
+
+                code_nonlist, resp_nonlist = _post_json_local(
+                    opener,
+                    sign_url,
+                    {"token": token, "sha256": sha, "ack": ack, "approved_units": "not-a-list"},
+                    token=token,
+                )
+                self.assertEqual(code_nonlist, 400, json.dumps(resp_nonlist, ensure_ascii=False))
+                self.assertIn("[osmp:审阅焦点未确认]", json.dumps(resp_nonlist, ensure_ascii=False))
+                self.assertFalse(lock_path.exists())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":

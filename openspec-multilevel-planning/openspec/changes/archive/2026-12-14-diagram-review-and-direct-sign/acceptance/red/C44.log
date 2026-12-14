@@ -1,0 +1,26 @@
+test_review_server_signs_on_full_unit_approval_and_step_emits_resolved_paths (tests.test_osmp_stepper.TestOsmpStepper.test_review_server_signs_on_full_unit_approval_and_step_emits_resolved_paths) ... FAIL
+test_review_server_rejects_invalid_token_and_partial_units (tests.test_osmp_stepper.TestOsmpStepper.test_review_server_rejects_invalid_token_and_partial_units) ... FAIL
+test_sign_enforces_active_review_ack_and_rejects_blind_sign (tests.test_osmp_stepper.TestOsmpStepper.test_sign_enforces_active_review_ack_and_rejects_blind_sign) ... ok
+test_full_r01_to_r43_coverage_and_four_tuple_diagnosis (tests.test_antipattern.TestAntipattern.test_full_r01_to_r43_coverage_and_four_tuple_diagnosis)
+R01..R43 注册表 100% 闭合，且 diagnose_lines 覆盖三种映射优先级并输出四要素诊断块。 ... ok
+
+======================================================================
+FAIL: test_review_server_signs_on_full_unit_approval_and_step_emits_resolved_paths (tests.test_osmp_stepper.TestOsmpStepper.test_review_server_signs_on_full_unit_approval_and_step_emits_resolved_paths)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/osmp-w2-wo03-work/tests/test_osmp_stepper.py", line 462, in test_review_server_signs_on_full_unit_approval_and_step_emits_resolved_paths
+    self.assertIn(validate_sh_abs, step_out)
+AssertionError: '/private/tmp/osmp-w2-wo03-work/scripts/validate.sh' not found in 'STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)\nNEXT_TASK_TYPE: HUMAN_SIGN_CHECKPOINT\nEXECUTOR_ROLE: HUMAN_VIA_OMEGA\nOMEGA_GUIDANCE: 法定停点（◉）：主代理仅履行 Ω 职责——可先分派独立只读子代理完成 S5 round-1 语义审查，再引导人类审阅 LOGICAL_PLAN.html 四视图；未获人类确认严禁代跑 osmp sign。\nCHANGE: demo-flow\nSEMANTIC_SHA256: 4209db167382eed4fd6957306a089ff35284be04c066eade9561576641d527b3\nREVIEW_CHECKPOINTS: 11\nLOGICAL_PLAN_HTML: openspec/changes/demo-flow/LOGICAL_PLAN.html\nACTION_REQUIRED: 请在浏览器打开 openspec/changes/demo-flow/LOGICAL_PLAN.html 逐项勾选全部 11 项审阅焦点以解锁含 --ack 的签字命令：\n  bash scripts/validate.sh osmp sign openspec/changes/demo-flow --sha256 4209db167382eed4fd6957306a089ff35284be04c066eade9561576641d527b3 --ack <在网页审阅台全选解锁>\n'
+
+======================================================================
+FAIL: test_review_server_rejects_invalid_token_and_partial_units (tests.test_osmp_stepper.TestOsmpStepper.test_review_server_rejects_invalid_token_and_partial_units)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/osmp-w2-wo03-work/tests/test_osmp_stepper.py", line 610, in test_review_server_rejects_invalid_token_and_partial_units
+    self.assertTrue(hasattr(osmp, "create_review_http_server"), "osmp 缺少 create_review_http_server")
+AssertionError: False is not true : osmp 缺少 create_review_http_server
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.502s
+
+FAILED (failures=2)

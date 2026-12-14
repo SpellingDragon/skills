@@ -1,0 +1,17 @@
+{
+  "SKILL.md": "4a65f25244d9bc93532a61322cf0a0daa019bbceca59a5c51e440847d12d9a71",
+  "apply-orchestration.md": "297e35fa1dfd1bb3deb3942b61de40a526e2a0e49d5e328c68edf7a7d10cf0a9",
+  "references/anti-patterns/registry.tsv": "27c2f42b310b1f63ffe6bdd18238a88bb35b89e41770e00139e33a052cc79c3d",
+  "review-checklist.md": "422f66a962af67008829a0837a69f338a096231792aec49f2e60e38417ea7126",
+  "scripts/antipattern.py": "32e56ab5b3099df7fa5aefcdcde42fb3e091cac69e2326da67932845ea00e860",
+  "scripts/logical_view.py": "73a35b8fd9e133b6133a58b62b7f1392705493b52fe6ae88e285afd69034afbd",
+  "scripts/osmp.py": "be6ea7169c49d0c11b3b55c35f63b2b4cf75c96c308155665faead984cd16423",
+  "scripts/plan_ir.py": "c5c6f65a863d232fdeec5402c56e6c13354cebc852be9a2470c2dcc2720e77d9",
+  "scripts/rules.tsv": "636d5dbf4fea405f6e365f9919e18b53b0c5c89199672e84ffa747b1e9169830",
+  "scripts/validate.sh": "1b69fc5429e8838cb05880e47822e734372a7e10582b8d7b1ed27a7a44e1bae3",
+  "tests/test_antipattern.py": "6f346e2e70c851b62de574ee7968192e740422848f89cab086a13e71a206be53",
+  "tests/test_docs_wiring.py": "d99d0657da22869dad73c17b5b9e7a662d8fe464f66f346e2e2abcb6e80e1c01",
+  "tests/test_logical_view.py": "8e6ab8fc7387e05a9bedfa3639b2ad05d38dfe71c590dd77fbef5a8333922e3b",
+  "tests/test_osmp_stepper.py": "7ffedd24f55f4595f10cb6cfa895872b9d4662625a0240aa1f4a70698c9335d3",
+  "tests/test_plan_ir.py": "cf35829905b36ba877ded4aa90970e640385027af99ae108a1be6efbeff2b2ee"
+}

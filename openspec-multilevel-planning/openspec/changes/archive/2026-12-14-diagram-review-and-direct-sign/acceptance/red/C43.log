@@ -1,0 +1,16 @@
+test_renders_five_svg_diagrams_inplace_unit_approval_and_resolved_commands (tests.test_logical_view.TestLogicalView.test_renders_five_svg_diagrams_inplace_unit_approval_and_resolved_commands) ... FAIL
+test_renders_progressive_review_unified_arch_diff_and_core_logic_forks (tests.test_logical_view.TestLogicalView.test_renders_progressive_review_unified_arch_diff_and_core_logic_forks) ... ok
+test_flags_unsigned_or_drifted_lock_banner (tests.test_logical_view.TestLogicalView.test_flags_unsigned_or_drifted_lock_banner) ... ok
+
+======================================================================
+FAIL: test_renders_five_svg_diagrams_inplace_unit_approval_and_resolved_commands (tests.test_logical_view.TestLogicalView.test_renders_five_svg_diagrams_inplace_unit_approval_and_resolved_commands)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/osmp-w2-wo02-work/tests/test_logical_view.py", line 132, in test_renders_five_svg_diagrams_inplace_unit_approval_and_resolved_commands
+    self.assertTrue(hasattr(logical_view, "build_cli_commands"), "logical_view 缺少 build_cli_commands")
+AssertionError: False is not true : logical_view 缺少 build_cli_commands
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.055s
+
+FAILED (failures=1)

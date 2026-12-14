@@ -121,6 +121,51 @@ def check_arch_logic_delta_and_ack_docs(skill_text, apply_text, review_text, val
     return missing
 
 
+def check_diagram_review_and_direct_sign_docs(skill_text, apply_text, review_text, validate_text):
+    """返回 C45 五类原生 SVG 图上原位点批审阅、osmp review 本地 127.0.0.1 一键直签与 file:// 绝对路径双模回退协议接线缺失项。"""
+    missing = []
+    for token in (
+        "validate.sh osmp review",
+        "127.0.0.1",
+        "SVG",
+        "原位",
+        "file://",
+        "绝对路径",
+        "泳道",
+        "三色胶囊",
+    ):
+        if token not in skill_text:
+            missing.append(f"SKILL.md 缺 {token}")
+    for token in (
+        "validate.sh osmp review",
+        "127.0.0.1",
+        "SVG",
+        "原位",
+        "file://",
+        "绝对路径",
+    ):
+        if token not in apply_text:
+            missing.append(f"apply-orchestration.md 缺 {token}")
+    for token in (
+        "validate.sh osmp review",
+        "127.0.0.1",
+        "SVG",
+        "原位",
+        "file://",
+        "绝对路径",
+    ):
+        if token not in review_text:
+            missing.append(f"review-checklist.md 缺 {token}")
+    if "osmp review <change-dir>" not in validate_text:
+        missing.append("scripts/validate.sh 缺 osmp review <change-dir>")
+    elif any(
+        "osmp <step|sign|done|compile|view|status>" in line and "osmp review <change-dir>" not in line
+        for line in validate_text.splitlines()
+    ):
+        missing.append("scripts/validate.sh 存在未接线 osmp review <change-dir> 的 osmp 用法行")
+    return missing
+
+
 def read(path):
     return path.read_text(encoding="utf-8")
 
@@ -187,6 +232,49 @@ class TestDocsWiring(unittest.TestCase):
         self.assertIn("review-checklist.md 缺 osmp sign <change-dir> --sha256 <hex> --ack <hex>", missing)
         self.assertIn("scripts/validate.sh 缺 sign <change-dir> --sha256 <hex> --ack <hex>", missing)
         self.assertIn("scripts/validate.sh 缺 R01-R43", missing)
+
+    def test_skill_wires_diagram_first_review_and_osmp_review_server(self):
+        self.assertEqual(
+            [],
+            check_diagram_review_and_direct_sign_docs(
+                read(SKILL),
+                read(APPLY),
+                read(REVIEW),
+                read(VALIDATE),
+            ),
+        )
+
+    def test_docs_wiring_rejects_missing_osmp_review_or_svg_inplace_approval(self):
+        missing = check_diagram_review_and_direct_sign_docs(
+            drop_lines(drop_lines(drop_lines(drop_lines(read(SKILL), "osmp review"), "127.0.0.1"), "原位"), "file://"),
+            drop_lines(drop_lines(drop_lines(read(APPLY), "osmp review"), "127.0.0.1"), "原位"),
+            drop_lines(drop_lines(drop_lines(read(REVIEW), "osmp review"), "127.0.0.1"), "原位"),
+            drop_lines(read(VALIDATE), "osmp review"),
+        )
+        self.assertIn("SKILL.md 缺 validate.sh osmp review", missing)
+        self.assertIn("SKILL.md 缺 127.0.0.1", missing)
+        self.assertIn("SKILL.md 缺 原位", missing)
+        self.assertIn("SKILL.md 缺 file://", missing)
+        self.assertIn("apply-orchestration.md 缺 validate.sh osmp review", missing)
+        self.assertIn("apply-orchestration.md 缺 127.0.0.1", missing)
+        self.assertIn("apply-orchestration.md 缺 原位", missing)
+        self.assertIn("review-checklist.md 缺 validate.sh osmp review", missing)
+        self.assertIn("review-checklist.md 缺 127.0.0.1", missing)
+        self.assertIn("review-checklist.md 缺 原位", missing)
+        self.assertIn("scripts/validate.sh 缺 osmp review <change-dir>", missing)
+
+        partial_validate = read(VALIDATE).replace("osmp review <change-dir>", "osmp_removed", 1)
+        if "osmp <step|sign|done|compile|view|status>" in partial_validate:
+            missing_partial = check_diagram_review_and_direct_sign_docs(
+                read(SKILL),
+                read(APPLY),
+                read(REVIEW),
+                partial_validate,
+            )
+            self.assertTrue(
+                "scripts/validate.sh 缺 osmp review <change-dir>" in missing_partial
+                or "scripts/validate.sh 存在未接线 osmp review <change-dir> 的 osmp 用法行" in missing_partial
+            )
 
 
 if __name__ == "__main__":

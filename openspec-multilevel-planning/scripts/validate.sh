@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ⚙ 结构验证器。规则改动必跑: validate.sh selftest（正反样例内嵌自测）
-# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <report|diagnose|coverage|retire|escalate> ... (R01-R43 覆盖/四要素诊断) | osmp <step|sign|done|compile|view|status> <change-dir> ... (sign <change-dir> --sha256 <hex> --ack <hex>) | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
+# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <report|diagnose|coverage|retire|escalate> ... (R01-R43 覆盖/四要素诊断) | osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex>) | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
 set -u
 PASS=0; FAIL=0
 ok(){ echo "PASS $1"; PASS=$((PASS+1)); }
@@ -643,6 +643,63 @@ verdict: 放行'
 
   selftest_runtime_evidence || st_bad=$((st_bad + 1))
   selftest_closure || st_bad=$((st_bad + 1))
+  if python3 - "$t" "$(cd "$(dirname "$0")" && pwd)" > "$t/osmp-js.log" 2>&1 <<'PYEOF'
+import sys
+from pathlib import Path
+
+t_dir = Path(sys.argv[1]) / "osmp-js-repo"
+sys.path.insert(0, sys.argv[2])
+import osmp
+
+(t_dir / "lib").mkdir(parents=True)
+(t_dir / "server.mjs").write_text(
+    'import { splitRuntime } from "./lib/history.mjs";\n'
+    'async function handleChat() { return splitRuntime("ok"); }\n',
+    encoding="utf-8",
+)
+(t_dir / "lib" / "history.mjs").write_text(
+    'export const PROMPT_SAFE_MAX_BYTES = 32_768;\n'
+    'export function splitRuntime(s) { return s; }\n',
+    encoding="utf-8",
+)
+(t_dir / "lib" / "mcp-server.mjs").write_text("let control;\n", encoding="utf-8")
+
+plan = {
+    "architecture": {
+        "strict_edges": True,
+        "modules": [
+            {"id": "server", "path_prefix": "server.mjs", "op": "modify", "ports": [{"name": "chat", "symbols": ["handleChat"], "op": "modify", "leaves": ["03#3.1"]}]},
+            {"id": "history", "path_prefix": "lib/history.mjs", "op": "modify", "ports": [{"name": "proj", "symbols": ["splitRuntime", "PROMPT_SAFE_MAX_BYTES"], "op": "modify", "leaves": ["02#2.1"]}]},
+            {"id": "mcp", "path_prefix": "lib/mcp-server.mjs", "op": "modify", "ports": [{"name": "ctrl", "symbols": ["control"], "op": "add", "leaves": ["01#1.2"]}]},
+        ],
+        "edges": [
+            {"from": "server", "to": "history", "op": "modify", "leaves": ["02#2.1"]},
+        ],
+        "forbidden_edges": [
+            {"from": "history", "to": "server", "reason": "no reverse"},
+        ],
+    }
+}
+ok_lines = []
+assert osmp._check_forbidden_edges(t_dir, plan, ok_lines) == 0, ok_lines
+assert osmp._check_architecture_refinement(t_dir, plan, {"01#1.2", "02#2.1", "03#3.1"}, ok_lines) == 0, ok_lines
+
+(t_dir / "lib" / "history.mjs").write_text(
+    'import "../server.mjs";\nimport "./mcp-server.mjs";\n',
+    encoding="utf-8",
+)
+f_lines, r_lines = [], []
+assert osmp._check_forbidden_edges(t_dir, plan, f_lines) >= 1, f_lines
+assert osmp._check_architecture_refinement(t_dir, plan, {"01#1.2", "02#2.1", "03#3.1"}, r_lines) >= 3, r_lines
+joined = "\n".join(f_lines + r_lines)
+for tag in ("[osmp:触犯禁止依赖边]", "[osmp:未声明跨模块暗边]", "[osmp:端口符号未兑现]"):
+    assert tag in joined, joined
+PYEOF
+  then
+    echo "PASS selftest:osmp-js正反样例"
+  else
+    echo "FAIL selftest:osmp-js正反样例"; cat "$t/osmp-js.log"; st_bad=$((st_bad + 1))
+  fi
 
   local st_fail=0
   [ "$st_bad" -ne 0 ] && st_fail=1
@@ -696,7 +753,7 @@ case "${1:-}" in
     exit $?
     ;;
   osmp)
-    [ $# -ge 2 ] || { echo "usage: validate.sh osmp <step|sign|done|compile|view|status> <change-dir> ... (sign <change-dir> --sha256 <hex> --ack <hex>)"; exit 2; }
+    [ $# -ge 2 ] || { echo "usage: validate.sh osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex>)"; exit 2; }
     shift
     python3 "$(cd "$(dirname "$0")" && pwd)/osmp.py" "$@"
     exit $?
@@ -731,7 +788,7 @@ case "${1:-}" in
     exit $?
     ;;
   *)
-    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <report|diagnose|coverage|retire|escalate> ... (R01-R43 覆盖/四要素诊断) | osmp <step|sign|done|compile|view|status> <change-dir> ... (sign <change-dir> --sha256 <hex> --ack <hex>) | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
+    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <report|diagnose|coverage|retire|escalate> ... (R01-R43 覆盖/四要素诊断) | osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex>) | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
     exit 2
     ;;
 esac

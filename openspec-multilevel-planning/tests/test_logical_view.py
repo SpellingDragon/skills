@@ -1,5 +1,7 @@
-"""自包含离线交互式逻辑执行计划网页渲染器测试（03.1 [C33]）。"""
+"""自包含离线交互式逻辑执行计划网页渲染器测试（03.1 [C33] / 02.1 [C43]）。"""
+import copy
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -121,6 +123,101 @@ class TestLogicalView(unittest.TestCase):
             rc, lines, _ = logical_view.render_html(str(empty_change))
             self.assertNotEqual(rc, 0, "\n".join(lines))
             self.assertTrue(any(line.startswith("FAIL ") and line.endswith("[view:计划缺失]") for line in lines), lines)
+
+    def test_renders_five_svg_diagrams_inplace_unit_approval_and_resolved_commands(self):
+        logical_view = load_logical_view()
+        import plan_ir
+        from tests.test_arch_logic_delta_direct import sample_v2_plan_dict, setup_v2_demo_repo
+
+        self.assertTrue(hasattr(logical_view, "build_cli_commands"), "logical_view 缺少 build_cli_commands")
+        for fn_name in (
+            "_render_adr_svg",
+            "_render_architecture_svg",
+            "_render_sequence_svg",
+            "_render_state_machine_svg",
+            "_render_work_order_dag_svg",
+        ):
+            self.assertTrue(hasattr(logical_view, fn_name), f"logical_view 缺少 {fn_name}")
+
+        validate_sh_abs = str((SCRIPTS / "validate.sh").resolve())
+        plan = sample_v2_plan_dict()
+        plan["core_logic"]["sequences"][0]["fork"]["branch_before"][0]["action"] = (
+            "展示 owner=... | derived_from=- 与 failure_post(disk=...) 并暴露 bash scripts/validate.sh osmp sign openspec/changes/ 命令"
+        )
+        plan["contracts"][0]["then"] = "彻底消除 owner=... 与 failure_post(disk=...) 后通过校验"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            change = Path(tmp) / "openspec" / "changes" / "demo-v2"
+            change.mkdir(parents=True)
+            (change / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            rc, lines, html = logical_view.render_html(str(change))
+            self.assertEqual(rc, 0, "\n".join(lines))
+
+            self.assertNotRegex(html, r"<(?:script|link)\b[^>]+https?://")
+            self.assertNotRegex(html, r"[\U0001F300-\U0001FAFF]")
+
+            for marker in (
+                'data-svg-kind="adr"',
+                'data-svg-kind="architecture"',
+                'id="arch-svg"',
+                "<ellipse",
+                'data-svg-kind="sequence"',
+                'data-svg-kind="state_machine"',
+                "DISK",
+                "MEM",
+                "RETRY",
+                'data-svg-kind="work_order_dag"',
+                'id="wo-dag-svg"',
+                "<details",
+                "execCommand",
+                "/api/sign",
+                "__OSMP_LIVE_REVIEW__",
+                validate_sh_abs,
+                str(change.resolve()),
+            ):
+                self.assertIn(marker, html)
+
+            for forbidden in (
+                "owner=",
+                "derived_from=",
+                "failure_post(disk=",
+                "bash scripts/validate.sh osmp sign openspec/changes/",
+            ):
+                self.assertNotIn(forbidden, html)
+
+            units = plan_ir.derive_review_units(plan)
+            self.assertGreater(len(units), 0)
+            for u in units:
+                uid = u["unit_id"]
+                self.assertIn(f'data-unit-id="{uid}"', html)
+                self.assertIn(f'data-jump-unit="{uid}"', html)
+
+        with tempfile.TemporaryDirectory() as tmp_cmd, tempfile.TemporaryDirectory() as unrelated_dir:
+            space_root = Path(tmp_cmd) / "dir with spaces"
+            space_root.mkdir()
+            _, space_change, env_space = setup_v2_demo_repo(str(space_root))
+            loaded = plan_ir.load_plan(str(space_change))
+            sha = plan_ir.semantic_hash(loaded)
+            ack = plan_ir.review_ack_digest(loaded)
+
+            cmds = logical_view.build_cli_commands(str(space_change), sha, ack)
+            for k in ("validate_sh", "change_dir", "review_cmd", "sign_cmd", "step_cmd"):
+                self.assertIn(k, cmds)
+                self.assertTrue(isinstance(cmds[k], str) and cmds[k].strip(), k)
+            self.assertEqual(cmds["validate_sh"], validate_sh_abs)
+            self.assertEqual(cmds["change_dir"], str(space_change.resolve()))
+
+            proc = subprocess.run(
+                cmds["sign_cmd"],
+                shell=True,
+                cwd=unrelated_dir,
+                env=env_space,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue((space_change / ".osmp" / "plan.lock.json").is_file())
 
 
 if __name__ == "__main__":

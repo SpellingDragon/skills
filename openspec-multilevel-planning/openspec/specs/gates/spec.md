@@ -205,3 +205,19 @@
 #### Scenario: 技能文档四件套接线架构逻辑增量与主动审阅协议及本变更纯 v2 自举闭合 [C41]
 - 当 检查 SKILL.md、apply-orchestration.md、review-checklist.md、validate.sh 与本变更自举产物
 - 则 完整写明架构状态主权与双核心逻辑增量表示、同构叠加与对齐分叉 Diff、--ack 主动审阅签字硬门及 AST 精化围栏，清除本变更过渡字段完成纯 v2 plan.json 与 LOGICAL_PLAN.html 自举并通过全套端到端直译锚
+
+#### Scenario: 人话化审阅表述导出、图表认知决策单元聚合与 100% 增量 --ack 摘要闭合 [C42]
+- 当 从 v2 Plan IR 导出 derive_review_checkpoints、derive_review_units 与 review_ack_digest
+- 则 彻底消除 owner=... | derived_from=- 与 failure_post(disk=...) 机器键值拼接，输出面向人类决策的通顺中文表述与 unit_id 归属，按 ADR、架构与状态主权、时序分叉、状态机聚合导出图表审阅单元且 100% 覆盖底层非 keep 增量参与 review_ack_digest 计算
+
+#### Scenario: 五类零 CDN 原生 SVG 工程图、图上原位点批进度导航与绝对路径双模签字台 [C43]
+- 当 从 v2 Plan IR 渲染离线自包含 LOGICAL_PLAN.html
+- 则 零外部 CDN 渲染 ADR 方案对比流图、分层拓扑+圆柱真源派生架构图、参与者泳道时序分叉图、有向转移弧+三色胶囊状态机图、跨波次前置连线工单 DAG 五类原生 SVG，取消独立键值文字墙改为各图右上角原位批准开关与浮动进度跳转条，并输出 shlex 转义真实绝对路径命令、file:// 剪贴板回退、Agent 回执及微服务端一键直签按钮
+
+#### Scenario: 127.0.0.1 会话令牌审阅微服务端一键直签、绝对路径步进指引与 R42 全单元确认门控 [C44]
+- 当 运行 osmp step 或启动 osmp review 本地审阅微服务端调用 /api/sign
+- 则 osmp step 输出绑定真实绝对路径的 osmp review 与掩码签字命令（不泄露 --ack 明文），osmp review 仅绑定 127.0.0.1 并在内存注入一次性令牌，/api/sign 严格拦截缺失/错误令牌（osmp:审阅会话令牌非法）与未全选图表单元（osmp:审阅焦点未确认，R42），全确认后直调 cmd_sign 写入 plan.lock.json 并通过 checkcov 与 antipattern coverage
+
+#### Scenario: 技能文档四件套接线图表原位审阅与双模直签协议及本变更五图自举闭合 [C45]
+- 当 检查 SKILL.md、apply-orchestration.md、review-checklist.md、scripts/validate.sh 与本变更自举产物
+- 则 完整写明 osmp review 本地一键直签与静态绝对路径双模签字协议、五类原生 SVG 图表与图上原位点批审阅规范，保持 C26/C36/C41 兼容，重绘本变更五图 LOGICAL_PLAN.html 并通过四条端到端直译症状锚

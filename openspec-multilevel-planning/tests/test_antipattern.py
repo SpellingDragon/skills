@@ -89,6 +89,7 @@ class TestAntipattern(unittest.TestCase):
             "osmp:篡改锁定症状锚": "R38",
             "osmp:就绪面死锁": "R02",
             "osmp:审阅焦点未确认": "R42",
+            "osmp:审阅会话令牌非法": "R42",
             "osmp:删除边残留依赖": "R43",
             "osmp:未声明跨模块暗边": "R43",
             "osmp:端口符号未兑现": "R43",
@@ -96,6 +97,15 @@ class TestAntipattern(unittest.TestCase):
         for rule_id, r_id in required_builtin.items():
             self.assertIn(f"[✗{r_id} | {rule_id}]", joined)
             self.assertIn(f"[{rule_id}]", joined)
+
+        token_diag = antipattern.diagnose_lines(
+            ["FAIL osmp.py:1 拒绝未授权本地签字请求 [osmp:审阅会话令牌非法]"]
+        )
+        token_text = "\n".join(token_diag)
+        self.assertIn("[✗R42 | osmp:审阅会话令牌非法]", token_text)
+        self.assertIn("机理(Mechanism):", token_text)
+        self.assertIn("处置(Playbook):", token_text)
+        self.assertIn("osmp review", token_text)
 
     def test_retire_and_escalate_lifecycle(self):
         """report 累计命中与静默轮次，支持 >=2 升层与 >=3 静默+负例击杀后退役。"""

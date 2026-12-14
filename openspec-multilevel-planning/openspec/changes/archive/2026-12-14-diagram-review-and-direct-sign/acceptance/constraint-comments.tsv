@@ -1,0 +1,3 @@
+file	marker	witness
+scripts/osmp.py	围栏 ②：架构禁止依赖边（✗R02）	check:tests.test_osmp_fence.TestOsmpFence.test_done_only_forbidden_edge_rule
+scripts/osmp.py	围栏 ④：约束性注释必须登记见证（✗R37）	check:tests.test_osmp_fence.TestOsmpFence.test_done_rejects_tampered_symptom_anchor_and_unregistered_comment

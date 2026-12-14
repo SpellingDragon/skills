@@ -259,6 +259,183 @@ class TestOsmpFence(unittest.TestCase):
             self.assertIn("01-core#01.1", proven)
             self.assertIn("01-core#01.2", proven)
 
+    def test_go_architecture_refinement_and_forbidden_edges(self):
+        osmp = load_osmp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "go.mod").write_text("module example.com/demo\n\ngo 1.24\n", encoding="utf-8")
+            (repo / "api" / "plugin").mkdir(parents=True)
+            (repo / "memory" / "ledger").mkdir(parents=True)
+            (repo / "runtime" / "state").mkdir(parents=True)
+
+            (repo / "api" / "plugin" / "material.go").write_text(
+                'package plugin\n\nconst (\n\tPortCallRuling = "call"\n\tPortDeliveryRuling = "delivery"\n)\n\ntype Pipeline struct{}\n\nfunc NewFlow() *Pipeline { return &Pipeline{} }\nfunc (p *Pipeline) JudgeDelivery() error { return nil }\n',
+                encoding="utf-8",
+            )
+            (repo / "memory" / "ledger" / "store.go").write_text(
+                'package ledger\n\n// import "example.com/demo/runtime/state"\nimport "context"\n\nvar ErrJournalBarrier = "barrier"\n\nfunc OpenTier(ctx context.Context) error { return nil }\n',
+                encoding="utf-8",
+            )
+            (repo / "runtime" / "state" / "seat.go").write_text(
+                'package state\n\nfunc NewSeat() {}\n',
+                encoding="utf-8",
+            )
+
+            plan = {
+                "architecture": {
+                    "strict_edges": True,
+                    "modules": [
+                        {
+                            "id": "api_plugin",
+                            "path_prefix": "api/plugin",
+                            "op": "modify",
+                            "ports": [{"name": "Flow", "signature": "NewFlow", "symbols": ["NewFlow", "JudgeDelivery", "PortDeliveryRuling"], "op": "modify", "breaking": True, "leaves": ["02#02.1"]}],
+                        },
+                        {
+                            "id": "memory_ledger",
+                            "path_prefix": "memory/ledger",
+                            "op": "modify",
+                            "ports": [{"name": "Tier", "signature": "OpenTier", "symbols": ["OpenTier", "ErrJournalBarrier"], "op": "modify", "breaking": False, "leaves": ["05#05.1"]}],
+                        },
+                        {
+                            "id": "runtime_state",
+                            "path_prefix": "runtime/state",
+                            "op": "keep",
+                            "ports": [{"name": "Seat", "signature": "NewSeat", "symbols": ["NewSeat"], "op": "keep", "breaking": False, "leaves": []}],
+                        },
+                    ],
+                    "edges": [
+                        {"from": "memory_ledger", "to": "runtime_state", "contract": "old", "reason": "cut reverse dep", "op": "remove", "leaves": ["05#05.1"]},
+                    ],
+                    "forbidden_edges": [
+                        {"from": "api_plugin", "to": "runtime_state", "reason": "no upward dep"},
+                    ],
+                }
+            }
+
+            lines = []
+            self.assertEqual(osmp._check_forbidden_edges(repo, plan, lines), 0, lines)
+            self.assertEqual(osmp._check_architecture_refinement(repo, plan, {"02#02.1", "05#05.1"}, lines), 0, lines)
+
+            # Inject removed edge + shadow edge + missing Go symbol
+            (repo / "memory" / "ledger" / "store.go").write_text(
+                'package ledger\n\nimport (\n\t"example.com/demo/runtime/state"\n\t"example.com/demo/api/plugin"\n)\n\nvar _ = state.NewSeat\nvar _ = plugin.NewFlow\n',
+                encoding="utf-8",
+            )
+            err_lines = []
+            bad = osmp._check_architecture_refinement(repo, plan, {"02#02.1", "05#05.1"}, err_lines)
+            self.assertGreaterEqual(bad, 3, err_lines)
+            joined = "\n".join(err_lines)
+            self.assertIn("[osmp:删除边残留依赖]", joined)
+            self.assertIn("[osmp:未声明跨模块暗边]", joined)
+            self.assertIn("[osmp:端口符号未兑现]", joined)
+
+    def test_js_esm_architecture_refinement_and_forbidden_edges(self):
+        osmp = load_osmp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "lib").mkdir(parents=True)
+            (repo / "server.mjs").write_text(
+                'import http from "node:http";\n'
+                'import { splitRuntime, PROMPT_SAFE_MAX_BYTES } from "./lib/history.mjs";\n'
+                '// import { fake } from "./lib/legacy.mjs";\n'
+                'const msg = "import x from \'./lib/legacy.mjs\'";\n'
+                'const re = /https?:\\/\\/example\\.com\\/foo/;\n'
+                'async function handleChat(req, res) {\n'
+                '  const localOnly = 1;\n'
+                '  return splitRuntime(String(localOnly + PROMPT_SAFE_MAX_BYTES));\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (repo / "lib" / "history.mjs").write_text(
+                'import { createHash } from "node:crypto";\n'
+                'export const PROMPT_SAFE_MAX_BYTES = 32_768;\n'
+                'export function splitRuntime(text) { return createHash("sha256").update(text).digest("hex"); }\n'
+                'export class HistoryProjection {}\n',
+                encoding="utf-8",
+            )
+            (repo / "lib" / "mcp-server.mjs").write_text(
+                'import http from "node:http";\n'
+                'let control;\n'
+                'control = http.createServer(() => {});\n',
+                encoding="utf-8",
+            )
+            (repo / "lib" / "legacy.mjs").write_text(
+                'export function oldHelper() { return 1; }\n',
+                encoding="utf-8",
+            )
+
+            plan = {
+                "architecture": {
+                    "strict_edges": True,
+                    "modules": [
+                        {
+                            "id": "server",
+                            "path_prefix": "server.mjs",
+                            "op": "modify",
+                            "ports": [{"name": "chat", "signature": "handleChat", "symbols": ["handleChat"], "op": "modify", "breaking": False, "leaves": ["03#3.1"]}],
+                        },
+                        {
+                            "id": "history",
+                            "path_prefix": "lib/history.mjs",
+                            "op": "modify",
+                            "ports": [{"name": "proj", "signature": "splitRuntime", "symbols": ["splitRuntime", "PROMPT_SAFE_MAX_BYTES", "HistoryProjection"], "op": "modify", "breaking": False, "leaves": ["02#2.1"]}],
+                        },
+                        {
+                            "id": "mcp_server",
+                            "path_prefix": "lib/mcp-server.mjs",
+                            "op": "modify",
+                            "ports": [{"name": "ctrl", "signature": "control", "symbols": ["control"], "op": "add", "breaking": False, "leaves": ["01#1.2"]}],
+                        },
+                        {
+                            "id": "legacy",
+                            "path_prefix": "lib/legacy.mjs",
+                            "op": "keep",
+                            "ports": [{"name": "old", "signature": "oldHelper", "symbols": ["oldHelper"], "op": "keep", "breaking": False, "leaves": []}],
+                        },
+                    ],
+                    "edges": [
+                        {"from": "server", "to": "history", "contract": "splitRuntime", "reason": "render", "op": "modify", "leaves": ["02#2.1"]},
+                        {"from": "server", "to": "legacy", "contract": "old", "reason": "drop legacy", "op": "remove", "leaves": ["03#3.1"]},
+                    ],
+                    "forbidden_edges": [
+                        {"from": "history", "to": "server", "reason": "no reverse dep"},
+                    ],
+                }
+            }
+
+            lines = []
+            self.assertEqual(osmp._check_forbidden_edges(repo, plan, lines), 0, lines)
+            self.assertEqual(osmp._check_architecture_refinement(repo, plan, {"01#1.2", "02#2.1", "03#3.1"}, lines), 0, lines)
+
+            # 1. Forbidden edge + shadow edge + removed edge + missing symbol (and nested local symbol must not satisfy port)
+            (repo / "lib" / "history.mjs").write_text(
+                'import "../server.mjs";\n'
+                'import { control } from "./mcp-server.mjs";\n'
+                'function wrapper() {\n'
+                '  const splitRuntime = () => "";\n'
+                '  return splitRuntime();\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (repo / "server.mjs").write_text(
+                'import { oldHelper } from "./lib/legacy.mjs";\n'
+                'export function handleChat() { return oldHelper(); }\n',
+                encoding="utf-8",
+            )
+            forbid_lines = []
+            self.assertGreaterEqual(osmp._check_forbidden_edges(repo, plan, forbid_lines), 1, forbid_lines)
+            self.assertIn("[osmp:触犯禁止依赖边]", "\n".join(forbid_lines))
+
+            err_lines = []
+            bad = osmp._check_architecture_refinement(repo, plan, {"01#1.2", "02#2.1", "03#3.1"}, err_lines)
+            self.assertGreaterEqual(bad, 4, err_lines)
+            joined = "\n".join(err_lines)
+            self.assertIn("[osmp:删除边残留依赖]", joined)
+            self.assertIn("[osmp:未声明跨模块暗边]", joined)
+            self.assertIn("[osmp:端口符号未兑现]", joined)
+            self.assertIn("splitRuntime", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

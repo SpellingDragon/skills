@@ -284,6 +284,109 @@ class TestPlanIR(unittest.TestCase):
         self.assertNotEqual(plan_ir.semantic_hash(mutated), plan_ir.semantic_hash(plan))
         self.assertNotEqual(plan_ir.review_ack_digest(mutated), ack)
 
+    def test_derives_human_readable_checkpoints_and_diagram_review_units(self):
+        plan = _valid_plan()
+        self.assertTrue(hasattr(plan_ir, "derive_review_units"), "plan_ir 缺少 derive_review_units")
+
+        checkpoints = plan_ir.derive_review_checkpoints(plan)
+        units = plan_ir.derive_review_units(plan)
+
+        self.assertIsInstance(units, list)
+        self.assertEqual([u["kind"] for u in units], ["adr", "architecture", "sequence", "state_machine"])
+
+        str_fields = ("unit_id", "kind", "view_id", "target_id", "title", "impact_hint")
+        list_fields = ("checkpoint_ids", "checkpoints", "leaves")
+        for u in units:
+            for key in str_fields:
+                self.assertIn(key, u)
+                self.assertIsInstance(u[key], str)
+                self.assertTrue(u[key].strip(), key)
+            self.assertIn("high_risk", u)
+            self.assertIsInstance(u["high_risk"], bool)
+            for key in list_fields:
+                self.assertIn(key, u)
+                self.assertIsInstance(u[key], list)
+                self.assertGreater(len(u[key]), 0, key)
+            self.assertEqual(u["checkpoint_ids"], [c["id"] for c in u["checkpoints"]])
+
+        unit_by_id = {u["unit_id"]: u for u in units}
+        self.assertEqual(len(unit_by_id), len(units))
+        self.assertEqual(unit_by_id["unit:adr:ADR-1"]["view_id"], "view-review")
+        self.assertEqual(unit_by_id["unit:adr:ADR-1"]["target_id"], "adr-ADR-1")
+        self.assertIs(unit_by_id["unit:adr:ADR-1"]["high_risk"], True)
+        self.assertEqual(unit_by_id["unit:architecture:diff"]["view_id"], "view-architecture")
+        self.assertEqual(unit_by_id["unit:architecture:diff"]["target_id"], "arch-svg")
+        self.assertIs(unit_by_id["unit:architecture:diff"]["high_risk"], True)
+        self.assertEqual(unit_by_id["unit:sequence:SEQ-RELOAD-BLOB"]["view_id"], "view-logic")
+        self.assertEqual(unit_by_id["unit:sequence:SEQ-RELOAD-BLOB"]["target_id"], "seq-SEQ-RELOAD-BLOB")
+        self.assertIs(unit_by_id["unit:sequence:SEQ-RELOAD-BLOB"]["high_risk"], False)
+        self.assertEqual(unit_by_id["unit:state_machine:SM-PORT-STATE"]["view_id"], "view-logic")
+        self.assertEqual(unit_by_id["unit:state_machine:SM-PORT-STATE"]["target_id"], "sm-SM-PORT-STATE")
+        self.assertIs(unit_by_id["unit:state_machine:SM-PORT-STATE"]["high_risk"], True)
+
+        for cp in checkpoints:
+            self.assertIn("unit_id", cp)
+            self.assertIn(cp["unit_id"], unit_by_id)
+            self.assertIn(cp["id"], unit_by_id[cp["unit_id"]]["checkpoint_ids"])
+
+        disjoint_total = sum(len(u["checkpoint_ids"]) for u in units)
+        union_ids = {cid for u in units for cid in u["checkpoint_ids"]}
+        self.assertEqual(disjoint_total, len(union_ids))
+        self.assertEqual(union_ids, {cp["id"] for cp in checkpoints})
+
+        banned_tokens = (
+            "owner=",
+            "derived_from=",
+            "invalidated_by=",
+            "rebuilt_by=",
+            "failure_post(disk=",
+            "signature=",
+            "symbols=",
+            "event=",
+        )
+        for cp in checkpoints:
+            for field in ("title", "detail"):
+                for tok in banned_tokens:
+                    self.assertNotIn(tok, cp[field])
+        for u in units:
+            for field in ("title", "impact_hint"):
+                for tok in banned_tokens:
+                    self.assertNotIn(tok, u[field])
+
+        non_breaking = copy.deepcopy(plan)
+        for mod in non_breaking["architecture"]["modules"]:
+            for port in mod["ports"]:
+                port["breaking"] = False
+        nb_units = {u["unit_id"]: u for u in plan_ir.derive_review_units(non_breaking)}
+        self.assertIs(nb_units["unit:architecture:diff"]["high_risk"], False)
+
+        leaf_empty = copy.deepcopy(plan)
+        leaf_empty["adrs"][0]["leaves"] = []
+        le_units = {u["unit_id"]: u for u in plan_ir.derive_review_units(leaf_empty)}
+        self.assertEqual(le_units["unit:adr:ADR-1"]["leaves"], ["-"])
+
+        base_ack = plan_ir.review_ack_digest(plan)
+
+        mut_port = copy.deepcopy(plan)
+        mut_port["architecture"]["modules"][0]["ports"][0]["signature"] += " / clear()"
+        self.assertNotEqual(plan_ir.review_ack_digest(mut_port), base_ack)
+
+        mut_edge = copy.deepcopy(plan)
+        mut_edge["architecture"]["edges"][0]["reason"] += "（补充边界）"
+        self.assertNotEqual(plan_ir.review_ack_digest(mut_edge), base_ack)
+
+        mut_state = copy.deepcopy(plan)
+        mut_state["architecture"]["state_ownership"][1]["rebuilt_by"] += "（实时委托）"
+        self.assertNotEqual(plan_ir.review_ack_digest(mut_state), base_ack)
+
+        mut_seq = copy.deepcopy(plan)
+        mut_seq["core_logic"]["sequences"][0]["fork"]["branch_after"][0]["action"] += "（校验一致性）"
+        self.assertNotEqual(plan_ir.review_ack_digest(mut_seq), base_ack)
+
+        mut_sm = copy.deepcopy(plan)
+        mut_sm["core_logic"]["state_machines"][0]["transitions"][0]["failure_post"]["retry"] += "（重跑恢复）"
+        self.assertNotEqual(plan_ir.review_ack_digest(mut_sm), base_ack)
+
     def test_rejects_deprecated_v1_dataflow_or_allow_edges(self):
         with self.subTest("top_dataflow"):
             bad = _valid_plan()

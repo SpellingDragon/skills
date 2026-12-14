@@ -1,0 +1,4 @@
+scripts/plan_ir.py
+scripts/logical_view.py
+scripts/osmp.py
+scripts/antipattern.py

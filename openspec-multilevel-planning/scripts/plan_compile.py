@@ -289,14 +289,41 @@ def _derive_projection_rows(plan: dict, repo: Path) -> tuple:
     by_domain = {}
     seen_top_auth = set()
     seen_dom_auth = {}
+    explicit_structures = set()
+
+    for dom in plan.get("domains", []):
+        if not isinstance(dom, dict):
+            continue
+        dom_id = dom.get("id", "")
+        for d_item in dom.get("derived") or []:
+            if not isinstance(d_item, dict):
+                continue
+            struct_id = str(d_item.get("structure", "")).strip()
+            base_auth = str(d_item.get("authority", "")).strip() or struct_id
+            inv_sym = str(d_item.get("invalidated_by", "")).strip()
+            reb_sym = str(d_item.get("rebuilt_by", "")).strip()
+            ev_rel = str(d_item.get("evidence_file", "")).strip()
+            if not (struct_id and inv_sym and reb_sym and ev_rel):
+                continue
+            explicit_structures.add(struct_id)
+            top_auth = base_auth if base_auth not in seen_top_auth else f"{base_auth}#{struct_id}"
+            seen_top_auth.add(top_auth)
+            top_rows.append("\t".join([struct_id, top_auth, inv_sym, reb_sym, ev_rel]))
+            dom_seen = seen_dom_auth.setdefault(dom_id, set())
+            dom_auth = base_auth if base_auth not in dom_seen else f"{base_auth}#{struct_id}"
+            dom_seen.add(dom_auth)
+            by_domain.setdefault(dom_id, []).append("\t".join([struct_id, dom_auth, inv_sym, reb_sym, ev_rel]))
 
     for st in plan.get("architecture", {}).get("state_ownership", []):
         if not isinstance(st, dict) or st.get("kind") != "projection":
             continue
+        if st.get("id") in explicit_structures:
+            continue
         mod = modules.get(st.get("owner_module"))
         if not mod:
             continue
-        ev_rel, ev_abs = _resolve_evidence_file(mod.get("path_prefix", ""), repo)
+        hint_file = str(st.get("evidence_file", "")).strip()
+        ev_rel, ev_abs = _resolve_evidence_file(hint_file or mod.get("path_prefix", ""), repo)
         if not ev_rel or ev_abs is None:
             continue
         declared = _extract_source_symbols(ev_abs)
@@ -560,7 +587,46 @@ def _render_top_design(plan: dict, waves: list) -> str:
     )
 
 
+def _render_explicit_spec_doc(spec_obj: dict, title: str = None) -> str:
+    parts = []
+    if title:
+        parts.append(f"# {title}\n")
+    purpose = str(spec_obj.get("purpose", "")).strip()
+    if purpose:
+        parts.append(f"## Purpose\n\n{purpose}\n")
+    for sec in spec_obj.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        kind = str(sec.get("kind", "ADDED")).strip() or "ADDED"
+        parts.append(f"## {kind} Requirements\n")
+        for req in sec.get("requirements") or []:
+            if not isinstance(req, dict):
+                continue
+            rname = str(req.get("name", "")).strip()
+            rstmt = str(req.get("statement", "")).strip()
+            parts.append(f"### Requirement: {rname}\n\n{rstmt}\n")
+            for sc in req.get("scenarios") or []:
+                if not isinstance(sc, dict):
+                    continue
+                sname = str(sc.get("name", "")).strip()
+                swhen = str(sc.get("when", "")).strip()
+                sthen = str(sc.get("then", "")).strip()
+                sc_lines = [
+                    f"#### Scenario: {sname}\n",
+                    f"- **WHEN** {swhen}",
+                    f"- **THEN** {sthen}",
+                ]
+                for and_item in sc.get("and") or []:
+                    if isinstance(and_item, str) and and_item.strip():
+                        sc_lines.append(f"- **AND** {and_item.strip()}")
+                parts.append("\n".join(sc_lines) + "\n")
+    return "\n".join(parts)
+
+
 def _render_top_spec(plan: dict) -> str:
+    orch_spec = plan.get("orchestration_spec")
+    if isinstance(orch_spec, dict) and orch_spec.get("sections"):
+        return _render_explicit_spec_doc(orch_spec, title="orchestration Specification")
     top_contracts = [c for c in plan["contracts"] if c.get("domain", "-") in ("", "-")]
     blocks = [
         f"# orchestration Specification\n\n"
@@ -703,21 +769,26 @@ def _render_domain_files(plan: dict, dom: dict, dependents_map: dict, proven: se
     )
 
     cap = dom.get("capability", "gates")
-    dom_contracts = [c for c in plan["contracts"] if c.get("domain") == dom_id]
-    spec_blocks = [f"# {cap}：{dom_id}\n"]
-    if dom_contracts:
-        for c in dom_contracts:
-            spec_blocks.append(
-                f"\n#### Scenario: {c.get('title', c['id'])} [{c['id']}]\n"
-                f"- 当 {c.get('when', '触发该域契约路径')}\n"
-                f"- 则 {c.get('then', '契约正负断言成立')}\n"
-            )
+    explicit_dom_specs = dom.get("specs")
+    if isinstance(explicit_dom_specs, dict) and isinstance(explicit_dom_specs.get(cap), dict) and explicit_dom_specs[cap].get("sections"):
+        spec_text = _render_explicit_spec_doc(explicit_dom_specs[cap], title=None)
     else:
-        spec_blocks.append(
-            f"\n#### Scenario: {dom_id} 域边界与叶级三锚闭合\n"
-            f"- 当执行 `{dom_id}` 域内叶任务与验证命令\n"
-            f"- 则全部正锚与负锚用例均通过且不越出写面边界\n"
-        )
+        dom_contracts = [c for c in plan["contracts"] if c.get("domain") == dom_id]
+        spec_blocks = [f"# {cap}：{dom_id}\n"]
+        if dom_contracts:
+            for c in dom_contracts:
+                spec_blocks.append(
+                    f"\n#### Scenario: {c.get('title', c['id'])} [{c['id']}]\n"
+                    f"- 当 {c.get('when', '触发该域契约路径')}\n"
+                    f"- 则 {c.get('then', '契约正负断言成立')}\n"
+                )
+        else:
+            spec_blocks.append(
+                f"\n#### Scenario: {dom_id} 域边界与叶级三锚闭合\n"
+                f"- 当执行 `{dom_id}` 域内叶任务与验证命令\n"
+                f"- 则全部正锚与负锚用例均通过且不越出写面边界\n"
+            )
+        spec_text = "".join(spec_blocks)
 
     task_lines = []
     closure_rows = []
@@ -747,7 +818,7 @@ def _render_domain_files(plan: dict, dom: dict, dependents_map: dict, proven: se
     files = {
         f"changes/{dom_id}/proposal.md": proposal,
         f"changes/{dom_id}/design.md": design,
-        f"changes/{dom_id}/specs/{cap}/spec.md": "".join(spec_blocks),
+        f"changes/{dom_id}/specs/{cap}/spec.md": spec_text,
         f"changes/{dom_id}/tasks.md": "\n".join(task_lines) + "\n",
         f"changes/{dom_id}/acceptance/closure.tsv": CLOSURE_HEAD + ("\n" + "\n".join(closure_rows) if closure_rows else "") + "\n",
         f"changes/{dom_id}/acceptance/derived.tsv": DERIVED_HEAD + ("\n" + "\n".join(d_rows) if d_rows else "") + "\n",
@@ -854,7 +925,14 @@ def check_drift(change_dir) -> tuple:
 
     for rel, expected_sha in sorted(manifest.get("files", {}).items()):
         fpath = cdir / rel
-        if not fpath.is_file() or _sha256_file(fpath) != expected_sha:
+        if not fpath.is_file():
+            bad += fail(lines, f"compile:派生文件被手改或缺失 {rel} (✗R36)", "compile:派生文件被手改")
+            continue
+        if _sha256_file(fpath) != expected_sha:
+            if rel == "ORCHESTRATION.md":
+                expected_orch = _render_orchestration(plan, _compute_waves(plan), _read_existing_ledger_notes(fpath))
+                if fpath.read_text(encoding="utf-8", errors="replace") == expected_orch:
+                    continue
             bad += fail(lines, f"compile:派生文件被手改或缺失 {rel} (✗R36)", "compile:派生文件被手改")
 
     if not bad:
