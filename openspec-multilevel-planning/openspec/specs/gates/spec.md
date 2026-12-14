@@ -185,3 +185,23 @@
 #### Scenario: 单按钮喂食器协议、主代理 Ω 分工引导、追问卡三要素规范与本变更自举闭合 [C36]
 - 当 检查 SKILL.md、apply-orchestration.md、review-checklist.md 与本变更自举产物
 - 则 完整接入 osmp step/sign/done、主代理默认仅履行 Ω 职责并按 NEXT_TASK_TYPE 分派子代理引导与追问卡三要素规范，保留 C26 wave 兼容，且本变更自身生成 plan.json 与 LOGICAL_PLAN.html
+
+#### Scenario: 全维架构状态主权与双核心逻辑增量真源校验、v1 废弃拦截及主动审阅焦点导出 [C37]
+- 当 加载并校验 v2 plan.json 或 plan.yaml 并派生主动审阅焦点摘要
+- 则 拒绝残留 dataflow/allow_edges 废弃字段，强制校验模块端口签名、依赖边 op、Authority/Projection 状态主权、ADR 否决项与双核心逻辑（时序分叉或状态转移三态），拦截任何无承载叶映射的非 keep 增量，并确定性生成 review_checkpoints 与 review_ack_digest
+
+#### Scenario: 架构端口、状态主权、ADR 与双核心逻辑增量单向编译入 design.md 及派生账 [C38]
+- 当 从 v2 Plan IR 单向编译物理 OpenSpec 四件套与防漂移清单
+- 则 design.md 完整呈现 ADR 取舍、组件端口与依赖边增量、状态主权表、对齐控制流分叉及状态机转移异常三态（消除硬编码修法套话），100% 通过 validate.sh review 并拦截人工私改派生文件
+
+#### Scenario: 渐进披露离线 HTML、同构叠加架构 SVG、核心逻辑对齐分叉 Diff 与勾选解锁 --ack 签字台 [C39]
+- 当 从 v2 Plan IR 渲染离线自包含 LOGICAL_PLAN.html
+- 则 零外部 CDN 依赖按渐进披露置顶 ADR 与主动审阅勾选台、同构叠加染色架构与状态主权 SVG（+/-/~/keep 1跳爆炸半径）、对齐时序分叉与状态转移三态 Diff、末位合单工单 DAG，且未全勾选焦点前锁定 --ack 签字命令
+
+#### Scenario: Parnas 主动审阅 --ack 签字硬门、AST 架构精化围栏与 R01-R43 全覆盖处方闭合 [C40]
+- 当 运行 osmp step/sign/done 或校验反模式注册表
+- 则 osmp step 不直吐 --ack 明文，osmp sign 缺有效 --ack 拒签并报 R42，osmp done 与收尾门以 AST 实测拦截删除边残留依赖、strict_edges 未声明跨模块暗边与缺失端口符号并报 R43，R01-R43 注册表与 checkcov 100% 闭合
+
+#### Scenario: 技能文档四件套接线架构逻辑增量与主动审阅协议及本变更纯 v2 自举闭合 [C41]
+- 当 检查 SKILL.md、apply-orchestration.md、review-checklist.md、validate.sh 与本变更自举产物
+- 则 完整写明架构状态主权与双核心逻辑增量表示、同构叠加与对齐分叉 Diff、--ack 主动审阅签字硬门及 AST 精化围栏，清除本变更过渡字段完成纯 v2 plan.json 与 LOGICAL_PLAN.html 自举并通过全套端到端直译锚

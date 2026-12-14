@@ -1,0 +1,64 @@
+test_sign_enforces_active_review_ack_and_rejects_blind_sign (tests.test_osmp_stepper.TestOsmpStepper.test_sign_enforces_active_review_ack_and_rejects_blind_sign) ... ok
+test_done_enforces_removed_edge_strict_shadow_edge_and_port_symbols (tests.test_osmp_fence.TestOsmpFence.test_done_enforces_removed_edge_strict_shadow_edge_and_port_symbols) ... FAIL
+test_done_rejects_residual_removed_edge_import (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_residual_removed_edge_import) ... FAIL
+test_done_rejects_undeclared_strict_shadow_edge (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_undeclared_strict_shadow_edge) ... FAIL
+test_done_rejects_missing_port_symbol (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_missing_port_symbol) ... FAIL
+test_full_r01_to_r43_coverage_and_four_tuple_diagnosis (tests.test_antipattern.TestAntipattern.test_full_r01_to_r43_coverage_and_four_tuple_diagnosis)
+R01..R43 注册表 100% 闭合，且 diagnose_lines 覆盖三种映射优先级并输出四要素诊断块。 ... ok
+
+======================================================================
+FAIL: test_done_enforces_removed_edge_strict_shadow_edge_and_port_symbols (tests.test_osmp_fence.TestOsmpFence.test_done_enforces_removed_edge_strict_shadow_edge_and_port_symbols)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/arch-delta-mut-fl9igc1h/repo/tests/test_osmp_fence.py", line 251, in test_done_enforces_removed_edge_strict_shadow_edge_and_port_symbols
+    self.assertNotEqual(rc_rem, 0)
+AssertionError: 0 == 0
+
+======================================================================
+FAIL: test_done_rejects_residual_removed_edge_import (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_residual_removed_edge_import)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/arch-delta-mut-fl9igc1h/repo/tests/test_osmp_fence.py", line 204, in test_done_rejects_residual_removed_edge_import
+    self.assertNotEqual(rc, 0, out)
+AssertionError: 0 == 0 : FENCE: PASSED (WO-01-core_01_1-01-core_01_2)
+NEXT_TASK_TYPE: OMEGA_FIVE_CHECKS_AND_STEP
+EXECUTOR_ROLE: OMEGA
+OMEGA_GUIDANCE: 本工单已过五重围栏落账：实施子代理请立即输出五段战报交回主代理 Ω（严禁自行续领下一单）；主代理 Ω 完成五查与轮间集成后执行 NEXT 命令。
+LEAVES_COMMITTED: 01-core#01.1, 01-core#01.2
+PASS leaf:01.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+HINT wave:就绪 2 叶：01-core#01.2 ∥ 02-guard#02.1（派发前核 touch 面）
+PASS leaf:01.2 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+HINT wave:就绪 1 叶：02-guard#02.1（派发前核 touch 面）
+NEXT: bash scripts/validate.sh osmp step openspec/changes/demo-flow
+
+
+======================================================================
+FAIL: test_done_rejects_undeclared_strict_shadow_edge (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_undeclared_strict_shadow_edge)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/arch-delta-mut-fl9igc1h/repo/tests/test_osmp_fence.py", line 218, in test_done_rejects_undeclared_strict_shadow_edge
+    self.assertNotEqual(rc, 0, out)
+AssertionError: 0 == 0 : FENCE: PASSED (WO-01-core_01_1-01-core_01_2)
+NEXT_TASK_TYPE: OMEGA_FIVE_CHECKS_AND_STEP
+EXECUTOR_ROLE: OMEGA
+OMEGA_GUIDANCE: 本工单已过五重围栏落账：实施子代理请立即输出五段战报交回主代理 Ω（严禁自行续领下一单）；主代理 Ω 完成五查与轮间集成后执行 NEXT 命令。
+LEAVES_COMMITTED: 01-core#01.1, 01-core#01.2
+PASS leaf:01.1 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+HINT wave:就绪 2 叶：01-core#01.2 ∥ 02-guard#02.1（派发前核 touch 面）
+PASS leaf:01.2 已勾选，凭据入 acceptance/ledger.tsv [leaf:已勾选]
+HINT wave:就绪 1 叶：02-guard#02.1（派发前核 touch 面）
+NEXT: bash scripts/validate.sh osmp step openspec/changes/demo-flow
+
+
+======================================================================
+FAIL: test_done_rejects_missing_port_symbol (tests.test_osmp_fence.TestOsmpFence.test_done_rejects_missing_port_symbol)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/arch-delta-mut-fl9igc1h/repo/tests/test_osmp_fence.py", line 234, in test_done_rejects_missing_port_symbol
+    self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:端口符号未兑现]") for ln in lines), lines)
+AssertionError: False is not true : ['FAIL osmp:叶 01-core#01.1 验证未通过：FAIL leaf:01.1 用例未在测试文件中声明（unittest.loader._FailedTest.test_port、unittest.loader._FailedTest.test_port），未勾选 [leaf:用例未声明]\nFAIL unittest.loader._FailedTest.test_port\nFAIL unittest.loader._FailedTest.test_port  [osmp:叶验证未过]']
+
+----------------------------------------------------------------------
+Ran 6 tests in 1.619s
+
+FAILED (failures=4)

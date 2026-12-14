@@ -58,3 +58,11 @@ R41	enforced	verify:包络缺键	终审缺乏有界包络与内容哈希锁定�
 R41	enforced	verify:不变量无凭据	终审缺乏有界包络与内容哈希锁定，审者每轮无限发散重扫全案或边修边改包络致收敛判据失效	为包络声明的每条不变量在报告或包络中补充可复验的实测凭据行	连续3轮零命中且对应负例降级回放仍被击杀
 R41	enforced	verify:末轮frontier非空	终审缺乏有界包络与内容哈希锁定，审者每轮无限发散重扫全案或边修边改包络致收敛判据失效	清零未处置的 frontier 项后重新开展末轮独立验证直至 frontier 为空	连续3轮零命中且对应负例降级回放仍被击杀
 R41	enforced	verify:末轮收敛未满足	终审缺乏有界包络与内容哈希锁定，审者每轮无限发散重扫全案或边修边改包络致收敛判据失效	确保末轮 convergence 四键严格达到 yes/closed/empty/disposed 后方准放行	连续3轮零命中且对应负例降级回放仍被击杀
+R42	enforced	osmp:审阅焦点未确认	终端暴露单一哈希命令且缺逐项审阅确认摘要，导致未审高风险 ADR/状态主权/分叉即橡皮图章盲签	在 LOGICAL_PLAN.html 逐项勾选全部审阅焦点解锁 --ack 凭证后重跑 osmp sign 锁定	连续3轮零命中且对应负例降级回放仍被击杀
+R43	enforced	plan:废弃字段残留	计划仍保留 v1 散文 dataflow 或裸 allow_edges，逃避端口签名、状态主权与双核心逻辑增量建模	彻底清除 dataflow 与 architecture.allow_edges 并升级为纯 v2 Schema	连续3轮零命中且对应负例降级回放仍被击杀
+R43	enforced	plan:架构增量非法	ADR、组件端口签名、带 op 边或 Authority/Projection 状态主权字段缺损或自相矛盾，造成架构视图与边界失真	按 v2 Schema 补全 adrs、strict_edges、ports(symbols/breaking)、edges 与 state_ownership 字段并消除禁边冲突	连续3轮零命中且对应负例降级回放仍被击杀
+R43	enforced	plan:核心逻辑建模缺失	核心逻辑退化为缺失或残缺结构，未给出时序控制流分叉或带 failure_post 三态的状态机模型	补全 core_logic.sequences 分叉对齐模型或 core_logic.state_machines 转移及 disk/memory/retry 三态	连续3轮零命中且对应负例降级回放仍被击杀
+R43	enforced	plan:增量缺叶映射	非 keep 架构或核心逻辑增量未绑定合法承载叶，导致设计变更在实施阶段悬空无人落地	为全部非 keep 增量及每条 ADR/sequence 显式绑定已声明 domain#leaf 承载叶	连续3轮零命中且对应负例降级回放仍被击杀
+R43	enforced	osmp:删除边残留依赖	架构声明 op=remove 且承载叶已交付，源码 AST 仍残留目标模块 import 形成图码脱节	在交单白名单源码中移除已删除边的残留 import 或将其路由至声明的新端口后重跑 osmp done	连续3轮零命中且对应负例降级回放仍被击杀
+R43	enforced	osmp:未声明跨模块暗边	strict_edges 闭合边界下代码私自导入架构内其他模块且未在 edges 声明契约，绕过拓扑隔离	清理未声明的跨模块暗边 import，或在规划阶段经人类重新审阅签字将合法边纳入 architecture.edges	连续3轮零命中且对应负例降级回放仍被击杀
+R43	enforced	osmp:端口符号未兑现	架构端口声明的公开符号在承载叶交单或 keep 模块源码 AST 中不存在，导致接口承诺落空	在模块对应源码顶层真实实现并导出 ports[*].symbols 声明的公开类/函数/绑定名后重跑 osmp done	连续3轮零命中且对应负例降级回放仍被击杀

@@ -1,0 +1,11 @@
+--- a/scripts/logical_view.py
++++ b/scripts/logical_view.py
+@@ -650,7 +650,7 @@
+   </div>
+ </header>
+ <main>
+-  <section id="view-review" class="view-panel">
++  <section id="view-missing" class="view-panel">
+     <h3>视图 1：Why、高风险 ADR 决策对比与 Parnas 主动审阅勾选台</h3>
+     <ul>{quotes_html}</ul>
+     <p><strong>首日直译红锚</strong>：<code>{_esc(plan['symptom']['anchor_test']['command'])}</code>

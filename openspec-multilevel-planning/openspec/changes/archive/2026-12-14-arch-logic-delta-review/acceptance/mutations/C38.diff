@@ -1,0 +1,10 @@
+--- a/scripts/plan_compile.py
++++ b/scripts/plan_compile.py
+@@ -527,7 +527,6 @@
+         f"## D1 症状与修法\n\n"
+         f"| 症状编号 | 用户原话 | 修法路径 | 承载叶 |\n|---|---|---|---|\n{d1_rows}\n\n"
+         f"## ADR 架构决策记录\n\n"
+-        + "\n".join(adr_blocks)
+         + "\n## 架构组件端口与状态主权增量\n\n"
+         f"- **strict_edges**：{strict_txt}\n\n"
+         f"### 模块与端口增量\n\n"

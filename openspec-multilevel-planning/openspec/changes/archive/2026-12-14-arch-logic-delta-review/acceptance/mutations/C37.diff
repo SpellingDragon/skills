@@ -1,0 +1,12 @@
+--- a/scripts/plan_ir.py
++++ b/scripts/plan_ir.py
+@@ -255,8 +255,7 @@
+ 
+ def derive_review_checkpoints(plan: dict) -> list[dict]:
+     """确定性导出需人类主动审阅勾选确认的高风险设计焦点清单。"""
+-    norm = normalize_plan(plan)
+-    checkpoints: list[dict] = []
++    return []
+ 
+     for adr in norm.get("adrs") or []:
+         if not isinstance(adr, dict):

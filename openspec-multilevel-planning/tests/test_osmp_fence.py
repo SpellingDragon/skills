@@ -26,8 +26,10 @@ def prepare_signed_repo(tmp: str):
 
     repo, change, env = setup_demo_repo(tmp)
     osmp.cmd_step(str(change), repo_root=str(repo))
-    sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-    rc, lines = osmp.cmd_sign(str(change), sha, repo_root=str(repo))
+    plan = plan_ir.load_plan(str(change))
+    sha = plan_ir.semantic_hash(plan)
+    ack = plan_ir.review_ack_digest(plan)
+    rc, lines = osmp.cmd_sign(str(change), sha, given_ack=ack, repo_root=str(repo))
     assert rc == 0, "\n".join(lines)
     rc_s, _, out_s = osmp.cmd_step(str(change), repo_root=str(repo))
     assert rc_s == 0, out_s
@@ -188,6 +190,74 @@ class TestOsmpFence(unittest.TestCase):
             self.assertIn("NEXT_TASK_TYPE: SUBAGENT_FENCE_REPAIR", out)
             self.assertIn("EXECUTOR_ROLE: SUBAGENT", out)
             self.assertIn("RECOMMENDED_SUBAGENT: implement", out)
+
+    def test_done_rejects_residual_removed_edge_import(self):
+        osmp = load_osmp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _, wos = prepare_signed_repo(tmp)
+            write_clean_wo1_impl(repo)
+            (repo / "pkg" / "blob.py").write_text(
+                "import pkg.legacy_kv\n" + (repo / "pkg" / "blob.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rc, lines, out = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            self.assertNotEqual(rc, 0, out)
+            self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:删除边残留依赖]") for ln in lines), lines)
+            self.assertIn("R43", out)
+
+    def test_done_rejects_undeclared_strict_shadow_edge(self):
+        osmp = load_osmp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _, wos = prepare_signed_repo(tmp)
+            write_clean_wo1_impl(repo)
+            (repo / "pkg" / "blob.py").write_text(
+                "import pkg.metrics\n" + (repo / "pkg" / "blob.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rc, lines, out = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            self.assertNotEqual(rc, 0, out)
+            self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:未声明跨模块暗边]") for ln in lines), lines)
+            self.assertIn("R43", out)
+
+    def test_done_rejects_missing_port_symbol(self):
+        osmp = load_osmp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _, wos = prepare_signed_repo(tmp)
+            write_clean_wo1_impl(repo)
+            (repo / "pkg" / "port.py").write_text("class MissingRenamePort:\n    pass\n", encoding="utf-8")
+            (repo / "pkg" / "blob.py").write_text(
+                "import pkg.port\n\nclass BlobView:\n    def __init__(self, port):\n        self.port = port\n",
+                encoding="utf-8",
+            )
+            rc, lines, out = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            self.assertNotEqual(rc, 0, out)
+            self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:端口符号未兑现]") for ln in lines), lines)
+            self.assertIn("R43", out)
+
+    def test_done_enforces_removed_edge_strict_shadow_edge_and_port_symbols(self):
+        osmp = load_osmp()
+        import plan_compile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _, wos = prepare_signed_repo(tmp)
+            write_clean_wo1_impl(repo)
+
+            # 1. 删除边残留被拦
+            (repo / "pkg" / "blob.py").write_text(
+                "import pkg.legacy_kv\n" + (repo / "pkg" / "blob.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rc_rem, _, out_rem = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            self.assertNotEqual(rc_rem, 0)
+            self.assertIn("[osmp:删除边残留依赖]", out_rem)
+
+            # 2. 清理后修复为 clean 实现，交单 100% 通过
+            write_clean_wo1_impl(repo)
+            rc_ok, _, out_ok = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            self.assertEqual(rc_ok, 0, out_ok)
+            proven = plan_compile.proven_leaves(change)
+            self.assertIn("01-core#01.1", proven)
+            self.assertIn("01-core#01.2", proven)
 
 
 if __name__ == "__main__":

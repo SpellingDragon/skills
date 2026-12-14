@@ -1,4 +1,4 @@
-"""文档接线（spec gates [C26] & [C36]）：SKILL / apply / review-checklist 须写明 wave 兼容、osmp 单按钮协议与追问卡三要素。"""
+"""文档接线（spec gates [C26], [C36] & [C41]）：SKILL / apply / review-checklist / validate.sh 接线契约校验。"""
 import unittest
 from pathlib import Path
 
@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / "SKILL.md"
 APPLY = ROOT / "apply-orchestration.md"
 REVIEW = ROOT / "review-checklist.md"
+VALIDATE = ROOT / "scripts" / "validate.sh"
 WAVE = "validate.sh wave"
 SENTENCE = "apply-orchestration.md §九 缺「回收后先跑 %s，就绪 ≥2 并发派发」一句" % WAVE
 
@@ -69,6 +70,57 @@ def check_osmp_and_question_card_docs(skill_text, apply_text, review_text):
     return missing
 
 
+def check_arch_logic_delta_and_ack_docs(skill_text, apply_text, review_text, validate_text):
+    """返回 C41 架构状态主权与双核心逻辑增量、C4 渐进披露同构叠加/对齐分叉 Diff、--ack 主动审阅硬门与 AST 架构精化围栏接线缺失项。"""
+    missing = []
+    for token in (
+        "R01-R43",
+        "R01–R43",
+        "adrs",
+        "strict_edges",
+        "state_ownership",
+        "core_logic",
+        "sequences",
+        "state_machines",
+        "failure_post",
+        "同构叠加",
+        "--ack",
+        "ack_digest",
+        "R42",
+        "R43",
+    ):
+        if token not in skill_text:
+            missing.append(f"SKILL.md 缺 {token}")
+    for token in (
+        "--ack",
+        "ack_digest",
+        "R42",
+        "strict_edges",
+        "symbols",
+        "R43",
+        "R01–R43",
+    ):
+        if token not in apply_text:
+            missing.append(f"apply-orchestration.md 缺 {token}")
+    for token in (
+        "同构叠加",
+        "--ack",
+        "osmp sign <change-dir> --sha256 <hex> --ack <hex>",
+        "R42",
+        "R43",
+    ):
+        if token not in review_text:
+            missing.append(f"review-checklist.md 缺 {token}")
+    for token in (
+        "osmp <step|sign|done|compile|view|status>",
+        "sign <change-dir> --sha256 <hex> --ack <hex>",
+        "R01-R43",
+    ):
+        if token not in validate_text:
+            missing.append(f"scripts/validate.sh 缺 {token}")
+    return missing
+
+
 def read(path):
     return path.read_text(encoding="utf-8")
 
@@ -105,6 +157,36 @@ class TestDocsWiring(unittest.TestCase):
         self.assertIn(f"apply-orchestration.md 缺 {OSMP_DONE}", missing_osmp)
         self.assertIn("apply-orchestration.md 总纲缺「一般情况下主代理仅履行 Ω 职责、其余分派子代理」引导", missing_osmp)
         self.assertIn(f"review-checklist.md 缺 {LOGICAL_HTML}", missing_osmp)
+
+    def test_skill_wires_arch_logic_delta_and_active_review_ack(self):
+        self.assertEqual(
+            [],
+            check_arch_logic_delta_and_ack_docs(
+                read(SKILL),
+                read(APPLY),
+                read(REVIEW),
+                read(VALIDATE),
+            ),
+        )
+
+    def test_docs_wiring_rejects_missing_arch_delta_or_ack_mention(self):
+        missing = check_arch_logic_delta_and_ack_docs(
+            drop_lines(drop_lines(drop_lines(drop_lines(read(SKILL), "state_ownership"), "failure_post"), "--ack"), "R43"),
+            drop_lines(drop_lines(read(APPLY), "--ack"), "strict_edges"),
+            drop_lines(drop_lines(read(REVIEW), "同构叠加"), "--ack"),
+            drop_lines(drop_lines(read(VALIDATE), "--ack"), "R01-R43"),
+        )
+        self.assertIn("SKILL.md 缺 state_ownership", missing)
+        self.assertIn("SKILL.md 缺 failure_post", missing)
+        self.assertIn("SKILL.md 缺 --ack", missing)
+        self.assertIn("SKILL.md 缺 R43", missing)
+        self.assertIn("apply-orchestration.md 缺 --ack", missing)
+        self.assertIn("apply-orchestration.md 缺 strict_edges", missing)
+        self.assertIn("review-checklist.md 缺 同构叠加", missing)
+        self.assertIn("review-checklist.md 缺 --ack", missing)
+        self.assertIn("review-checklist.md 缺 osmp sign <change-dir> --sha256 <hex> --ack <hex>", missing)
+        self.assertIn("scripts/validate.sh 缺 sign <change-dir> --sha256 <hex> --ack <hex>", missing)
+        self.assertIn("scripts/validate.sh 缺 R01-R43", missing)
 
 
 if __name__ == "__main__":

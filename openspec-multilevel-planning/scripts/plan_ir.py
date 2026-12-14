@@ -23,8 +23,10 @@ if _SCRIPTS_DIR not in sys.path:
 from verdict import fail, ok  # noqa: E402
 
 _TOP_STR_KEYS = ("change", "why")
-_TOP_DICT_KEYS = ("symptom", "architecture", "dataflow")
-_TOP_LIST_KEYS = ("contracts", "domains")
+_TOP_DICT_KEYS = ("symptom", "architecture")
+_TOP_LIST_KEYS = ("adrs", "contracts", "domains")
+_VALID_OPS = frozenset({"add", "modify", "remove", "keep"})
+_VALID_OWNERSHIP_KINDS = frozenset({"authority", "projection"})
 _CONTRACT_DEFAULTS = (
     ("witness", "test"),
     ("leaf", "-"),
@@ -49,23 +51,71 @@ def _is_nonempty_str_list(val) -> bool:
     return isinstance(val, list) and len(val) > 0 and all(_is_nonempty_str(x) for x in val)
 
 
+def _norm_list_field(obj: dict, key: str) -> None:
+    if key in obj and obj[key] is None:
+        obj[key] = []
+
+
 def normalize_plan(raw: dict) -> dict:
     """补齐计划结构中的可选默认值并保持原有列表业务顺序，不修改入参。"""
     if not isinstance(raw, dict):
         raise ValueError("计划根对象必须为 dict")
     plan = copy.deepcopy(raw)
 
+    adrs = plan.get("adrs")
+    if isinstance(adrs, list):
+        for adr in adrs:
+            if isinstance(adr, dict):
+                _norm_list_field(adr, "rejected_alternatives")
+                _norm_list_field(adr, "leaves")
+
     arch = plan.get("architecture")
     if isinstance(arch, dict):
-        for key in ("modules", "allow_edges", "forbidden_edges"):
-            if arch.get(key) is None:
+        for key in ("modules", "edges", "forbidden_edges", "state_ownership"):
+            if arch.get(key) is None and (key in arch or key in ("edges", "forbidden_edges")):
                 arch[key] = []
+        modules = arch.get("modules")
+        if isinstance(modules, list):
+            for mod in modules:
+                if not isinstance(mod, dict):
+                    continue
+                _norm_list_field(mod, "leaves")
+                _norm_list_field(mod, "ports")
+                if isinstance(mod.get("ports"), list):
+                    for port in mod["ports"]:
+                        if isinstance(port, dict):
+                            _norm_list_field(port, "leaves")
+        for col in ("edges", "state_ownership"):
+            items = arch.get(col)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        _norm_list_field(item, "leaves")
 
-    df = plan.get("dataflow")
-    if isinstance(df, dict):
-        for key in ("before", "after"):
-            if df.get(key) is None:
-                df[key] = []
+    core_logic = plan.get("core_logic")
+    if isinstance(core_logic, dict):
+        if core_logic.get("sequences") is None:
+            core_logic["sequences"] = []
+        if core_logic.get("state_machines") is None:
+            core_logic["state_machines"] = []
+        seqs = core_logic.get("sequences")
+        if isinstance(seqs, list):
+            for seq in seqs:
+                if not isinstance(seq, dict):
+                    continue
+                _norm_list_field(seq, "shared_prefix")
+                _norm_list_field(seq, "shared_suffix")
+                _norm_list_field(seq, "leaves")
+        sms = core_logic.get("state_machines")
+        if isinstance(sms, list):
+            for sm in sms:
+                if not isinstance(sm, dict):
+                    continue
+                trs = sm.get("transitions")
+                if isinstance(trs, list):
+                    for tr in trs:
+                        if isinstance(tr, dict):
+                            _norm_list_field(tr, "leaves")
 
     contracts = plan.get("contracts")
     if isinstance(contracts, list):
@@ -192,13 +242,123 @@ def semantic_hash(plan: dict) -> str:
         "change": norm.get("change"),
         "why": norm.get("why"),
         "symptom": norm.get("symptom"),
+        "adrs": norm.get("adrs"),
         "architecture": norm.get("architecture"),
-        "dataflow": norm.get("dataflow"),
+        "core_logic": norm.get("core_logic"),
         "contracts": norm.get("contracts"),
         "f_gates": norm.get("f_gates"),
         "domains": domains,
     }
     encoded = json.dumps(locked, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def derive_review_checkpoints(plan: dict) -> list[dict]:
+    """确定性导出需人类主动审阅勾选确认的高风险设计焦点清单。"""
+    norm = normalize_plan(plan)
+    checkpoints: list[dict] = []
+
+    for adr in norm.get("adrs") or []:
+        if not isinstance(adr, dict):
+            continue
+        risk_tag = "高风险 " if adr.get("high_risk") else ""
+        checkpoints.append({
+            "id": f"adr:{adr.get('id', '')}",
+            "category": "adr",
+            "high_risk": bool(adr.get("high_risk")),
+            "title": f"[{risk_tag}ADR] {adr.get('id', '')}: {adr.get('title', '')}",
+            "detail": f"决策: {adr.get('decision', '')} | 权衡: {adr.get('tradeoff', '')}",
+            "leaves": list(adr.get("leaves") or []),
+        })
+
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    for st in arch.get("state_ownership") or []:
+        if not isinstance(st, dict) or st.get("op") == "keep":
+            continue
+        checkpoints.append({
+            "id": f"state_ownership:{st.get('id', '')}",
+            "category": "state_ownership",
+            "title": f"[状态主权 {st.get('op', '')}/{st.get('kind', '')}] {st.get('id', '')} ({st.get('carrier', '')})",
+            "detail": (
+                f"owner={st.get('owner_module', '')} | derived_from={st.get('derived_from', '')} | "
+                f"invalidated_by={st.get('invalidated_by', '')} | rebuilt_by={st.get('rebuilt_by', '')}"
+            ),
+            "leaves": list(st.get("leaves") or []),
+        })
+
+    for mod in arch.get("modules") or []:
+        if not isinstance(mod, dict):
+            continue
+        for port in mod.get("ports") or []:
+            if not isinstance(port, dict):
+                continue
+            if not port.get("breaking") and port.get("op") == "keep":
+                continue
+            kind_tag = "破坏性端口" if port.get("breaking") else "端口变更"
+            checkpoints.append({
+                "id": f"breaking_port:{mod.get('id', '')}.{port.get('name', '')}",
+                "category": "breaking_port",
+                "breaking": bool(port.get("breaking")),
+                "title": f"[{kind_tag} {port.get('op', '')}] {mod.get('id', '')}.{port.get('name', '')}",
+                "detail": f"signature={port.get('signature', '')} | symbols={','.join(port.get('symbols') or [])}",
+                "leaves": list(port.get("leaves") or []),
+            })
+
+    for edge in arch.get("edges") or []:
+        if not isinstance(edge, dict) or edge.get("op") == "keep":
+            continue
+        checkpoints.append({
+            "id": f"arch_edge:{edge.get('from', '')}->{edge.get('to', '')}:{edge.get('contract', '')}",
+            "category": "arch_edge",
+            "title": f"[架构边变更 {edge.get('op', '')}] {edge.get('from', '')} -> {edge.get('to', '')} ({edge.get('contract', '')})",
+            "detail": edge.get("reason", ""),
+            "leaves": list(edge.get("leaves") or []),
+        })
+
+    core_logic = norm.get("core_logic") if isinstance(norm.get("core_logic"), dict) else {}
+    for seq in core_logic.get("sequences") or []:
+        if not isinstance(seq, dict):
+            continue
+        fork = seq.get("fork") if isinstance(seq.get("fork"), dict) else {}
+        checkpoints.append({
+            "id": f"sequence_fork:{seq.get('id', '')}",
+            "category": "sequence_fork",
+            "title": f"[时序分叉] {seq.get('id', '')}: {seq.get('title', '')}",
+            "detail": (
+                f"分叉点: {fork.get('divergence_point', '')} | "
+                f"before: {fork.get('guard_before', '')} -> after: {fork.get('guard_after', '')}"
+            ),
+            "leaves": list(seq.get("leaves") or []),
+        })
+
+    for sm in core_logic.get("state_machines") or []:
+        if not isinstance(sm, dict):
+            continue
+        for tr in sm.get("transitions") or []:
+            if not isinstance(tr, dict) or tr.get("op") == "keep":
+                continue
+            fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
+            checkpoints.append({
+                "id": f"state_machine:{sm.get('id', '')}:{tr.get('id', '')}",
+                "category": "state_machine",
+                "title": f"[状态转移 {tr.get('op', '')}] {sm.get('id', '')}.{tr.get('id', '')}: {tr.get('from_state', '')} -> {tr.get('to_state', '')}",
+                "detail": (
+                    f"event={tr.get('event', '')} | "
+                    f"failure_post(disk={fp.get('disk', '')}; memory={fp.get('memory', '')}; retry={fp.get('retry', '')})"
+                ),
+                "leaves": list(tr.get("leaves") or []),
+            })
+
+    return checkpoints
+
+
+def review_ack_digest(plan: dict) -> str:
+    """基于语义哈希与规范化审阅焦点清单计算确定性 64 位小写 hex 确认摘要。"""
+    payload = {
+        "semantic_sha256": semantic_hash(plan),
+        "checkpoints": derive_review_checkpoints(plan),
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -366,6 +526,18 @@ def _find_cycle(graph: dict[str, set[str]]) -> list[str] | None:
     return None
 
 
+def _check_deprecated_v1(plan: dict, lines: list[str]) -> int:
+    deprecated = []
+    if "dataflow" in plan:
+        deprecated.append("dataflow")
+    arch = plan.get("architecture")
+    if isinstance(arch, dict) and "allow_edges" in arch:
+        deprecated.append("architecture.allow_edges")
+    if deprecated:
+        return fail(lines, f"plan:检测到已废弃的 v1 字段: {', '.join(deprecated)} (✗R43)", "plan:废弃字段残留")
+    return 0
+
+
 def _check_top_level(plan, lines: list[str]) -> int:
     if not isinstance(plan, dict):
         missing = ["root(非字典)"]
@@ -378,12 +550,365 @@ def _check_top_level(plan, lines: list[str]) -> int:
             val = plan.get(key)
             if not isinstance(val, dict) or not val:
                 missing.append(key)
+        if not isinstance(plan.get("core_logic"), dict):
+            missing.append("core_logic")
         for key in _TOP_LIST_KEYS:
             val = plan.get(key)
             if not isinstance(val, list) or len(val) == 0:
                 missing.append(key)
     if missing:
         return fail(lines, f"plan:顶层必填段缺失或为空: {', '.join(missing)}", "plan:顶层缺段")
+    return 0
+
+
+def _check_adrs_and_architecture(adrs, arch, lines: list[str]) -> int:
+    errs: list[str] = []
+
+    if isinstance(adrs, list):
+        seen_adr_ids: set[str] = set()
+        for idx, adr in enumerate(adrs):
+            if not isinstance(adr, dict):
+                errs.append(f"adrs[{idx}] 非字典")
+                continue
+            aid = adr.get("id")
+            if not _is_nonempty_str(aid):
+                errs.append(f"adrs[{idx}].id 为空")
+            elif aid in seen_adr_ids:
+                errs.append(f"ADR id 重复: {aid}")
+            else:
+                seen_adr_ids.add(aid)
+            label = aid or f"adrs[{idx}]"
+            for req in ("title", "decision", "tradeoff"):
+                if not _is_nonempty_str(adr.get(req)):
+                    errs.append(f"{label}.{req} 为空")
+            if not isinstance(adr.get("high_risk"), bool):
+                errs.append(f"{label}.high_risk 非 bool")
+            rejs = adr.get("rejected_alternatives")
+            if not isinstance(rejs, list) or len(rejs) == 0:
+                errs.append(f"{label}.rejected_alternatives 为空")
+            else:
+                for r_idx, alt in enumerate(rejs):
+                    if (
+                        not isinstance(alt, dict)
+                        or not _is_nonempty_str(alt.get("option"))
+                        or not _is_nonempty_str(alt.get("reason"))
+                    ):
+                        errs.append(f"{label}.rejected_alternatives[{r_idx}] 缺 option/reason")
+
+    if isinstance(arch, dict) and arch:
+        if not isinstance(arch.get("strict_edges"), bool):
+            errs.append("architecture.strict_edges 非 bool")
+
+        modules = arch.get("modules")
+        module_ids: set[str] = set()
+        if not isinstance(modules, list) or len(modules) == 0:
+            errs.append("architecture.modules 为空")
+        else:
+            for idx, mod in enumerate(modules):
+                if not isinstance(mod, dict):
+                    errs.append(f"modules[{idx}] 非字典")
+                    continue
+                mid = mod.get("id")
+                if not _is_nonempty_str(mid):
+                    errs.append(f"modules[{idx}].id 为空")
+                elif mid in module_ids:
+                    errs.append(f"模块 id 重复: {mid}")
+                else:
+                    module_ids.add(mid)
+                mlabel = mid or f"modules[{idx}]"
+                for req in ("path_prefix", "role"):
+                    if not _is_nonempty_str(mod.get(req)):
+                        errs.append(f"{mlabel}.{req} 为空")
+                mop = mod.get("op")
+                if mop not in _VALID_OPS:
+                    errs.append(f"{mlabel}.op 非法({mop})")
+                ports = mod.get("ports")
+                if not isinstance(ports, list) or (mop != "remove" and len(ports) == 0):
+                    errs.append(f"{mlabel}.ports 缺失或为空")
+                elif isinstance(ports, list):
+                    for p_idx, port in enumerate(ports):
+                        if not isinstance(port, dict):
+                            errs.append(f"{mlabel}.ports[{p_idx}] 非字典")
+                            continue
+                        pname = port.get("name")
+                        plabel = f"{mlabel}.{pname or f'ports[{p_idx}]'}"
+                        if not _is_nonempty_str(pname) or not _is_nonempty_str(port.get("signature")):
+                            errs.append(f"{plabel} 缺 name/signature")
+                        if not _is_nonempty_str_list(port.get("symbols")):
+                            errs.append(f"{plabel}.symbols 非空字符串列表校验失败")
+                        if port.get("op") not in _VALID_OPS:
+                            errs.append(f"{plabel}.op 非法({port.get('op')})")
+                        if not isinstance(port.get("breaking"), bool):
+                            errs.append(f"{plabel}.breaking 非 bool")
+
+        active_edge_pairs: set[tuple[str, str]] = set()
+        edges = arch.get("edges")
+        if not isinstance(edges, list):
+            errs.append("architecture.edges 非列表")
+        else:
+            for idx, edge in enumerate(edges):
+                if not isinstance(edge, dict):
+                    errs.append(f"edges[{idx}] 非字典")
+                    continue
+                src, dst = edge.get("from"), edge.get("to")
+                eop = edge.get("op")
+                if not _is_nonempty_str(src) or not _is_nonempty_str(dst):
+                    errs.append(f"edges[{idx}] 缺 from/to")
+                elif module_ids and (src not in module_ids or dst not in module_ids):
+                    errs.append(f"edges[{idx}] 引用未声明模块 {src}->{dst}")
+                elif src == dst:
+                    errs.append(f"edges[{idx}] 存在自环 {src}->{dst}")
+                if not _is_nonempty_str(edge.get("contract")) or not _is_nonempty_str(edge.get("reason")):
+                    errs.append(f"edges[{idx}] 缺 contract/reason")
+                if eop not in _VALID_OPS:
+                    errs.append(f"edges[{idx}].op 非法({eop})")
+                elif _is_nonempty_str(src) and _is_nonempty_str(dst) and eop != "remove":
+                    active_edge_pairs.add((src, dst))
+
+        f_edges = arch.get("forbidden_edges")
+        if not isinstance(f_edges, list):
+            errs.append("architecture.forbidden_edges 非列表")
+        else:
+            for idx, fe in enumerate(f_edges):
+                if not isinstance(fe, dict):
+                    errs.append(f"forbidden_edges[{idx}] 非字典")
+                    continue
+                src, dst = fe.get("from"), fe.get("to")
+                if not _is_nonempty_str(src) or not _is_nonempty_str(dst):
+                    errs.append(f"forbidden_edges[{idx}] 缺 from/to")
+                elif module_ids and (src not in module_ids or dst not in module_ids):
+                    errs.append(f"forbidden_edges[{idx}] 引用未声明模块 {src}->{dst}")
+                if not _is_nonempty_str(fe.get("reason")):
+                    errs.append(f"forbidden_edges[{idx}].reason 为空")
+                if (src, dst) in active_edge_pairs:
+                    errs.append(f"forbidden_edges[{idx}] 与活跃边冲突 {src}->{dst}")
+
+        ownership = arch.get("state_ownership")
+        if not isinstance(ownership, list) or len(ownership) == 0:
+            errs.append("architecture.state_ownership 为空")
+        else:
+            seen_state_ids: set[str] = set()
+            for idx, st in enumerate(ownership):
+                if not isinstance(st, dict):
+                    errs.append(f"state_ownership[{idx}] 非字典")
+                    continue
+                sid = st.get("id")
+                if not _is_nonempty_str(sid):
+                    errs.append(f"state_ownership[{idx}].id 为空")
+                elif sid in seen_state_ids:
+                    errs.append(f"state_ownership id 重复: {sid}")
+                else:
+                    seen_state_ids.add(sid)
+                slabel = sid or f"state_ownership[{idx}]"
+                kind = st.get("kind")
+                if kind not in _VALID_OWNERSHIP_KINDS:
+                    errs.append(f"{slabel}.kind 非法({kind})")
+                if not _is_nonempty_str(st.get("carrier")):
+                    errs.append(f"{slabel}.carrier 为空")
+                owner = st.get("owner_module")
+                if not _is_nonempty_str(owner) or (module_ids and owner not in module_ids):
+                    errs.append(f"{slabel}.owner_module 非已声明模块({owner})")
+                if st.get("op") not in _VALID_OPS:
+                    errs.append(f"{slabel}.op 非法({st.get('op')})")
+                for field in ("derived_from", "invalidated_by", "rebuilt_by"):
+                    val = st.get(field)
+                    if not _is_nonempty_str(val):
+                        errs.append(f"{slabel}.{field} 为空")
+                    elif kind == "projection" and val.strip() == "-":
+                        errs.append(f"{slabel} projection.{field} 为 '-'")
+
+    if errs:
+        return fail(lines, f"plan:架构增量非法: {'; '.join(errs)} (✗R43)", "plan:架构增量非法")
+    return 0
+
+
+def _check_flow_steps(steps, label: str, require_nonempty: bool, errs: list[str]) -> None:
+    if not isinstance(steps, list):
+        errs.append(f"{label} 非列表")
+        return
+    if require_nonempty and len(steps) == 0:
+        errs.append(f"{label} 为空")
+        return
+    for idx, step in enumerate(steps):
+        if (
+            not isinstance(step, dict)
+            or not _is_nonempty_str(step.get("from"))
+            or not _is_nonempty_str(step.get("to"))
+            or not _is_nonempty_str(step.get("action"))
+        ):
+            errs.append(f"{label}[{idx}] 缺 from/to/action")
+
+
+def _check_core_logic(core_logic, lines: list[str]) -> int:
+    if not isinstance(core_logic, dict):
+        return fail(lines, "plan:核心逻辑建模缺失: core_logic 非字典 (✗R43)", "plan:核心逻辑建模缺失")
+
+    errs: list[str] = []
+    seqs = core_logic.get("sequences")
+    sms = core_logic.get("state_machines")
+    if not isinstance(seqs, list):
+        errs.append("core_logic.sequences 非列表")
+        seqs = []
+    if not isinstance(sms, list):
+        errs.append("core_logic.state_machines 非列表")
+        sms = []
+    if not errs and len(seqs) == 0 and len(sms) == 0:
+        errs.append("sequences 与 state_machines 均为空")
+
+    seen_seq_ids: set[str] = set()
+    for idx, seq in enumerate(seqs):
+        if not isinstance(seq, dict):
+            errs.append(f"sequences[{idx}] 非字典")
+            continue
+        qid = seq.get("id")
+        if not _is_nonempty_str(qid):
+            errs.append(f"sequences[{idx}].id 为空")
+        elif qid in seen_seq_ids:
+            errs.append(f"sequence id 重复: {qid}")
+        else:
+            seen_seq_ids.add(qid)
+        qlabel = qid or f"sequences[{idx}]"
+        if not _is_nonempty_str(seq.get("title")):
+            errs.append(f"{qlabel}.title 为空")
+        if not _is_nonempty_str_list(seq.get("participants")):
+            errs.append(f"{qlabel}.participants 为空")
+        _check_flow_steps(seq.get("shared_prefix"), f"{qlabel}.shared_prefix", False, errs)
+        _check_flow_steps(seq.get("shared_suffix"), f"{qlabel}.shared_suffix", False, errs)
+        fork = seq.get("fork")
+        if not isinstance(fork, dict):
+            errs.append(f"{qlabel}.fork 缺失")
+        else:
+            for key in ("divergence_point", "guard_before", "guard_after", "equivalence"):
+                if not _is_nonempty_str(fork.get(key)):
+                    errs.append(f"{qlabel}.fork.{key} 为空")
+            _check_flow_steps(fork.get("branch_before"), f"{qlabel}.fork.branch_before", True, errs)
+            _check_flow_steps(fork.get("branch_after"), f"{qlabel}.fork.branch_after", True, errs)
+
+    seen_sm_ids: set[str] = set()
+    for idx, sm in enumerate(sms):
+        if not isinstance(sm, dict):
+            errs.append(f"state_machines[{idx}] 非字典")
+            continue
+        smid = sm.get("id")
+        if not _is_nonempty_str(smid):
+            errs.append(f"state_machines[{idx}].id 为空")
+        elif smid in seen_sm_ids:
+            errs.append(f"state_machine id 重复: {smid}")
+        else:
+            seen_sm_ids.add(smid)
+        slabel = smid or f"state_machines[{idx}]"
+        if not _is_nonempty_str(sm.get("title")):
+            errs.append(f"{slabel}.title 为空")
+        states = sm.get("states")
+        if not _is_nonempty_str_list(states):
+            errs.append(f"{slabel}.states 为空")
+            state_set: set[str] = set()
+        else:
+            state_set = {s.strip() for s in states}
+        if not _is_nonempty_str_list(sm.get("invariants")):
+            errs.append(f"{slabel}.invariants 为空")
+        trs = sm.get("transitions")
+        if not isinstance(trs, list) or len(trs) == 0:
+            errs.append(f"{slabel}.transitions 为空")
+        else:
+            seen_tr_ids: set[str] = set()
+            for t_idx, tr in enumerate(trs):
+                if not isinstance(tr, dict):
+                    errs.append(f"{slabel}.transitions[{t_idx}] 非字典")
+                    continue
+                tid = tr.get("id")
+                if not _is_nonempty_str(tid):
+                    errs.append(f"{slabel}.transitions[{t_idx}].id 为空")
+                elif tid in seen_tr_ids:
+                    errs.append(f"{slabel} transition id 重复: {tid}")
+                else:
+                    seen_tr_ids.add(tid)
+                tlabel = f"{slabel}.{tid or f'transitions[{t_idx}]'}"
+                for sfield in ("from_state", "to_state"):
+                    sval = tr.get(sfield)
+                    if not _is_nonempty_str(sval) or (state_set and sval.strip() not in state_set):
+                        errs.append(f"{tlabel}.{sfield} 非已声明状态({sval})")
+                for tfield in ("event", "guard", "action"):
+                    if not _is_nonempty_str(tr.get(tfield)):
+                        errs.append(f"{tlabel}.{tfield} 为空")
+                if tr.get("op") not in _VALID_OPS:
+                    errs.append(f"{tlabel}.op 非法({tr.get('op')})")
+                fp = tr.get("failure_post")
+                if not isinstance(fp, dict):
+                    errs.append(f"{tlabel}.failure_post 缺失")
+                else:
+                    for fp_key in ("disk", "memory", "retry"):
+                        fp_val = fp.get(fp_key)
+                        if not _is_nonempty_str(fp_val) or fp_val.strip() == "-":
+                            errs.append(f"{tlabel}.failure_post.{fp_key} 无效")
+
+    if errs:
+        return fail(lines, f"plan:核心逻辑建模缺失: {'; '.join(errs)} (✗R43)", "plan:核心逻辑建模缺失")
+    return 0
+
+
+def _check_delta_leaf_mapping(plan: dict, all_leaf_ids: set[str], lines: list[str]) -> int:
+    missing: list[str] = []
+
+    def check_leaves(label: str, item, require_nonempty: bool) -> None:
+        if not isinstance(item, dict):
+            return
+        leaves = item.get("leaves")
+        if not isinstance(leaves, list):
+            missing.append(f"{label} 缺 leaves 列表")
+            return
+        if require_nonempty and len(leaves) == 0:
+            missing.append(f"{label} 非 keep 增量缺少承载叶")
+            return
+        for lid in leaves:
+            if not _is_nonempty_str(lid) or (all_leaf_ids and lid not in all_leaf_ids):
+                missing.append(f"{label} 引用未知叶 {lid}")
+
+    for idx, adr in enumerate(plan.get("adrs") or []):
+        aid = adr.get("id") if isinstance(adr, dict) else None
+        check_leaves(f"adrs[{aid or idx}]", adr, True)
+
+    arch = plan.get("architecture")
+    if isinstance(arch, dict):
+        for idx, mod in enumerate(arch.get("modules") or []):
+            if not isinstance(mod, dict):
+                continue
+            mid = mod.get("id") or str(idx)
+            check_leaves(f"module:{mid}", mod, mod.get("op") != "keep")
+            for p_idx, port in enumerate(mod.get("ports") or []):
+                if not isinstance(port, dict):
+                    continue
+                pname = port.get("name") or str(p_idx)
+                check_leaves(f"port:{mid}.{pname}", port, port.get("op") != "keep")
+        for idx, edge in enumerate(arch.get("edges") or []):
+            if not isinstance(edge, dict):
+                continue
+            elabel = f"edge:{edge.get('from', '?')}->{edge.get('to', '?')}[{idx}]"
+            check_leaves(elabel, edge, edge.get("op") != "keep")
+        for idx, st in enumerate(arch.get("state_ownership") or []):
+            if not isinstance(st, dict):
+                continue
+            slabel = f"state:{st.get('id') or idx}"
+            check_leaves(slabel, st, st.get("op") != "keep")
+
+    cl = plan.get("core_logic")
+    if isinstance(cl, dict):
+        for idx, seq in enumerate(cl.get("sequences") or []):
+            if not isinstance(seq, dict):
+                continue
+            check_leaves(f"sequence:{seq.get('id') or idx}", seq, True)
+        for idx, sm in enumerate(cl.get("state_machines") or []):
+            if not isinstance(sm, dict):
+                continue
+            smid = sm.get("id") or str(idx)
+            for t_idx, tr in enumerate(sm.get("transitions") or []):
+                if not isinstance(tr, dict):
+                    continue
+                tid = tr.get("id") or str(t_idx)
+                check_leaves(f"transition:{smid}.{tid}", tr, tr.get("op") != "keep")
+
+    if missing:
+        return fail(lines, f"plan:增量缺叶映射: {'; '.join(missing)} (✗R43)", "plan:增量缺叶映射")
     return 0
 
 
@@ -605,6 +1130,9 @@ def _check_dependencies(plan: dict, domains: list, all_domain_ids: set[str], all
 def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, list[str]]:
     """对计划结构执行规划期静态校验，返回 (rc, verdict_lines)。"""
     lines: list[str] = []
+    if isinstance(plan, dict) and _check_deprecated_v1(plan, lines):
+        return 1, lines
+
     bad = _check_top_level(plan, lines)
     if not isinstance(plan, dict):
         return (1, lines) if bad else (0, lines)
@@ -630,6 +1158,11 @@ def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, lis
 
     if isinstance(domains, list) and len(domains) > 0:
         bad += _check_dependencies(plan, domains, all_domain_ids, all_leaf_ids, lines)
+
+    bad += _check_adrs_and_architecture(plan.get("adrs"), plan.get("architecture"), lines)
+    bad += _check_core_logic(plan.get("core_logic"), lines)
+    if isinstance(domains, list) and len(domains) > 0:
+        bad += _check_delta_leaf_mapping(plan, all_leaf_ids, lines)
 
     if bad:
         return 1, lines

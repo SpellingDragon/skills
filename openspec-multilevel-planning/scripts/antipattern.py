@@ -45,6 +45,10 @@ BUILTIN_RULE_TO_R = {
     "plan:三锚不一致": "R29",
     "plan:依赖成环": "R02",
     "plan:依赖目标缺失": "R02",
+    "plan:废弃字段残留": "R43",
+    "plan:架构增量非法": "R43",
+    "plan:核心逻辑建模缺失": "R43",
+    "plan:增量缺叶映射": "R43",
     "compile:派生文件被手改": "R36",
     "comments:约束注释未登记": "R37",
     "comments:范围文件缺失": "R37",
@@ -60,6 +64,10 @@ BUILTIN_RULE_TO_R = {
     "osmp:触犯禁止依赖边": "R02",
     "osmp:篡改锁定症状锚": "R38",
     "osmp:就绪面死锁": "R02",
+    "osmp:审阅焦点未确认": "R42",
+    "osmp:删除边残留依赖": "R43",
+    "osmp:未声明跨模块暗边": "R43",
+    "osmp:端口符号未兑现": "R43",
     "verify:完成报告缺失": "R39",
     "verify:完成报告哈希不符": "R41",
     "verify:完成报告缺本变更": "R39",
@@ -243,8 +251,9 @@ def diagnose_lines(raw_lines, registry_path=None):
         playbook = entry["playbook"] if entry else "由独立审者按对应反模式条款定位并补齐验证凭据"
         loc_match = LOC_RE.search(msg)
         location = loc_match.group(1) if loc_match else msg
+        head_line = f"[✗{r_id} | {rule_id}] {msg}" + (f" [{rule_id}]" if rule_id != "-" else "")
         out.extend([
-            f"[✗{r_id} | {rule_id}] {msg}",
+            head_line,
             f"  实证(Location): {location}",
             f"  机理(Mechanism): {mechanism}",
             f"  处置(Playbook): {playbook}",

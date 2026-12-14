@@ -1,0 +1,68 @@
+test_d1_ir_models_arch_ownership_and_core_logic_deltas_and_rejects_v1 (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d1_ir_models_arch_ownership_and_core_logic_deltas_and_rejects_v1) ... FAIL
+test_d2_html_progressive_disclosure_and_unified_diff_rendering (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d2_html_progressive_disclosure_and_unified_diff_rendering) ... FAIL
+test_d3_active_design_review_checkpoints_gate_osmp_sign (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d3_active_design_review_checkpoints_gate_osmp_sign) ... FAIL
+test_d4_compile_and_ast_refinement_fence_prevent_arch_drift (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d4_compile_and_ast_refinement_fence_prevent_arch_drift) ... FAIL
+test_d5_r43_checkcov_and_self_bootstrap_closure (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d5_r43_checkcov_and_self_bootstrap_closure) ... FAIL
+
+======================================================================
+FAIL: test_d1_ir_models_arch_ownership_and_core_logic_deltas_and_rejects_v1 (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d1_ir_models_arch_ownership_and_core_logic_deltas_and_rejects_v1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_arch_logic_delta_direct.py", line 389, in test_d1_ir_models_arch_ownership_and_core_logic_deltas_and_rejects_v1
+    self.assertEqual(rc, 0, "\n".join(lines))
+AssertionError: 1 != 0 : FAIL plan:顶层必填段缺失或为空: dataflow [plan:顶层缺段]
+
+======================================================================
+FAIL: test_d2_html_progressive_disclosure_and_unified_diff_rendering (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d2_html_progressive_disclosure_and_unified_diff_rendering)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_arch_logic_delta_direct.py", line 458, in test_d2_html_progressive_disclosure_and_unified_diff_rendering
+    rc, lines, html_out = logical_view.render_html(str(change_dir))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/scripts/logical_view.py", line 322, in render_html
+    before_steps = "".join(f"<li class='flow-before'>{_esc(s)}</li>" for s in plan["dataflow"].get("before", []))
+                                                                              ~~~~^^^^^^^^^^^^
+KeyError: 'dataflow'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_arch_logic_delta_direct.py", line 460, in test_d2_html_progressive_disclosure_and_unified_diff_rendering
+    self.fail(f"logical_view.render_html 仍硬编码访问已废弃 v1 字段: {exc}")
+AssertionError: logical_view.render_html 仍硬编码访问已废弃 v1 字段: 'dataflow'
+
+======================================================================
+FAIL: test_d3_active_design_review_checkpoints_gate_osmp_sign (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d3_active_design_review_checkpoints_gate_osmp_sign)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_arch_logic_delta_direct.py", line 499, in test_d3_active_design_review_checkpoints_gate_osmp_sign
+    self.assertEqual(rc, 0, step_out + "\n" + "\n".join(lines))
+AssertionError: 1 != 0 : STATE: S2_PLAN_BLOCKED
+NEXT_TASK_TYPE: OMEGA_PLAN_REPAIR
+EXECUTOR_ROLE: OMEGA
+OMEGA_GUIDANCE: 主代理履行 Ω 规划职责：按诊断处方建立或修复 plan.json 契约真源（广域代码探查可分派只读子代理），完成后重跑 osmp step。
+DIAGNOSIS:
+FAIL plan:顶层必填段缺失或为空: dataflow [plan:顶层缺段]
+
+FAIL plan:顶层必填段缺失或为空: dataflow [plan:顶层缺段]
+
+======================================================================
+FAIL: test_d4_compile_and_ast_refinement_fence_prevent_arch_drift (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d4_compile_and_ast_refinement_fence_prevent_arch_drift)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_arch_logic_delta_direct.py", line 549, in test_d4_compile_and_ast_refinement_fence_prevent_arch_drift
+    self.assertEqual(rc_comp, 0, "\n".join(comp_lines))
+AssertionError: 1 != 0 : FAIL plan:顶层必填段缺失或为空: dataflow [plan:顶层缺段]
+
+======================================================================
+FAIL: test_d5_r43_checkcov_and_self_bootstrap_closure (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d5_r43_checkcov_and_self_bootstrap_closure)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pengweiye/Documents/codes/skills/openspec-multilevel-planning/tests/test_arch_logic_delta_direct.py", line 735, in test_d5_r43_checkcov_and_self_bootstrap_closure
+    self.assertEqual(len(list((ROOT / "references" / "anti-patterns").glob("R42-*.md"))), 1, "缺少 R42 档案")
+AssertionError: 0 != 1 : 缺少 R42 档案
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.378s
+
+FAILED (failures=5)

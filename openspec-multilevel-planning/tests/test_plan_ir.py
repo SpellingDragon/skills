@@ -15,162 +15,11 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import plan_ir  # noqa: E402
+from tests.test_osmp_direct import sample_plan_dict  # noqa: E402
 
 
 def _valid_plan():
-    return {
-        "change": "demo-flow",
-        "why": "消除双引擎状态分裂并通过单按钮步进验证",
-        "symptom": {
-            "user_quotes": [
-                {"id": "S1", "quote": "重启后读取已提交原文返回缺失错误"},
-                {"id": "S2", "quote": "并行子任务共享入口文件发生互踩且违例无处方"},
-            ],
-            "anchor_test": {
-                "command": "python3 -m unittest tests.test_demo_symptom.TestDemoSymptom.test_reload_keeps_blob -v",
-                "test_cases": ["test_reload_keeps_blob"],
-                "red_log": "acceptance/red/demo-day1.log",
-            },
-            "must_answer_no": {
-                "question": "若全叶全绿归档，是否仍可能保留第二引擎兜底双查或静默篡改契约？",
-                "answer": "不会——架构禁止边封禁具体引擎导入，且签字快照锁拦截一切契约篡改。",
-            },
-        },
-        "architecture": {
-            "modules": [
-                {"id": "port", "path_prefix": "pkg/port.py", "role": "共享存储接口契约"},
-                {"id": "blob", "path_prefix": "pkg/blob.py", "role": "原文读写投影"},
-                {"id": "engine_kv", "path_prefix": "pkg/engine_kv.py", "role": "底层具体存储实现"},
-            ],
-            "allow_edges": [
-                {"from": "blob", "to": "port", "reason": "通过抽象存储端口读写原文"},
-            ],
-            "forbidden_edges": [
-                {"from": "blob", "to": "engine_kv", "reason": "禁止 blob 私自导入并实例化第二引擎"},
-            ],
-        },
-        "dataflow": {
-            "before": ["Write -> Engine#1", "Reload -> blob 新建空 Engine#2 -> Read 报缺失"],
-            "after": ["Open -> 唯一 SharedPort -> 同时注入读写投影 -> Reload 后一致读回"],
-        },
-        "contracts": [
-            {
-                "id": "C1",
-                "kind": "MUST",
-                "capability": "gates",
-                "domain": "01-core",
-                "title": "共享端口重启一致读回",
-                "when": "通过共享端口写入原文并重开实例",
-                "then": "Read 完整返回已提交原文且拒绝空端口",
-                "witness": "test",
-                "leaf": "01-core#01.1",
-                "test": "test_port_roundtrip",
-                "command": "python3 -m unittest tests.test_port.TestPort.test_port_roundtrip tests.test_port.TestPort.test_port_rejects_nil -v",
-                "red_log": "acceptance/red/C1.log",
-                "mutation": "acceptance/mutations/C1.diff",
-                "require": "-",
-                "forbid": "-",
-            },
-            {
-                "id": "C2",
-                "kind": "MUST",
-                "capability": "gates",
-                "domain": "02-guard",
-                "title": "独立指标采集不越界",
-                "when": "记录读取计数并遇到负数输入",
-                "then": "正常累加计数且负数输入抛 ValueError",
-                "witness": "test",
-                "leaf": "02-guard#02.1",
-                "test": "test_metrics_count",
-                "command": "python3 -m unittest tests.test_metrics.TestMetrics.test_metrics_count tests.test_metrics.TestMetrics.test_metrics_rejects_negative -v",
-                "red_log": "acceptance/red/C2.log",
-                "mutation": "acceptance/mutations/C2.diff",
-                "require": "-",
-                "forbid": "-",
-            },
-        ],
-        "domains": [
-            {
-                "id": "01-core",
-                "milestone": "M1: 统一共享端口与原文投影装配",
-                "responsibility": "导出共享存储端口并消除 blob 独立引擎",
-                "depends_on": [],
-                "interface": "pkg.port.SharedPort / pkg.blob.BlobView",
-                "forbidden": "禁止在 pkg/blob.py 导入 pkg.engine_kv",
-                "capability": "gates",
-                "design_notes": "01.1 与 01.2 均修改 pkg/port.py。",
-                "leaves": [
-                    {
-                        "id": "01.1",
-                        "goal": "实现共享存储端口读写与空缓冲拒绝",
-                        "symptom_ids": ["S1"],
-                        "depends_on": [],
-                        "touches": ["pkg/port.py", "tests/test_port.py"],
-                        "verify": "python3 -m unittest tests.test_port.TestPort.test_port_roundtrip tests.test_port.TestPort.test_port_rejects_nil -v",
-                        "anchors": {
-                            "pos": ["test_port_roundtrip"],
-                            "neg": ["test_port_rejects_nil"],
-                            "consumer": "pkg/blob.py#BlobView",
-                        },
-                    },
-                    {
-                        "id": "01.2",
-                        "goal": "改造 BlobView 复用共享端口并修复重启直译测试",
-                        "symptom_ids": ["S1", "S2"],
-                        "depends_on": [],
-                        "touches": ["pkg/port.py", "pkg/blob.py", "tests/test_blob.py"],
-                        "verify": "python3 -m unittest tests.test_blob.TestBlob.test_blob_uses_shared_port tests.test_blob.TestBlob.test_blob_missing_key -v",
-                        "anchors": {
-                            "pos": ["test_blob_uses_shared_port"],
-                            "neg": ["test_blob_missing_key"],
-                            "consumer": "pkg/blob.py#BlobView",
-                        },
-                    },
-                ],
-            },
-            {
-                "id": "02-guard",
-                "milestone": "M2: 独立读取指标与汇总核验",
-                "responsibility": "与 01 域零相交的读取指标统计与最终集成",
-                "depends_on": [],
-                "interface": "pkg.metrics.Counter",
-                "forbidden": "禁止触碰 pkg/blob.py",
-                "capability": "gates",
-                "design_notes": "02.2 依赖 01.2 与 02.1。",
-                "leaves": [
-                    {
-                        "id": "02.1",
-                        "goal": "实现独立读取计数器与负数拒绝",
-                        "symptom_ids": ["S2"],
-                        "depends_on": [],
-                        "touches": ["pkg/metrics.py", "tests/test_metrics.py"],
-                        "verify": "python3 -m unittest tests.test_metrics.TestMetrics.test_metrics_count tests.test_metrics.TestMetrics.test_metrics_rejects_negative -v",
-                        "anchors": {
-                            "pos": ["test_metrics_count"],
-                            "neg": ["test_metrics_rejects_negative"],
-                            "consumer": "pkg/metrics.py#Counter",
-                        },
-                    },
-                    {
-                        "id": "02.2",
-                        "goal": "打通重启恢复集成入口并补齐计数钩子",
-                        "symptom_ids": ["S1"],
-                        "depends_on": ["01-core#01.2", "02-guard#02.1"],
-                        "touches": ["pkg/app.py", "tests/test_app.py"],
-                        "verify": "python3 -m unittest tests.test_app.TestApp.test_app_reload_ok tests.test_app.TestApp.test_app_empty_id_error -v",
-                        "anchors": {
-                            "pos": ["test_app_reload_ok"],
-                            "neg": ["test_app_empty_id_error"],
-                            "consumer": "pkg/app.py#open_app",
-                        },
-                    },
-                ],
-            },
-        ],
-        "f_gates": {
-            "allowed_roots": ["openspec", "pkg", "tests"],
-        },
-    }
+    return copy.deepcopy(sample_plan_dict())
 
 
 def _strip_optional_defaults(plan_dict):
@@ -417,6 +266,103 @@ class TestPlanIR(unittest.TestCase):
         self.assertIn("[plan:依赖成环]", "\n".join(lines))
         self.assertIn("01-core#01.2", "\n".join(lines))
         self.assertIn("02-guard#02.2", "\n".join(lines))
+
+    def test_validates_v2_arch_ownership_core_logic_and_derives_checkpoints(self):
+        plan = _valid_plan()
+        rc, lines = plan_ir.validate_plan(plan)
+        self.assertEqual(rc, 0, "\n".join(lines))
+        checkpoints = plan_ir.derive_review_checkpoints(plan)
+        self.assertGreaterEqual(len(checkpoints), 5)
+        cats = {cp["category"] for cp in checkpoints}
+        self.assertTrue({"adr", "state_ownership", "breaking_port", "sequence_fork", "state_machine"}.issubset(cats), cats)
+        ack = plan_ir.review_ack_digest(plan)
+        self.assertRegex(ack, r"^[0-9a-f]{8,64}$")
+
+        # v2 核心段变更必联动 semantic_hash 与 review_ack_digest
+        mutated = copy.deepcopy(plan)
+        mutated["adrs"][0]["decision"] = "修改后的决策"
+        self.assertNotEqual(plan_ir.semantic_hash(mutated), plan_ir.semantic_hash(plan))
+        self.assertNotEqual(plan_ir.review_ack_digest(mutated), ack)
+
+    def test_rejects_deprecated_v1_dataflow_or_allow_edges(self):
+        with self.subTest("top_dataflow"):
+            bad = _valid_plan()
+            bad["dataflow"] = {"before": ["old"], "after": ["new"]}
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:废弃字段残留]", "\n".join(lines))
+        with self.subTest("allow_edges"):
+            bad = _valid_plan()
+            bad["architecture"]["allow_edges"] = [{"from": "blob", "to": "port", "reason": "v1"}]
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:废弃字段残留]", "\n".join(lines))
+
+    def test_rejects_invalid_architecture_delta(self):
+        with self.subTest("missing_rejected_alternatives"):
+            bad = _valid_plan()
+            bad["adrs"][0]["rejected_alternatives"] = []
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:架构增量非法]", "\n".join(lines))
+        with self.subTest("projection_missing_invalidated_by"):
+            bad = _valid_plan()
+            bad["architecture"]["state_ownership"][1]["invalidated_by"] = "-"
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:架构增量非法]", "\n".join(lines))
+        with self.subTest("forbidden_conflicts_active_edge"):
+            bad = _valid_plan()
+            bad["architecture"]["forbidden_edges"].append({"from": "blob", "to": "port", "reason": "冲突"})
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:架构增量非法]", "\n".join(lines))
+        with self.subTest("empty_port_symbols"):
+            bad = _valid_plan()
+            bad["architecture"]["modules"][0]["ports"][0]["symbols"] = []
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:架构增量非法]", "\n".join(lines))
+
+    def test_rejects_missing_core_logic_formal_model(self):
+        with self.subTest("empty_both"):
+            bad = _valid_plan()
+            bad["core_logic"] = {"sequences": [], "state_machines": []}
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:核心逻辑建模缺失]", "\n".join(lines))
+        with self.subTest("missing_failure_post_retry"):
+            bad = _valid_plan()
+            bad["core_logic"]["state_machines"][0]["transitions"][0]["failure_post"]["retry"] = "-"
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:核心逻辑建模缺失]", "\n".join(lines))
+        with self.subTest("empty_fork_branch"):
+            bad = _valid_plan()
+            bad["core_logic"]["sequences"][0]["fork"]["branch_after"] = []
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:核心逻辑建模缺失]", "\n".join(lines))
+
+    def test_rejects_delta_without_leaf_refinement_mapping(self):
+        with self.subTest("unmapped_edge"):
+            bad = _valid_plan()
+            bad["architecture"]["edges"][0]["leaves"] = []
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:增量缺叶映射]", "\n".join(lines))
+        with self.subTest("unmapped_transition"):
+            bad = _valid_plan()
+            bad["core_logic"]["state_machines"][0]["transitions"][0]["leaves"] = []
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:增量缺叶映射]", "\n".join(lines))
+        with self.subTest("unknown_leaf_in_adr"):
+            bad = _valid_plan()
+            bad["adrs"][0]["leaves"] = ["01-core#99.9"]
+            rc, lines = plan_ir.validate_plan(bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("[plan:增量缺叶映射]", "\n".join(lines))
 
 
 if __name__ == "__main__":

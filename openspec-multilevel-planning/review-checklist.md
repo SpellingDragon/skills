@@ -1,6 +1,6 @@
 # S5 自审 ≔ ⚙review 先行 ; 人审表（符号见 [SKILL.md §〇](SKILL.md)）
 
-⚙：`scripts/validate.sh review <top-dir>`、`scripts/validate.sh witness <top-dir>`、`scripts/validate.sh comments <top-dir>` exit 0（`plan.json` 变更先过 `validate.sh osmp compile <top-dir>` 静态拦截孤儿叶/测试消费者锚/症状锚含 mock/依赖成环并渲染 `LOGICAL_PLAN.html`；结构面零人工，⊘ 以目测替代；⚙ 已拦项不入下表，表=纯语义人审）；∀产品域另跑 `scripts/validate.sh closure <domain-dir>` exit 0。
+⚙：`scripts/validate.sh review <top-dir>`、`scripts/validate.sh witness <top-dir>`、`scripts/validate.sh comments <top-dir>` exit 0（纯 `v2` `plan.json` 变更先过 `validate.sh osmp compile <top-dir>` 静态拦截 `v1` 废弃字段 `dataflow`/`allow_edges`、无承载叶的非 `keep` 架构/状态主权/双核心逻辑增量〔`✗R43`〕、孤儿叶/测试消费者锚/症状锚含 mock/依赖成环，并按 C4 渐进披露渲染 `LOGICAL_PLAN.html` 四视图〔ADR 与主动审阅焦点卡、同构叠加架构与状态主权 Diff、核心逻辑对齐分叉与状态转移异常三态 Diff、合单排期 DAG〕；结构面零人工，⊘ 以目测替代；⚙ 已拦项不入下表，表=纯语义人审）；∀产品域另跑 `scripts/validate.sh closure <domain-dir>` exit 0。
 □ 修复纪律 ≔ 发现→即修（文档级<5min）→ ⚙复跑 → 交付列「已修（A 结构∨B 粒度）+残余不修项附理由」→ 补项标源（【P1 回写】）→ R 回写先 ⚙r-ids（接续 max，⊘ 重排）
 □ 断言面扫描 ≔ 收集约束注释+结构清单，逐项过反事实/溯源/对齐；⊘ 穷举错误类别。
 
@@ -21,7 +21,7 @@
 □c13 生命周期 ≔ ∀产品叶过三问{谁在生产调用？失败后磁盘/内存/重试分别是什么？重开与后续写是否一致？} ∧ post_* 写失败后磁盘、内存/资源、重试/重开不变量 ∧ recovery 与后续写一致；条件充分性归 S5/M''/独立审计，机器只判非空
 □c14 派生结构 ≔ `closure.derived`（可空）每项在 `acceptance/derived.tsv` 登记{structure, authority, invalidated_by, rebuilt_by, evidence_file} ∧ authority 唯一 ∧ invalidate/rebuild 入口在 evidence_file 真实声明 ∧ authority 是唯一真源，派生只可重建 ⊘ 第二真相
 □c15 断言面闭合 ✗R36–R38 ≔ ∀design/spec 的 MUST/MUST NOT → ∃可复跑断言（改承诺即红）∨ 显式不可测裁决 ∧ `claims.tsv` 具备 `witness` 三分类（`test/detector/unjudged`，机判：`validate.sh witness <dir>`）∧ `acceptance/comment-scope.txt` 覆盖范围内的源码约束性注释均在 `constraint-comments.tsv` 登记 `check:` 或 `unjudged:` 见证（机判：`validate.sh comments <dir>`）∧ 关键术语有可判定定义（含反例）∧ 实现注释与 spec 无矛盾；清单未覆盖的 MUST = 缺锚（机判：`validate.sh claims <dir> s5|f`；人审只剩术语定义与不可测裁决）
-□c16 独立验证已派发 ✗R39/R41 ≔ 规划启动前人类已审阅 `LOGICAL_PLAN.html` 四视图并通过 `osmp sign` 锁定语义哈希 ∧ 触发点（**规划收口提前派发**/波次收尾/修复批次后/归档前；语义由子代理替代人）必有 round-N 报告 ∧ verifier 独立≠实施者、无历史输入 ∧ 派发令含契约源+机判命令+隔离复现+只读+审核包络 ∧ blocker 逐条挂不变量与生产入口最小反例、同根因变体合并 ∧ 包络外项入 observations ∧ 末轮 frontier 空+收敛依据+逐项证据+完成期反模式命中报告 `acceptance/anti-patterns.tsv` SHA-256 绑定 ∧ ⚙claims 与子代理报告齐备才进 F（机判：`validate.sh verify <dir> f`；仅汇报不入档=未派发）
+□c16 独立验证已派发 ✗R39/R41/R42/R43 ≔ 规划启动前 `S5` 人类已在 `LOGICAL_PLAN.html` 按 C4 渐进披露四视图（ADR 与主动审阅焦点卡、同构叠加架构与状态主权 Diff、核心逻辑对齐分叉与状态转移异常三态 Diff、合单排期 DAG）逐项勾选解锁 `--ack` 并执行 `osmp sign <change-dir> --sha256 <hex> --ack <hex>` 双凭证锁定 `semantic_sha256` 与 `ack_digest`（防橡皮图章盲签 `✗R42`），同时核验非 `keep` 架构/逻辑增量的叶级精化映射闭合（`✗R43`） ∧ 触发点（**规划收口提前派发**/波次收尾/修复批次后/归档前；语义由子代理替代人）必有 round-N 报告 ∧ verifier 独立≠实施者、无历史输入 ∧ 派发令含契约源+机判命令+隔离复现+只读+审核包络 ∧ blocker 逐条挂不变量与生产入口最小反例、同根因变体合并 ∧ 包络外项入 observations ∧ 末轮 frontier 空+收敛依据+逐项证据+完成期反模式命中报告 `acceptance/anti-patterns.tsv` SHA-256 绑定 ∧ ⚙claims 与子代理报告齐备才进 F（机判：`validate.sh verify <dir> f`；仅汇报不入档=未派发）
 □c17 真机证据新鲜度 ✗R40 ≔ 设备验收前 manifest 含 source/artifact/installed 的 SHA-256 ∧ `validate.sh runtime-evidence <manifest.tsv>` exit 0 ∧ artifact=installed ∧ artifact mtime≥全部 source；持久化状态另用新路径/新身份隔离旧索引；缺一项即证据作废
 
 ## 二 现实对齐 r1–r4（优先级 > 全部工程锚）

@@ -1,0 +1,12 @@
+--- a/scripts/osmp.py
++++ b/scripts/osmp.py
+@@ -712,8 +712,7 @@
+     modules = {m["id"]: m for m in modules_list}
+     edges = [e for e in arch.get("edges", []) if isinstance(e, dict)]
+     forbidden = [e for e in arch.get("forbidden_edges", []) if isinstance(e, dict)]
+-    proven_set = set(candidate_proven or ())
+-    bad = 0
++    return 0
+ 
+     for edge in edges:
+         if edge.get("op") != "remove":

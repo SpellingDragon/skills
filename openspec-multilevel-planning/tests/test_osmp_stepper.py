@@ -36,9 +36,11 @@ class TestOsmpStepper(unittest.TestCase):
             self.assertEqual(p0.returncode, 0, p0.stdout + p0.stderr)
             self.assertIn("HUMAN_CHECKPOINT", p0.stdout)
 
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
             ps = subprocess.run(
-                [sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha],
+                [sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha, "--ack", ack],
                 cwd=repo, env=env, capture_output=True, text=True,
             )
             self.assertEqual(ps.returncode, 0, ps.stdout + ps.stderr)
@@ -66,8 +68,10 @@ class TestOsmpStepper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, env = setup_demo_repo(tmp)
             subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, check=True)
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-            subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha], cwd=repo, env=env, check=True)
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha, "--ack", ack], cwd=repo, env=env, check=True)
 
             s1 = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True)
             s2 = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True)
@@ -97,8 +101,10 @@ class TestOsmpStepper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, env = setup_demo_repo(tmp)
             osmp.cmd_step(str(change), repo_root=str(repo))
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-            self.assertEqual(osmp.cmd_sign(str(change), sha, repo_root=str(repo))[0], 0)
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            self.assertEqual(osmp.cmd_sign(str(change), sha, given_ack=ack, repo_root=str(repo))[0], 0)
 
             plan = json.loads((change / "plan.json").read_text(encoding="utf-8"))
             plan["contracts"][0]["then"] = "被私自篡改的承诺"
@@ -109,13 +115,42 @@ class TestOsmpStepper(unittest.TestCase):
 
     def test_sign_rejects_hash_mismatch(self):
         osmp = load_osmp()
+        import plan_ir
         from tests.test_osmp_direct import setup_demo_repo
 
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, _ = setup_demo_repo(tmp)
-            rc, lines = osmp.cmd_sign(str(change), "0" * 64, repo_root=str(repo))
+            ack = plan_ir.review_ack_digest(plan_ir.load_plan(str(change)))
+            rc, lines = osmp.cmd_sign(str(change), "0" * 64, given_ack=ack, repo_root=str(repo))
             self.assertNotEqual(rc, 0, "\n".join(lines))
             self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:签字哈希不符]") for ln in lines), lines)
+
+    def test_sign_enforces_active_review_ack_and_rejects_blind_sign(self):
+        osmp = load_osmp()
+        import plan_ir
+        from tests.test_osmp_direct import setup_demo_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, env = setup_demo_repo(tmp)
+            rc_s, _, step_out = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertEqual(rc_s, 0, step_out)
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            self.assertNotIn(f"--ack {ack}", step_out)
+
+            rc_none, lines_none = osmp.cmd_sign(str(change), sha, given_ack=None, repo_root=str(repo))
+            self.assertNotEqual(rc_none, 0)
+            self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:审阅焦点未确认]") for ln in lines_none), lines_none)
+            self.assertFalse((change / ".osmp" / "plan.lock.json").exists())
+
+            cli_bad = subprocess.run(
+                [sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha, "--ack", "deadbeef"],
+                cwd=repo, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(cli_bad.returncode, 0)
+            self.assertIn("[osmp:审阅焦点未确认]", cli_bad.stdout + cli_bad.stderr)
+            self.assertIn("R42", cli_bad.stdout + cli_bad.stderr)
 
     def test_sign_rejects_already_green_day1_anchor_without_red_log(self):
         osmp = load_osmp()
@@ -124,14 +159,16 @@ class TestOsmpStepper(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, _ = setup_demo_repo(tmp)
-            # 把首日症状测试改成直接通过且无首日红日志，签字必须拦截（防 R33 假红锚）
+            # 把首日症状测试改成直接通过且无首日红日志，验证签字拦截（防 R33 假红锚）
             (repo / "tests" / "test_demo_symptom.py").write_text(
                 "import unittest\nclass TestDemoSymptom(unittest.TestCase):\n"
                 "    def test_reload_keeps_blob(self):\n        self.assertTrue(True)\n",
                 encoding="utf-8",
             )
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-            rc, lines = osmp.cmd_sign(str(change), sha, repo_root=str(repo))
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            rc, lines = osmp.cmd_sign(str(change), sha, given_ack=ack, repo_root=str(repo))
             self.assertNotEqual(rc, 0, "\n".join(lines))
             self.assertTrue(any(ln.startswith("FAIL ") and ln.endswith("[osmp:首日锚未红]") for ln in lines), lines)
 
@@ -143,8 +180,10 @@ class TestOsmpStepper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, _ = setup_demo_repo(tmp)
             osmp.cmd_step(str(change), repo_root=str(repo))
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-            self.assertEqual(osmp.cmd_sign(str(change), sha, repo_root=str(repo))[0], 0)
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            self.assertEqual(osmp.cmd_sign(str(change), sha, given_ack=ack, repo_root=str(repo))[0], 0)
             (change / "acceptance" / "red" / "demo-day1.log").unlink()
             rc, lines, _ = osmp.cmd_step(str(change), repo_root=str(repo))
             self.assertNotEqual(rc, 0, "\n".join(lines))
@@ -168,8 +207,10 @@ class TestOsmpStepper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, env = setup_demo_repo(tmp)
             subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, check=True)
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-            subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha], cwd=repo, env=env, check=True)
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha, "--ack", ack], cwd=repo, env=env, check=True)
 
             s_w1 = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True, check=True)
             wos = re.findall(r"WORK_ORDER:\s*(WO-[A-Za-z0-9_-]+)", s_w1.stdout)
@@ -307,8 +348,10 @@ class TestOsmpStepper(unittest.TestCase):
             self.assertIn("NEXT_TASK_TYPE: HUMAN_SIGN_CHECKPOINT", out_unsigned)
             self.assertIn("EXECUTOR_ROLE: HUMAN_VIA_OMEGA", out_unsigned)
 
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-            self.assertEqual(osmp.cmd_sign(str(change), sha, repo_root=str(repo))[0], 0)
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            self.assertEqual(osmp.cmd_sign(str(change), sha, given_ack=ack, repo_root=str(repo))[0], 0)
 
             rc_exec, _, out_exec = osmp.cmd_step(str(change), repo_root=str(repo))
             self.assertEqual(rc_exec, 0)

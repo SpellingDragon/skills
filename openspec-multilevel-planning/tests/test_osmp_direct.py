@@ -60,22 +60,242 @@ def sample_plan_dict():
                 "answer": "不会——架构禁止边封禁具体引擎导入，且签字快照锁拦截一切契约篡改。",
             },
         },
+        "adrs": [
+            {
+                "id": "ADR-1",
+                "title": "采用 SharedPort 作为单一权威状态源并隔离遗留引擎",
+                "decision": "新增 SharedPort 权威端口，移除 blob 对 legacy_kv 边并禁止导入 engine_kv。",
+                "rejected_alternatives": [
+                    {
+                        "option": "在 BlobView 中继续保留局部字典兜底",
+                        "reason": "局部字典导致双状态源分裂，无法一致读取。",
+                    }
+                ],
+                "tradeoff": "W1 合并 01.1 与 01.2 原子完成端口与视图迁移。",
+                "high_risk": True,
+                "leaves": ["01-core#01.1", "01-core#01.2"],
+            }
+        ],
         "architecture": {
+            "strict_edges": True,
             "modules": [
-                {"id": "port", "path_prefix": "pkg/port.py", "role": "共享存储接口契约"},
-                {"id": "blob", "path_prefix": "pkg/blob.py", "role": "原文读写投影"},
-                {"id": "engine_kv", "path_prefix": "pkg/engine_kv.py", "role": "底层具体存储实现"},
+                {
+                    "id": "port",
+                    "path_prefix": "pkg/port.py",
+                    "role": "共享存储接口契约",
+                    "op": "add",
+                    "leaves": ["01-core#01.1"],
+                    "ports": [
+                        {
+                            "name": "shared_storage_port",
+                            "signature": "SharedPort.put(k, v) / SharedPort.get(k)",
+                            "symbols": ["SharedPort"],
+                            "op": "add",
+                            "breaking": True,
+                            "leaves": ["01-core#01.1"],
+                        }
+                    ],
+                },
+                {
+                    "id": "blob",
+                    "path_prefix": "pkg/blob.py",
+                    "role": "原文读写投影",
+                    "op": "modify",
+                    "leaves": ["01-core#01.2"],
+                    "ports": [
+                        {
+                            "name": "blob_view_api",
+                            "signature": "BlobView(port).write(k, v) / read(k)",
+                            "symbols": ["BlobView"],
+                            "op": "modify",
+                            "breaking": False,
+                            "leaves": ["01-core#01.2"],
+                        }
+                    ],
+                },
+                {
+                    "id": "engine_kv",
+                    "path_prefix": "pkg/engine_kv.py",
+                    "role": "底层具体存储实现",
+                    "op": "keep",
+                    "leaves": [],
+                    "ports": [
+                        {
+                            "name": "raw_kv_port",
+                            "signature": "RawKV()",
+                            "symbols": ["RawKV"],
+                            "op": "keep",
+                            "breaking": False,
+                            "leaves": [],
+                        }
+                    ],
+                },
+                {
+                    "id": "legacy_kv",
+                    "path_prefix": "pkg/legacy_kv.py",
+                    "role": "历史直连键值实现",
+                    "op": "keep",
+                    "leaves": [],
+                    "ports": [
+                        {
+                            "name": "legacy_kv_port",
+                            "signature": "LegacyKV()",
+                            "symbols": ["LegacyKV"],
+                            "op": "keep",
+                            "breaking": False,
+                            "leaves": [],
+                        }
+                    ],
+                },
+                {
+                    "id": "metrics",
+                    "path_prefix": "pkg/metrics.py",
+                    "role": "独立读取计数器模块",
+                    "op": "modify",
+                    "leaves": ["02-guard#02.1"],
+                    "ports": [
+                        {
+                            "name": "counter_api",
+                            "signature": "Counter.add(n: int) -> int",
+                            "symbols": ["Counter"],
+                            "op": "modify",
+                            "breaking": False,
+                            "leaves": ["02-guard#02.1"],
+                        }
+                    ],
+                },
+                {
+                    "id": "app",
+                    "path_prefix": "pkg/app.py",
+                    "role": "集成入口装配模块",
+                    "op": "modify",
+                    "leaves": ["02-guard#02.2"],
+                    "ports": [
+                        {
+                            "name": "app_entry",
+                            "signature": "open_app(port=None) -> BlobView",
+                            "symbols": ["open_app"],
+                            "op": "modify",
+                            "breaking": False,
+                            "leaves": ["02-guard#02.2"],
+                        }
+                    ],
+                },
             ],
-            "allow_edges": [
-                {"from": "blob", "to": "port", "reason": "通过抽象存储端口读写原文"},
+            "edges": [
+                {
+                    "from": "blob",
+                    "to": "port",
+                    "contract": "shared_storage_port",
+                    "op": "add",
+                    "reason": "通过抽象存储端口读写原文",
+                    "leaves": ["01-core#01.2"],
+                },
+                {
+                    "from": "blob",
+                    "to": "legacy_kv",
+                    "contract": "legacy_kv_port",
+                    "op": "remove",
+                    "reason": "移除 blob 对 legacy_kv 的历史直连依赖",
+                    "leaves": ["01-core#01.2"],
+                },
+                {
+                    "from": "app",
+                    "to": "port",
+                    "contract": "shared_storage_port",
+                    "op": "keep",
+                    "reason": "装配层注入 SharedPort",
+                    "leaves": [],
+                },
+                {
+                    "from": "app",
+                    "to": "blob",
+                    "contract": "blob_view_api",
+                    "op": "keep",
+                    "reason": "装配层构造 BlobView",
+                    "leaves": [],
+                },
             ],
             "forbidden_edges": [
                 {"from": "blob", "to": "engine_kv", "reason": "禁止 blob 私自导入并实例化第二引擎"},
             ],
+            "state_ownership": [
+                {
+                    "id": "shared_kv_state",
+                    "kind": "authority",
+                    "carrier": "SharedPort.data",
+                    "owner_module": "port",
+                    "derived_from": "-",
+                    "invalidated_by": "-",
+                    "rebuilt_by": "-",
+                    "op": "add",
+                    "leaves": ["01-core#01.1"],
+                },
+                {
+                    "id": "blob_read_view",
+                    "kind": "projection",
+                    "carrier": "BlobView",
+                    "owner_module": "blob",
+                    "derived_from": "shared_kv_state",
+                    "invalidated_by": "write 写入更新共享端口",
+                    "rebuilt_by": "read 委托共享端口读回",
+                    "op": "modify",
+                    "leaves": ["01-core#01.2"],
+                },
+            ],
         },
-        "dataflow": {
-            "before": ["Write -> Engine#1", "Reload -> blob 新建空 Engine#2 -> Read 报缺失"],
-            "after": ["Open -> 唯一 SharedPort -> 同时注入读写投影 -> Reload 后一致读回"],
+        "core_logic": {
+            "sequences": [
+                {
+                    "id": "SEQ-RELOAD-BLOB",
+                    "title": "重启恢复原文读取分叉",
+                    "participants": ["Caller", "app", "blob", "port", "legacy_kv"],
+                    "shared_prefix": [
+                        {"from": "Caller", "to": "app", "action": "通过 open_app 写入 doc1 后重开实例读取"}
+                    ],
+                    "fork": {
+                        "divergence_point": "BlobView 存储端口绑定来源",
+                        "guard_before": "v1 每次构造独立局部字典或直连 legacy_kv",
+                        "branch_before": [
+                            {"from": "blob", "to": "legacy_kv", "action": "查询新建空字典返回 KeyError", "note": "状态分裂"}
+                        ],
+                        "guard_after": "v2 统一委托外部注入的 SharedPort",
+                        "branch_after": [
+                            {"from": "blob", "to": "port", "action": "调用 SharedPort.get 读回已提交原文", "note": "唯一权威状态"}
+                        ],
+                        "equivalence": "behavioral_change",
+                    },
+                    "shared_suffix": [
+                        {"from": "blob", "to": "Caller", "action": "返回已提交原文"}
+                    ],
+                    "leaves": ["01-core#01.2", "02-guard#02.2"],
+                }
+            ],
+            "state_machines": [
+                {
+                    "id": "SM-PORT-STATE",
+                    "title": "SharedPort 键值写入状态机",
+                    "states": ["INIT", "READY"],
+                    "invariants": ["SharedPort.data 为唯一权威状态源"],
+                    "transitions": [
+                        {
+                            "id": "T-PORT-WRITE",
+                            "from_state": "INIT",
+                            "to_state": "READY",
+                            "event": "SharedPort.put(k, v)",
+                            "guard": "store 为合法字典",
+                            "action": "写入 SharedPort.data[k] = v",
+                            "op": "add",
+                            "failure_post": {
+                                "disk": "内存端口不写入磁盘残留",
+                                "memory": "非法 store 抛 ValueError 且不留脏字典",
+                                "retry": "传入合法字典后重调可幂等恢复",
+                            },
+                            "leaves": ["01-core#01.1"],
+                        }
+                    ],
+                }
+            ],
         },
         "contracts": [
             {
@@ -205,8 +425,10 @@ def setup_demo_repo(tmp: str):
     change.mkdir(parents=True)
     (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
     (repo / "pkg" / "engine_kv.py").write_text("class RawKV:\n    pass\n", encoding="utf-8")
+    (repo / "pkg" / "legacy_kv.py").write_text("class LegacyKV:\n    pass\n", encoding="utf-8")
     (repo / "pkg" / "port.py").write_text("class SharedPort:\n    def __init__(self):\n        self.data = {}\n", encoding="utf-8")
     (repo / "pkg" / "blob.py").write_text(
+        "import pkg.legacy_kv\n\n"
         "class BlobView:\n"
         "    def __init__(self, port):\n"
         "        self.port = {}\n"
@@ -251,12 +473,12 @@ class TestOsmpDirect(unittest.TestCase):
                 cwd=repo, env=env, capture_output=True, text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertIn("HUMAN_CHECKPOINT", proc.stdout)
+            self.assertIn("HUMAN_SIGN_CHECKPOINT", proc.stdout)
             html_path = change / "LOGICAL_PLAN.html"
             self.assertTrue(html_path.is_file(), "未生成 LOGICAL_PLAN.html")
             html = html_path.read_text(encoding="utf-8")
             self.assertNotRegex(html, r'<(?:script|link)\b[^>]+https?://')
-            for marker in ("view-contracts", "view-architecture", "view-dataflow", "view-dag", "UNSIGNED"):
+            for marker in ("view-review", "view-architecture", "view-logic", "view-dag", "UNSIGNED"):
                 self.assertIn(marker, html)
             review = subprocess.run(
                 ["bash", str(SCRIPTS / "validate.sh"), "review", str(change)],
@@ -266,8 +488,9 @@ class TestOsmpDirect(unittest.TestCase):
 
             plan = plan_ir.load_plan(str(change))
             sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
             sign = subprocess.run(
-                [sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha],
+                [sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha, "--ack", ack],
                 cwd=repo, env=env, capture_output=True, text=True,
             )
             self.assertEqual(sign.returncode, 0, sign.stdout + sign.stderr)
@@ -289,8 +512,13 @@ class TestOsmpDirect(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, env = setup_demo_repo(tmp)
             subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, check=True)
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-            subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha], cwd=repo, env=env, check=True)
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            subprocess.run(
+                [sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha, "--ack", ack],
+                cwd=repo, env=env, check=True,
+            )
 
             step1 = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True)
             step2 = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True)
@@ -423,8 +651,13 @@ class TestOsmpDirect(unittest.TestCase):
 
             (change / "plan.json").write_text(json.dumps(sample_plan_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
             subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, check=True)
-            sha = plan_ir.semantic_hash(plan_ir.load_plan(str(change)))
-            subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha], cwd=repo, env=env, check=True)
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            subprocess.run(
+                [sys.executable, str(SCRIPTS / "osmp.py"), "sign", str(change), "--sha256", sha, "--ack", ack],
+                cwd=repo, env=env, check=True,
+            )
             step_out = subprocess.run([sys.executable, str(SCRIPTS / "osmp.py"), "step", str(change)], cwd=repo, env=env, capture_output=True, text=True).stdout
             wo_first = re.findall(r"WORK_ORDER:\s*(WO-[A-Za-z0-9_-]+)", step_out)[0]
 
@@ -452,7 +685,7 @@ class TestOsmpDirect(unittest.TestCase):
         antipattern = load_module("antipattern")
         witness = load_module("witness")
         r_files = sorted((ROOT / "references" / "anti-patterns").glob("R[0-9]*.md"))
-        self.assertGreaterEqual(len(r_files), 41)
+        self.assertGreaterEqual(len(r_files), 43)
         rc, lines = antipattern.check_coverage()
         self.assertEqual(rc, 0, "\n".join(lines))
 

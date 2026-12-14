@@ -1,0 +1,3 @@
+FAIL plan:检测到已废弃的 v1 字段: dataflow, architecture.allow_edges (✗R43) [plan:废弃字段残留]
+FAIL osmp:签字快照漂移 锁定=9b7348617e27 当前=a9ff2aa0a123 ack=<缺失> (✗R29) [osmp:签字快照漂移]
+FAIL osmp:签字快照漂移 锁定=9b7348617e27 当前=a9ff2aa0a123 ack=<缺失> (✗R29) [osmp:签字快照漂移]

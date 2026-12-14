@@ -1,4 +1,4 @@
-"""R01–R41 反模式注册表、四要素诊断、生命周期与 verify 完成报告门回归测试（01.2）。"""
+"""R01–R43 反模式注册表、四要素诊断、生命周期与 verify 完成报告门回归测试（01.2 / 03.1）。"""
 import ast
 import contextlib
 import hashlib
@@ -38,11 +38,12 @@ def run_verify(change, phase="f"):
 
 
 class TestAntipattern(unittest.TestCase):
-    def test_full_r01_to_r41_coverage_and_four_tuple_diagnosis(self):
-        """R01..R41 注册表 100% 闭合，且 diagnose_lines 覆盖三种映射优先级并输出四要素诊断块。"""
+    def test_full_r01_to_r43_coverage_and_four_tuple_diagnosis(self):
+        """R01..R43 注册表 100% 闭合，且 diagnose_lines 覆盖三种映射优先级并输出四要素诊断块。"""
         rc, lines = antipattern.check_coverage()
         self.assertEqual(rc, 0, "\n".join(lines))
         self.assertTrue(any(line.endswith("[antipattern:全量覆盖闭合]") for line in lines), lines)
+        self.assertTrue(any("43 项" in line for line in lines), lines)
 
         raw = [
             "PASS 忽略行 [verify:字段非空]",
@@ -71,6 +72,10 @@ class TestAntipattern(unittest.TestCase):
             "plan:三锚不一致": "R29",
             "plan:依赖成环": "R02",
             "plan:依赖目标缺失": "R02",
+            "plan:废弃字段残留": "R43",
+            "plan:架构增量非法": "R43",
+            "plan:核心逻辑建模缺失": "R43",
+            "plan:增量缺叶映射": "R43",
             "compile:派生文件被手改": "R36",
             "comments:约束注释未登记": "R37",
             "witness:缺列": "R36",
@@ -83,9 +88,14 @@ class TestAntipattern(unittest.TestCase):
             "osmp:触犯禁止依赖边": "R02",
             "osmp:篡改锁定症状锚": "R38",
             "osmp:就绪面死锁": "R02",
+            "osmp:审阅焦点未确认": "R42",
+            "osmp:删除边残留依赖": "R43",
+            "osmp:未声明跨模块暗边": "R43",
+            "osmp:端口符号未兑现": "R43",
         }
         for rule_id, r_id in required_builtin.items():
             self.assertIn(f"[✗{r_id} | {rule_id}]", joined)
+            self.assertIn(f"[{rule_id}]", joined)
 
     def test_retire_and_escalate_lifecycle(self):
         """report 累计命中与静默轮次，支持 >=2 升层与 >=3 静默+负例击杀后退役。"""

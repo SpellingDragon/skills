@@ -314,6 +314,9 @@ def _check_f_gates(cdir: Path, repo: Path, plan: dict) -> tuple:
                     gate_failures.append(ln)
             if not gate_failures:
                 gate_failures.append(f"FAIL {script_name} exit={proc.returncode} [osmp:收尾门禁未过]")
+
+    _check_forbidden_edges(repo, plan, gate_failures)
+    _check_architecture_refinement(repo, plan, plan_compile.proven_leaves(cdir), gate_failures)
     return (len(gate_failures) == 0), gate_failures
 
 
@@ -349,22 +352,26 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
     if lock_info["status"] == "UNSIGNED":
         plan_compile.compile_change(str(cdir), repo_root=str(repo))
         logical_view.render_html(str(cdir))
-        ok(lines, "osmp:等待人类审阅 LOGICAL_PLAN.html 并签字", "osmp:待签字检查点")
+        checkpoints = plan_ir.derive_review_checkpoints(plan)
+        ok(lines, "osmp:等待人类在 LOGICAL_PLAN.html 逐项勾选审阅焦点并签字", "osmp:待签字检查点")
         out = "\n".join([
             *_routing_header("STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)", "HUMAN_SIGN_CHECKPOINT"),
             f"CHANGE: {plan['change']}",
             f"SEMANTIC_SHA256: {sha}",
+            f"REVIEW_CHECKPOINTS: {len(checkpoints)}",
             f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html",
-            "ACTION_REQUIRED: 请在浏览器审阅 LOGICAL_PLAN.html 四视图，确认无误后执行签字锁定：",
-            f"  bash scripts/validate.sh osmp sign {rel_cdir} --sha256 {sha}",
+            f"ACTION_REQUIRED: 请在浏览器打开 {rel_cdir}/LOGICAL_PLAN.html 逐项勾选全部 {len(checkpoints)} 项审阅焦点以解锁含 --ack 的签字命令：",
+            f"  bash scripts/validate.sh osmp sign {rel_cdir} --sha256 {sha} --ack <在网页审阅台全选解锁>",
         ]) + "\n"
         return 0, lines, out
 
     if lock_info["status"] == "DRIFTED":
         logical_view.render_html(str(cdir))
+        checkpoints = plan_ir.derive_review_checkpoints(plan)
+        locked_ack = lock_info.get("locked_ack_digest") or "<缺失>"
         fail(
             lines,
-            f"osmp:签字快照漂移 锁定={lock_info['locked_sha256'][:12]} 当前={sha[:12]} (✗R29)",
+            f"osmp:签字快照漂移 锁定={lock_info['locked_sha256'][:12]} 当前={sha[:12]} ack={locked_ack[:8]} (✗R29)",
             "osmp:签字快照漂移",
         )
         _append_diagnostics_log(cdir, lines)
@@ -373,8 +380,10 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
             f"CHANGE: {plan['change']}",
             f"LOCKED_SHA256: {lock_info['locked_sha256']}",
             f"CURRENT_SHA256: {sha}",
+            f"REVIEW_CHECKPOINTS: {len(checkpoints)}",
             f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html",
-            f"RECOVER_OR_RESIGN: bash scripts/validate.sh osmp sign {rel_cdir} --sha256 {sha}",
+            f"RECOVER_OR_RESIGN: 请在 {rel_cdir}/LOGICAL_PLAN.html 重新勾选全部 {len(checkpoints)} 项审阅焦点以解锁 --ack 并重签：",
+            f"  bash scripts/validate.sh osmp sign {rel_cdir} --sha256 {sha} --ack <在网页审阅台全选解锁>",
         ]
         return 1, lines, _format_with_diagnosis(header, lines)
 
@@ -488,8 +497,8 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
     return 0, lines, out
 
 
-def cmd_sign(change_dir, expected_sha256: str, repo_root=None) -> tuple:
-    """人类审阅逻辑计划后签字锁定语义哈希与首日症状锚 AST 快照。"""
+def cmd_sign(change_dir, given_sha: str, given_ack: str = None, repo_root=None) -> tuple:
+    """人类在审阅台确认焦点后，凭 --sha256 与 --ack 双凭证签字锁定快照与红锚。"""
     cdir = Path(change_dir).resolve()
     repo = _infer_repo_root(cdir, repo_root)
     lines = []
@@ -501,11 +510,21 @@ def cmd_sign(change_dir, expected_sha256: str, repo_root=None) -> tuple:
         return 1, lines
 
     actual_sha = plan_ir.semantic_hash(plan)
-    if (expected_sha256 or "").strip().lower() != actual_sha.lower():
+    if (given_sha or "").strip().lower() != actual_sha.lower():
         fail(
             lines,
-            f"osmp:签字哈希不符 传入={expected_sha256[:12]} 当前={actual_sha[:12]}",
+            f"osmp:签字哈希不符 传入={(given_sha or '')[:12]} 当前={actual_sha[:12]}",
             "osmp:签字哈希不符",
+        )
+        return 1, lines
+
+    expected_ack = plan_ir.review_ack_digest(plan)
+    clean_ack = (given_ack or "").strip().lower()
+    if not clean_ack or clean_ack != expected_ack.lower():
+        fail(
+            lines,
+            f"osmp:审阅焦点未确认 请在 LOGICAL_PLAN.html 勾选全部审阅焦点以解锁 --ack 并重签（传入={clean_ack[:12] or '<空>'}） (✗R42)",
+            "osmp:审阅焦点未确认",
         )
         return 1, lines
 
@@ -538,6 +557,7 @@ def cmd_sign(change_dir, expected_sha256: str, repo_root=None) -> tuple:
     lock_data = {
         "change": plan["change"],
         "semantic_sha256": actual_sha,
+        "ack_digest": expected_ack,
         "signed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "symptom_ast": sym_ast,
         "baseline_dirty_hashes": baseline_dirty,
@@ -550,11 +570,20 @@ def cmd_sign(change_dir, expected_sha256: str, repo_root=None) -> tuple:
     )
     plan_compile.compile_change(str(cdir), repo_root=str(repo))
     logical_view.render_html(str(cdir))
-    ok(lines, f"osmp:已签字锁定 {plan['change']} ({actual_sha[:12]})", "osmp:签字完成")
+    ok(lines, f"osmp:已签字锁定 {plan['change']} ({actual_sha[:12]} ack={expected_ack[:12]})", "osmp:签字完成")
     return 0, lines
 
 
-def _module_matches_import(imp_name: str, dst_prefix: str) -> bool:
+def _module_py_files(repo: Path, path_prefix: str) -> list:
+    target = repo / path_prefix
+    if target.is_file() and target.suffix == ".py":
+        return [target]
+    if target.is_dir():
+        return sorted(target.rglob("*.py"))
+    return []
+
+
+def _module_matches_import(imp_name: str, dst_prefix: str, src_file: Path = None, repo: Path = None) -> bool:
     clean = dst_prefix.replace("\\", "/").strip("/")
     if clean.endswith(".py"):
         clean = clean[:-3]
@@ -566,7 +595,92 @@ def _module_matches_import(imp_name: str, dst_prefix: str) -> bool:
         return True
     if "." not in dotted and (imp_name == stem or imp_name.startswith(stem + ".")):
         return True
+    if src_file is not None and repo is not None:
+        try:
+            dst_no_ext = (repo / clean).resolve()
+            src_dir = src_file.resolve().parent
+            rel = dst_no_ext.relative_to(src_dir).as_posix().replace("/", ".")
+            if rel and (imp_name == rel or imp_name.startswith(rel + ".")):
+                return True
+        except ValueError:
+            pass
     return False
+
+
+def _iter_py_imports(fpath: Path, repo: Path) -> list:
+    text = fpath.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+
+    try:
+        rel_dir_parts = list(fpath.resolve().relative_to(repo.resolve()).parent.parts)
+    except ValueError:
+        rel_dir_parts = []
+
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found.append((node.lineno, [alias.name]))
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level and node.level > 0:
+                up = node.level - 1
+                if up <= len(rel_dir_parts):
+                    prefix = ".".join(rel_dir_parts[: len(rel_dir_parts) - up])
+                    base = f"{prefix}.{base}".strip(".") if prefix or base else ""
+            cands = [base] if base else []
+            for alias in node.names:
+                if alias.name != "*":
+                    cands.append(f"{base}.{alias.name}".strip("."))
+            if cands:
+                found.append((node.lineno, cands))
+    return sorted(found, key=lambda item: item[0])
+
+
+def _collect_exported_symbols(py_files: list) -> set:
+    symbols = set()
+
+    def scan_stmts(stmts):
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                symbols.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    for name in ast.walk(tgt):
+                        if isinstance(name, ast.Name):
+                            symbols.add(name.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                symbols.add(node.target.id)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    symbols.add(alias.asname or alias.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name != "*":
+                        symbols.add(alias.asname or alias.name)
+            elif isinstance(node, ast.If):
+                scan_stmts(node.body)
+                scan_stmts(node.orelse)
+            elif isinstance(node, ast.Try):
+                scan_stmts(node.body)
+                for h in node.handlers:
+                    scan_stmts(h.body)
+                scan_stmts(node.orelse)
+                scan_stmts(node.finalbody)
+            elif isinstance(node, ast.With):
+                scan_stmts(node.body)
+
+    for fpath in py_files:
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        scan_stmts(tree.body)
+    return symbols
 
 
 def _check_forbidden_edges(repo: Path, plan: dict, lines: list) -> int:
@@ -578,41 +692,99 @@ def _check_forbidden_edges(repo: Path, plan: dict, lines: list) -> int:
         dst_mod = modules.get(edge.get("to"))
         if not src_mod or not dst_mod:
             continue
-        src_target = repo / src_mod["path_prefix"]
-        py_files = []
-        if src_target.is_file() and src_target.suffix == ".py":
-            py_files = [src_target]
-        elif src_target.is_dir():
-            py_files = sorted(src_target.rglob("*.py"))
-
         dst_prefix = dst_mod["path_prefix"]
-        for fpath in py_files:
+        for fpath in _module_py_files(repo, src_mod["path_prefix"]):
             rel = str(fpath.relative_to(repo)).replace("\\", "/")
-            text = fpath.read_text(encoding="utf-8", errors="replace")
-            try:
-                tree = ast.parse(text)
-            except SyntaxError:
+            for lineno, cands in _iter_py_imports(fpath, repo):
+                if any(_module_matches_import(c, dst_prefix, fpath, repo) for c in cands):
+                    bad += fail(
+                        lines,
+                        f"osmp:触犯禁止依赖边 {rel}:{lineno} ({edge['from']} -> {edge['to']}: {edge.get('reason', '')}) (✗R02)",
+                        "osmp:触犯禁止依赖边",
+                    )
+    return bad
+
+
+def _check_architecture_refinement(repo: Path, plan: dict, candidate_proven: set, lines: list) -> int:
+    """以 AST 核验删除边清零、strict_edges 未声明跨模块暗边与端口公开符号兑现（✗R43）。"""
+    arch = plan.get("architecture") or {}
+    modules_list = [m for m in arch.get("modules", []) if isinstance(m, dict) and m.get("id")]
+    modules = {m["id"]: m for m in modules_list}
+    edges = [e for e in arch.get("edges", []) if isinstance(e, dict)]
+    forbidden = [e for e in arch.get("forbidden_edges", []) if isinstance(e, dict)]
+    proven_set = set(candidate_proven or ())
+    bad = 0
+
+    for edge in edges:
+        if edge.get("op") != "remove":
+            continue
+        edge_leaves = set(edge.get("leaves") or [])
+        if not edge_leaves or not edge_leaves.issubset(proven_set):
+            continue
+        src_id, dst_id = edge.get("from"), edge.get("to")
+        src_mod, dst_mod = modules.get(src_id), modules.get(dst_id)
+        if not src_mod or not dst_mod:
+            continue
+        dst_prefix = dst_mod["path_prefix"]
+        for fpath in _module_py_files(repo, src_mod["path_prefix"]):
+            rel = str(fpath.relative_to(repo)).replace("\\", "/")
+            for lineno, cands in _iter_py_imports(fpath, repo):
+                if any(_module_matches_import(c, dst_prefix, fpath, repo) for c in cands):
+                    bad += fail(
+                        lines,
+                        f"osmp:删除边残留依赖 {rel}:{lineno} ({src_id} -X-> {dst_id}) (✗R43)",
+                        "osmp:删除边残留依赖",
+                    )
+
+    if arch.get("strict_edges"):
+        forbid_pairs = {(e.get("from"), e.get("to")) for e in forbidden}
+        declared_pairs = {(e.get("from"), e.get("to")) for e in edges}
+        for src_mod in modules_list:
+            if src_mod.get("op") == "remove":
                 continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if _module_matches_import(alias.name, dst_prefix):
+            src_id = src_mod["id"]
+            for fpath in _module_py_files(repo, src_mod["path_prefix"]):
+                rel = str(fpath.relative_to(repo)).replace("\\", "/")
+                for lineno, cands in _iter_py_imports(fpath, repo):
+                    for dst_mod in modules_list:
+                        dst_id = dst_mod["id"]
+                        if dst_id == src_id:
+                            continue
+                        if (src_id, dst_id) in forbid_pairs or (src_id, dst_id) in declared_pairs:
+                            continue
+                        if any(_module_matches_import(c, dst_mod["path_prefix"], fpath, repo) for c in cands):
                             bad += fail(
                                 lines,
-                                f"osmp:触犯禁止依赖边 {rel}:{node.lineno} ({edge['from']} -> {edge['to']}: {edge.get('reason', '')}) (✗R02)",
-                                "osmp:触犯禁止依赖边",
+                                f"osmp:未声明跨模块暗边 {rel}:{lineno} ({src_id} -> {dst_id}) (✗R43)",
+                                "osmp:未声明跨模块暗边",
                             )
-                elif isinstance(node, ast.ImportFrom):
-                    base = node.module or ""
-                    candidates = [base] if base else []
-                    for alias in node.names:
-                        candidates.append(f"{base}.{alias.name}".strip("."))
-                    if any(_module_matches_import(c, dst_prefix) for c in candidates if c):
-                        bad += fail(
-                            lines,
-                            f"osmp:触犯禁止依赖边 {rel}:{node.lineno} ({edge['from']} -> {edge['to']}: {edge.get('reason', '')}) (✗R02)",
-                            "osmp:触犯禁止依赖边",
-                        )
+
+    for mod in modules_list:
+        if mod.get("op") == "remove":
+            continue
+        py_files = _module_py_files(repo, mod["path_prefix"])
+        exported = None
+        rel_default = str(py_files[0].relative_to(repo)).replace("\\", "/") if py_files else mod["path_prefix"].replace("\\", "/")
+        for port in mod.get("ports") or []:
+            if not isinstance(port, dict):
+                continue
+            pop = port.get("op")
+            port_leaves = set(port.get("leaves") or [])
+            should_check = (pop in ("add", "modify") and bool(port_leaves) and port_leaves.issubset(proven_set)) or (
+                pop == "keep" and len(py_files) > 0
+            )
+            if not should_check:
+                continue
+            if exported is None:
+                exported = _collect_exported_symbols(py_files)
+            for sym in port.get("symbols") or []:
+                if sym not in exported:
+                    bad += fail(
+                        lines,
+                        f"osmp:端口符号未兑现 {rel_default}:1 缺少公开符号 {sym} (✗R43)",
+                        "osmp:端口符号未兑现",
+                    )
+
     return bad
 
 
@@ -721,6 +893,7 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
 
     # 围栏 ②：架构禁止依赖边（✗R02）
     bad += _check_forbidden_edges(repo, plan, lines)
+    bad += _check_architecture_refinement(repo, plan, proven | set(wo["leaves"]), lines)
 
     # 围栏 ③：已锁定首日症状锚 AST 零篡改（✗R38）
     bad += _check_symptom_ast_fence(repo, lock, lines)
@@ -788,7 +961,7 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
 def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     if len(args) < 2 or args[0] not in ("step", "sign", "done", "compile", "view", "status"):
-        print("usage: osmp.py <step|sign|done|compile|view|status> <change-dir> [--sha256 HEX] [--order WO] [--repo DIR]")
+        print("usage: osmp.py <step|sign|done|compile|view|status> <change-dir> [--sha256 HEX] [--ack HEX] [--order WO] [--repo DIR]")
         return 2
 
     subcmd, change_dir = args[0], args[1]
@@ -806,12 +979,17 @@ def main(argv=None) -> int:
 
     if subcmd == "sign":
         if "--sha256" not in args:
-            print("usage: osmp.py sign <change-dir> --sha256 <hex>")
+            print("usage: osmp.py sign <change-dir> --sha256 <hex> --ack <hex>")
             return 2
         at = args.index("--sha256")
         if at + 1 >= len(args):
             return 2
-        rc, lines = cmd_sign(change_dir, args[at + 1], repo_root=repo)
+        given_sha = args[at + 1]
+        given_ack = None
+        if "--ack" in args:
+            ack_at = args.index("--ack")
+            given_ack = args[ack_at + 1] if ack_at + 1 < len(args) else ""
+        rc, lines = cmd_sign(change_dir, given_sha, given_ack=given_ack, repo_root=repo)
         sys.stdout.write(_format_with_diagnosis(["SIGN: OK" if rc == 0 else "SIGN: REJECTED"], lines))
         return rc
 

@@ -1,0 +1,10 @@
+test_d1_ir_models_arch_ownership_and_core_logic_deltas_and_rejects_v1 (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d1_ir_models_arch_ownership_and_core_logic_deltas_and_rejects_v1) ... ok
+test_d2_html_progressive_disclosure_and_unified_diff_rendering (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d2_html_progressive_disclosure_and_unified_diff_rendering) ... ok
+test_d3_active_design_review_checkpoints_gate_osmp_sign (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d3_active_design_review_checkpoints_gate_osmp_sign) ... ok
+test_d4_compile_and_ast_refinement_fence_prevent_arch_drift (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d4_compile_and_ast_refinement_fence_prevent_arch_drift) ... ok
+test_d5_r43_checkcov_and_self_bootstrap_closure (tests.test_arch_logic_delta_direct.TestArchLogicDeltaDirect.test_d5_r43_checkcov_and_self_bootstrap_closure) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 13.914s
+
+OK

@@ -1,0 +1,18 @@
+test_validates_v2_arch_ownership_core_logic_and_derives_checkpoints (tests.test_plan_ir.TestPlanIR.test_validates_v2_arch_ownership_core_logic_and_derives_checkpoints) ... FAIL
+test_rejects_deprecated_v1_dataflow_or_allow_edges (tests.test_plan_ir.TestPlanIR.test_rejects_deprecated_v1_dataflow_or_allow_edges) ... ok
+test_rejects_invalid_architecture_delta (tests.test_plan_ir.TestPlanIR.test_rejects_invalid_architecture_delta) ... ok
+test_rejects_missing_core_logic_formal_model (tests.test_plan_ir.TestPlanIR.test_rejects_missing_core_logic_formal_model) ... ok
+test_rejects_delta_without_leaf_refinement_mapping (tests.test_plan_ir.TestPlanIR.test_rejects_delta_without_leaf_refinement_mapping) ... ok
+
+======================================================================
+FAIL: test_validates_v2_arch_ownership_core_logic_and_derives_checkpoints (tests.test_plan_ir.TestPlanIR.test_validates_v2_arch_ownership_core_logic_and_derives_checkpoints)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/arch-delta-mut-fl9igc1h/repo/tests/test_plan_ir.py", line 275, in test_validates_v2_arch_ownership_core_logic_and_derives_checkpoints
+    self.assertGreaterEqual(len(checkpoints), 5)
+AssertionError: 0 not greater than or equal to 5
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.003s
+
+FAILED (failures=1)
