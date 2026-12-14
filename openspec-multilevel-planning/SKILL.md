@@ -100,7 +100,7 @@ M' 调度循环 → [apply §九](apply-orchestration.md) ✗R28 ｜ M'' 放行�
 scripts/validate.sh osmp step <change-dir>           # 无状态单按钮步进喂食器：编译真源 / 刷新五类原生 SVG LOGICAL_PLAN.html / 输出真实绝对路径指引 / touches 合单并发吐单 / 冻结 M'' 包络 / 收敛 F_READY_TO_ARCHIVE
 scripts/validate.sh osmp review <change-dir> [--no-browser] [--once] # 启动本地 127.0.0.1 一次性会话令牌审阅微服务端（内存注入令牌不落盘）：完成五类 SVG 图上原位点批后 POST /api/sign 网页一键直签（防盲签 ✗R42）
 scripts/validate.sh osmp sign <change-dir> --sha256 <hex> --ack <hex> # file:// 离线双模回退：在 LOGICAL_PLAN.html 完成全部图表单元原位点批解锁绑定真实绝对路径命令与 --ack 后双凭证锁定 semantic_sha256、ack_digest 与首日症状锚 AST（防盲签 ✗R42）
-scripts/validate.sh osmp done <change-dir> --order <WO>   # 子代理交单五重围栏：写面越界 / 禁止依赖边与 AST 架构精化（删除边清零·strict_edges 暗边·端口 symbols ✗R43） / 症状锚防篡改 / 约束注释见证 / 运行器真实事件
+scripts/validate.sh osmp done <change-dir> --order <WO>   # 子代理交单五重围栏：写面越界（同轮就绪兄弟单写面放行，同仓充分并发 ⊘ worktree） / 禁止依赖边与 AST 架构精化（删除边清零·strict_edges 暗边·端口 symbols ✗R43） / 症状锚防篡改 / 约束注释见证 / 运行器真实事件
 scripts/validate.sh osmp compile|view|status <change-dir> # 单向编译物理四件套与防漂移清单 / 重绘 LOGICAL_PLAN.html / 只读输出签字锁与已证叶摘要
 scripts/validate.sh witness <change-dir>             # 承诺见证三分类硬门：test / detector / unjudged
 scripts/validate.sh comments <change-dir> [--root DIR] # 约束性注释见证登记门（防 ✗R37）

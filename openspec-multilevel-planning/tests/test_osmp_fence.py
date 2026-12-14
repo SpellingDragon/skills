@@ -75,6 +75,25 @@ def write_clean_wo1_impl(repo: Path):
     )
 
 
+def write_clean_wo2_impl(repo: Path):
+    (repo / "pkg" / "metrics.py").write_text(
+        "class Counter:\n"
+        "    def __init__(self):\n        self.total = 0\n"
+        "    def add(self, n):\n"
+        "        if n < 0:\n            raise ValueError('negative')\n"
+        "        self.total += n\n        return self.total\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_metrics.py").write_text(
+        "import unittest\nfrom pkg.metrics import Counter\n"
+        "class TestMetrics(unittest.TestCase):\n"
+        "    def test_metrics_count(self):\n        self.assertEqual(Counter().add(3), 3)\n"
+        "    def test_metrics_rejects_negative(self):\n"
+        "        with self.assertRaises(ValueError):\n            Counter().add(-1)\n",
+        encoding="utf-8",
+    )
+
+
 class TestOsmpFence(unittest.TestCase):
     def test_done_fence_passes_clean_work_order_and_updates_ledger(self):
         osmp = load_osmp()
@@ -96,7 +115,8 @@ class TestOsmpFence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, _, wos = prepare_signed_repo(tmp)
             write_clean_wo1_impl(repo)
-            (repo / "pkg" / "metrics.py").write_text("class Counter:\n    x = 1\n", encoding="utf-8")
+            app = repo / "pkg" / "app.py"
+            app.write_text(app.read_text(encoding="utf-8") + "VERSION = 2\n", encoding="utf-8")
             (repo / "pkg" / "blob.py").write_text(
                 "import pkg.engine_kv\n" + (repo / "pkg" / "blob.py").read_text(encoding="utf-8"),
                 encoding="utf-8",
@@ -130,10 +150,29 @@ class TestOsmpFence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, change, _, wos = prepare_signed_repo(tmp)
             write_clean_wo1_impl(repo)
-            (repo / "pkg" / "metrics.py").write_text("class Counter:\n    y = 2\n", encoding="utf-8")
+            app = repo / "pkg" / "app.py"
+            app.write_text(app.read_text(encoding="utf-8") + "VERSION = 2\n", encoding="utf-8")
             rc, lines, _ = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
             self.assertNotEqual(rc, 0, "\n".join(lines))
             self.assertEqual([ln for ln in lines if ln.startswith("FAIL ") and ln.endswith("[osmp:写面越界]")], lines[:1])
+
+    def test_done_tolerates_concurrent_sibling_dirty_files(self):
+        osmp = load_osmp()
+        import plan_compile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _, wos = prepare_signed_repo(tmp)
+            self.assertEqual(len(wos), 2)
+            write_clean_wo1_impl(repo)
+            write_clean_wo2_impl(repo)
+            rc2, lines2, out2 = osmp.cmd_done(str(change), wos[1], repo_root=str(repo))
+            self.assertEqual(rc2, 0, out2)
+            self.assertFalse([ln for ln in lines2 if ln.endswith("[osmp:写面越界]")])
+            rc1, _, out1 = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            self.assertEqual(rc1, 0, out1)
+            proven = plan_compile.proven_leaves(change)
+            for fid in ("01-core#01.1", "01-core#01.2", "02-guard#02.1"):
+                self.assertIn(fid, proven)
 
     def test_done_only_forbidden_edge_rule(self):
         osmp = load_osmp()

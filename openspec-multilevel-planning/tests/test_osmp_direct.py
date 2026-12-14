@@ -667,7 +667,8 @@ class TestOsmpDirect(unittest.TestCase):
                 "class BlobView:\n    pass\n",
                 encoding="utf-8",
             )
-            (repo / "pkg" / "metrics.py").write_text("# 越界修改他单文件\nclass Counter:\n    pass\n", encoding="utf-8")
+            app = repo / "pkg" / "app.py"
+            app.write_text("# 越界修改非就绪单文件\n" + app.read_text(encoding="utf-8"), encoding="utf-8")
             (repo / "tests" / "test_demo_symptom.py").write_text(
                 "import unittest\nclass TestDemoSymptom(unittest.TestCase):\n"
                 "    def test_reload_keeps_blob(self):\n        self.assertTrue(True)\n",

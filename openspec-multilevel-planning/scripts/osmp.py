@@ -2062,6 +2062,9 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
     baseline_hashes = lock.get("baseline_dirty_hashes") or {}
     sym_test_file = (lock.get("symptom_ast") or {}).get("test_file", "")
 
+    # 同轮就绪单写面按连通分量互斥，同仓并发时兄弟单未落账的脏文件归其自身交单围栏裁决
+    sibling_touches = [rel for item in ready if item["wo_id"] != order_id for rel in item["touches"]]
+
     bad = 0
 
     # 围栏 ①：Git 写面白名单（✗R17）
@@ -2070,7 +2073,7 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
             continue
         if sym_test_file and dirty_rel == sym_test_file:
             continue
-        if _matches_whitelist(dirty_rel, wo["touches"]):
+        if _matches_whitelist(dirty_rel, wo["touches"]) or _matches_whitelist(dirty_rel, sibling_touches):
             continue
         cur_hash = _file_state_token(repo / dirty_rel)
         if proven_hashes.get(dirty_rel) == cur_hash or baseline_hashes.get(dirty_rel) == cur_hash:
