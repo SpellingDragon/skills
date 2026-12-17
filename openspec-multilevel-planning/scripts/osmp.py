@@ -207,14 +207,15 @@ def _git_dirty_files(repo: Path) -> list:
     if top_proc.returncode != 0:
         return []
     git_top = Path(top_proc.stdout.strip()).resolve()
+    repo_resolved = repo.resolve()
     st_proc = subprocess.run(
-        ["git", "status", "--porcelain", "-uall", "--", "."],
+        ["git", "-c", "core.quotePath=false", "status", "--porcelain", "-uall", "--", "."],
         cwd=repo, capture_output=True, text=True,
     )
     if st_proc.returncode != 0:
         return []
 
-    dirty = []
+    dirty = set()
     for raw_line in st_proc.stdout.splitlines():
         if len(raw_line) < 4:
             continue
@@ -224,13 +225,12 @@ def _git_dirty_files(repo: Path) -> list:
         path_part = path_part.strip('"')
         abs_path = (git_top / path_part).resolve()
         try:
-            rel = str(abs_path.relative_to(repo.resolve())).replace("\\", "/")
+            rel = str(abs_path.relative_to(repo_resolved)).replace("\\", "/")
         except ValueError:
             continue
         if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".DS_Store")):
             continue
-        if rel not in dirty:
-            dirty.append(rel)
+        dirty.add(rel)
     return sorted(dirty)
 
 
@@ -243,6 +243,46 @@ def _snapshot_file_hashes(repo: Path, rel_paths: list) -> dict:
     for rel in rel_paths:
         hashes[rel] = _file_state_token(repo / rel)
     return hashes
+
+
+def _load_proven_hashes(proven_touches_file: Path) -> dict:
+    if not proven_touches_file.is_file():
+        return {}
+    try:
+        data = json.loads(proven_touches_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _expand_touch_snapshot_targets(repo: Path, touches: list, dirty_files: list, rel_cdir: str = "") -> list:
+    norm_touches = [n for n in (logical_view.normalize_touch(t) for t in touches) if n]
+    targets = []
+    seen = set()
+
+    def add(rel: str):
+        if rel and rel not in seen:
+            seen.add(rel)
+            targets.append(rel)
+
+    for dirty_rel in dirty_files:
+        if rel_cdir and (dirty_rel == rel_cdir or dirty_rel.startswith(rel_cdir + "/")):
+            continue
+        if any(dirty_rel == norm or dirty_rel.startswith(norm + "/") for norm in norm_touches):
+            add(dirty_rel)
+
+    for norm in norm_touches:
+        if rel_cdir and (norm == rel_cdir or norm.startswith(rel_cdir + "/")):
+            continue
+        fpath = repo / norm
+        if fpath.is_file():
+            add(norm)
+        elif not fpath.exists():
+            prefix = norm + "/"
+            if not any(d.startswith(prefix) for d in dirty_files):
+                add(norm)
+
+    return targets
 
 
 def _append_diagnostics_log(cdir: Path, diag_lines: list):
@@ -2053,12 +2093,7 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
 
     lock = json.loads((cdir / ".osmp" / "plan.lock.json").read_text(encoding="utf-8"))
     proven_touches_file = cdir / ".osmp" / "proven-touches.json"
-    proven_hashes = {}
-    if proven_touches_file.is_file():
-        try:
-            proven_hashes = json.loads(proven_touches_file.read_text(encoding="utf-8"))
-        except ValueError:
-            proven_hashes = {}
+    proven_hashes = _load_proven_hashes(proven_touches_file)
     baseline_hashes = lock.get("baseline_dirty_hashes") or {}
     sym_test_file = (lock.get("symptom_ast") or {}).get("test_file", "")
 
@@ -2132,9 +2167,19 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
                 "SUBAGENT_GUIDANCE: 实施子代理须在本单白名单内修复失败叶验证并重跑 osmp done；若遇契约或跨域阻塞则停下并以五段战报上报主代理 Ω。",
             ], lines)
 
-    proven_hashes.update(_snapshot_file_hashes(repo, wo["touches"]))
+    latest_proven = _load_proven_hashes(proven_touches_file)
+    dirty_after = _git_dirty_files(repo)
+    snap_targets = _expand_touch_snapshot_targets(repo, wo["touches"], dirty_after, rel_cdir=rel_cdir)
+    for key in list(latest_proven):
+        if _matches_whitelist(key, wo["touches"]):
+            kp = repo / key
+            if kp.is_dir() or any(d.startswith(key + "/") for d in dirty_after):
+                latest_proven.pop(key, None)
+            elif kp.is_file():
+                latest_proven[key] = _file_state_token(kp)
+    latest_proven.update(_snapshot_file_hashes(repo, snap_targets))
     proven_touches_file.write_text(
-        json.dumps(proven_hashes, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        json.dumps(latest_proven, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     plan_compile.compile_change(str(cdir), repo_root=str(repo))

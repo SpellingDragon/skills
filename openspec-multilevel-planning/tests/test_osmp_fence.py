@@ -1,6 +1,8 @@
 """子代理交单五重反模式围栏与 F 收尾核验测试（04.2 [C35]）。"""
 import hashlib
+import json
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -173,6 +175,127 @@ class TestOsmpFence(unittest.TestCase):
             proven = plan_compile.proven_leaves(change)
             for fid in ("01-core#01.1", "01-core#01.2", "02-guard#02.1"):
                 self.assertIn(fid, proven)
+
+    def _prepare_dir_touch_repo(self, tmp: str):
+        osmp = load_osmp()
+        import plan_ir
+        from tests.test_osmp_direct import commit_all, setup_demo_repo
+
+        repo, change, env = setup_demo_repo(tmp)
+        (repo / "openspec" / "specs" / "sub").mkdir(parents=True)
+        (repo / "openspec" / "specs" / "sub" / "nested.md").write_text("old spec\n", encoding="utf-8")
+        (repo / "openspec" / "specs" / "中文规范.md").write_text("旧中文规范\n", encoding="utf-8")
+        (repo / "openspec" / "notes").mkdir(parents=True)
+        (repo / "openspec" / "notes" / "keep.md").write_text("keep\n", encoding="utf-8")
+        (repo / "openspec" / "notes" / "edit.md").write_text("v1\n", encoding="utf-8")
+        (repo / "openspec" / "notes" / "中文修改.md").write_text("初版\n", encoding="utf-8")
+        (repo / "openspec" / "notes" / "drop.md").write_text("drop\n", encoding="utf-8")
+
+        plan = json.loads((change / "plan.json").read_text(encoding="utf-8"))
+        plan["domains"][0]["leaves"][0]["touches"] = [
+            "./pkg/port.py",
+            "tests/test_port.py",
+            "openspec/specs",
+            "openspec/notes/",
+        ]
+        (change / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+        commit_all(repo, env, "add directory touch fixtures")
+
+        osmp.cmd_step(str(change), repo_root=str(repo))
+        loaded = plan_ir.load_plan(str(change))
+        rc, lines = osmp.cmd_sign(
+            str(change),
+            plan_ir.semantic_hash(loaded),
+            given_ack=plan_ir.review_ack_digest(loaded),
+            repo_root=str(repo),
+        )
+        self.assertEqual(rc, 0, "\n".join(lines))
+        rc_s, _, out_s = osmp.cmd_step(str(change), repo_root=str(repo))
+        self.assertEqual(rc_s, 0, out_s)
+        wos = re.findall(r"WORK_ORDER:\s*(WO-[A-Za-z0-9_-]+)", out_s)
+        self.assertEqual(len(wos), 2)
+        return repo, change, wos
+
+    def test_done_directory_touch_expands_proven_hashes_for_next_order(self):
+        osmp = load_osmp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, wos = self._prepare_dir_touch_repo(tmp)
+            write_clean_wo1_impl(repo)
+            shutil.rmtree(repo / "openspec" / "specs")
+            (repo / "openspec" / "notes" / "edit.md").write_text("v2\n", encoding="utf-8")
+            (repo / "openspec" / "notes" / "中文修改.md").write_text("新版\n", encoding="utf-8")
+            (repo / "openspec" / "notes" / "drop.md").unlink()
+            (repo / "openspec" / "notes" / "added.md").write_text("new\n", encoding="utf-8")
+
+            rc1, _, out1 = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            self.assertEqual(rc1, 0, out1)
+
+            proven_hashes = json.loads((change / ".osmp" / "proven-touches.json").read_text(encoding="utf-8"))
+            for bad_key in ("openspec/specs", "openspec/notes", "openspec/notes/", "./pkg/port.py"):
+                self.assertNotIn(bad_key, proven_hashes)
+            self.assertEqual(proven_hashes.get("openspec/specs/sub/nested.md"), "__DELETED__")
+            self.assertEqual(proven_hashes.get("openspec/specs/中文规范.md"), "__DELETED__")
+            self.assertEqual(proven_hashes.get("openspec/notes/drop.md"), "__DELETED__")
+            self.assertEqual(
+                proven_hashes.get("openspec/notes/edit.md"),
+                hashlib.sha256(b"v2\n").hexdigest(),
+            )
+            self.assertEqual(
+                proven_hashes.get("openspec/notes/中文修改.md"),
+                hashlib.sha256("新版\n".encode("utf-8")).hexdigest(),
+            )
+            self.assertEqual(
+                proven_hashes.get("openspec/notes/added.md"),
+                hashlib.sha256(b"new\n").hexdigest(),
+            )
+            self.assertIn("pkg/port.py", proven_hashes)
+            self.assertNotIn("openspec/notes/keep.md", proven_hashes)
+
+            write_clean_wo2_impl(repo)
+            rc2, lines2, out2 = osmp.cmd_done(str(change), wos[1], repo_root=str(repo))
+            self.assertEqual(rc2, 0, out2)
+            self.assertFalse([ln for ln in lines2 if ln.endswith("[osmp:写面越界]")])
+
+    def test_done_rejects_tampering_inside_proven_directory_touch(self):
+        osmp = load_osmp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, wos = self._prepare_dir_touch_repo(tmp)
+            write_clean_wo1_impl(repo)
+            shutil.rmtree(repo / "openspec" / "specs")
+            (repo / "openspec" / "notes" / "edit.md").write_text("v2\n", encoding="utf-8")
+            (repo / "openspec" / "notes" / "drop.md").unlink()
+
+            rc1, _, out1 = osmp.cmd_done(str(change), wos[0], repo_root=str(repo))
+            self.assertEqual(rc1, 0, out1)
+            write_clean_wo2_impl(repo)
+
+            (repo / "openspec" / "notes" / "edit.md").write_text("tampered\n", encoding="utf-8")
+            rc, lines, _ = osmp.cmd_done(str(change), wos[1], repo_root=str(repo))
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(any(ln.endswith("[osmp:写面越界]") for ln in lines), lines)
+            (repo / "openspec" / "notes" / "edit.md").write_text("v2\n", encoding="utf-8")
+
+            (repo / "openspec" / "notes" / "keep.md").write_text("tampered\n", encoding="utf-8")
+            rc, lines, _ = osmp.cmd_done(str(change), wos[1], repo_root=str(repo))
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(any(ln.endswith("[osmp:写面越界]") for ln in lines), lines)
+            (repo / "openspec" / "notes" / "keep.md").write_text("keep\n", encoding="utf-8")
+
+            (repo / "openspec" / "specs" / "sub").mkdir(parents=True)
+            (repo / "openspec" / "specs" / "sub" / "nested.md").write_text("revived\n", encoding="utf-8")
+            rc, lines, _ = osmp.cmd_done(str(change), wos[1], repo_root=str(repo))
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(any(ln.endswith("[osmp:写面越界]") for ln in lines), lines)
+            shutil.rmtree(repo / "openspec" / "specs")
+
+            (repo / "openspec" / "notes" / "extra.md").write_text("extra\n", encoding="utf-8")
+            rc, lines, _ = osmp.cmd_done(str(change), wos[1], repo_root=str(repo))
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(any(ln.endswith("[osmp:写面越界]") for ln in lines), lines)
+            (repo / "openspec" / "notes" / "extra.md").unlink()
+
+            rc_ok, _, out_ok = osmp.cmd_done(str(change), wos[1], repo_root=str(repo))
+            self.assertEqual(rc_ok, 0, out_ok)
 
     def test_done_only_forbidden_edge_rule(self):
         osmp = load_osmp()
