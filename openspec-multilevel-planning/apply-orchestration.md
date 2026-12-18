@@ -31,6 +31,7 @@
 
 轮 ≔ 一次并发派发批；波次 ≔ 汇报分组 ✗R3。派发前重读 ORCHESTRATION ②（有变先改档）。
 轮 ≔ ∥派发（§一+§十准入）→ ①五查（§四，按单）→ ②集成验证（全量门禁复跑；各自绿 ≢ 整体绿，中间态只认最终态 ✗R9）→ ③跨域情报裁决（先读码/复现实证真伪 → 确真 Ω 修+回归 ✗R8）→ ④一级账目勾选（附凭据摘要，回填台账）→ ⑤情报下传（产物路径+签名入下轮令④）→ ⑥释放巡检（锁归还+index 形态核对+对照等待表当场补派；无 ready→显式记空档原因；队列余量入轮次总结）
+□ 前序写面与全仓清理时机 ✗R17 ≔ `plan.json` 变更在全叶 `osmp done` 落账前，前序已落账文件按具体文件哈希冻结于 `.osmp/proven-touches.json`：不阻塞当前单编译/验证的全仓 lint、`gofmt -w` 与跨波次级联死代码清理统一延后至全叶 `osmp done` 落账后的 F2 窗口执行（进入 `M2_INDEPENDENT_AUDIT` / `_check_f_gates` 后不再卡单张工单写面围栏，由注释门、AST 架构精化、`claims f` 与独立只读终审兜底）；若前序缺陷确阻塞当前单编译或验证，须先请用户授权阶段性 `git commit` 前序已落账波次，或把受影响文件补入当前单 `touches` 重签，⊘ 在未完结工单交单前私改前序已落账文件或篡改 `.osmp/`
 □ 连续推进 ✗R31 ≔ 波次收尾=记账 ≢ 停点 ∧ 单完即派∧波完即续 ∧ 停 ⇔ ◉∈{资源门缺凭据，提交/推送/归档需明示，重大取向待裁，blocked/就绪面空，DoD} ∧ 至◉→停+列清单待裁
 □ 波次收尾 ✗R30 ≔ 每波执行完∧勾选/结束前 → 派独立验证子代理（≠实施者）对照**原任务行验收面**（≢ 追认缩水后）五面查{①产物盘点+白名单越界 ②正式入口/真实路径链路真实在用 ③α⁻ 存在且绿 ④勾选真实性抽查+非空转⊢ ⑤目标-任务覆盖对照} → 偏差报告{发现→证据→处置}入台账 ∧ 偏差分级{达标勾选，补差重开（保域内成果，只补入口接线+负向例），回归重验（前置重开连带），计划回写} ∧ 返工止于波内 ∧ 子代理结论 Ω 复核后入账（✗R7 不因分权而免）∧ 与 §七 分工：波后查偏离∨终态查成色 ⊘ 互代
 
@@ -52,7 +53,7 @@
 
 ## 六 F 收尾（一级直管，顺序不变量）
 
-F1 契约零改动（`git diff <基线>..HEAD -- <契约目录>`=∅⊢）→ F2 全量门禁（CPU+设备档，修复后总回归，CI exit 0⊢）→ F3 DoD（∀产品域 ⚙closure ∧ `witness`/`comments`/`claims f` 全绿 ∧ 完成期反模式报告 `acceptance/anti-patterns.tsv` 与独立终审 `verify f` 哈希绑定⊢；`plan.json` 变更在末轮终审放行后运行 `osmp step` 经终态门与 AST 架构精化核验（`op=remove` 删除边零残留、`strict_edges` 未声明跨模块暗边拦截、端口公开 `symbols` 在场 ✗R43）逐字节幂等收敛 `STATE: F_READY_TO_ARCHIVE` 并自动勾选 `F1–F3`，停于 `◉ F4` 待用户明示；设备证据须过 `validate.sh runtime-evidence`，✗R40；笔误以追加更正行处理 ⊘ 重写）→ F4 导览（README 表：实现↔手册↔runs 三向映射，run-id 逐字符核对⊢；归档前先转正主 `openspec/specs/`、刷新 `leaf guard` 并勾选 `F4`）+ `openspec archive <name> --yes`（直写 `#### Scenario:` 规格用 `--skip-specs --no-validate`）□ DoD 未过 ⊘ 归档
+F1 契约零改动（`git diff <基线>..HEAD -- <契约目录>`=∅⊢）→ F2 全量门禁（CPU+设备档+全仓 lint/格式/跨波次级联死代码清理，修复后总回归，CI exit 0⊢）→ F3 DoD（∀产品域 ⚙closure ∧ `witness`/`comments`/`claims f` 全绿 ∧ 完成期反模式报告 `acceptance/anti-patterns.tsv` 与独立终审 `verify f` 哈希绑定⊢；`plan.json` 变更在末轮终审放行后运行 `osmp step` 经终态门与 AST 架构精化核验（`op=remove` 删除边零残留、`strict_edges` 未声明跨模块暗边拦截、端口公开 `symbols` 在场 ✗R43）逐字节幂等收敛 `STATE: F_READY_TO_ARCHIVE` 并自动勾选 `F1–F3`，停于 `◉ F4` 待用户明示；设备证据须过 `validate.sh runtime-evidence`，✗R40；笔误以追加更正行处理 ⊘ 重写）→ F4 导览（README 表：实现↔手册↔runs 三向映射，run-id 逐字符核对⊢；归档前先转正主 `openspec/specs/`、刷新 `leaf guard` 并勾选 `F4`）+ `openspec archive <name> --yes`（直写 `#### Scenario:` 规格用 `--skip-specs --no-validate`）□ DoD 未过 ⊘ 归档
 
 ## 七 终态验收双路（与 §三 波后评估分工 ⊘ 互代）
 
