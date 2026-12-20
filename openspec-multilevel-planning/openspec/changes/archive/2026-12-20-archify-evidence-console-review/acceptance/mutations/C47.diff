@@ -1,0 +1,11 @@
+--- a/scripts/logical_view.py
++++ b/scripts/logical_view.py
+@@ -2972,7 +2972,7 @@
+     )
+ 
+     data_scripts = (
+-        f'<script type="application/json" id="osmp-truth-envelope">{_safe_json_for_script(truth_envelope)}</script>\n'
++        f'<script type="application/json" id="osmp-truth-envelope-mutated">{_safe_json_for_script(truth_envelope)}</script>\n'
+         f'<script type="application/json" id="osmp-dock-data">{_safe_json_for_script(dock_data)}</script>\n'
+         f'{delta_dialog}\n{note_dialog}\n{_DOCK_JS}'
+     )

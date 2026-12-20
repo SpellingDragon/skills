@@ -18,6 +18,15 @@ SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 
+def _get_json_local(opener, url: str) -> tuple[int, dict]:
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
 def _post_json_local(opener, url: str, payload: dict, token: str = None) -> tuple[int, dict]:
     headers = {"Content-Type": "application/json; charset=utf-8"}
     if token is not None:
@@ -676,6 +685,413 @@ class TestOsmpStepper(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+    def test_feedback_blocks_sign_routes_omega_repair_and_lifts_on_plan_evolution(self):
+        osmp = load_osmp()
+        import copy
+        import ephemeral_engine
+        import plan_ir
+        from tests.test_osmp_direct import setup_demo_repo
+        from tests.test_v3_review_and_concurrency import _commit_all, _init_git_repo, make_valid_v3_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _ = setup_demo_repo(tmp)
+            rc0, _, out0 = osmp.cmd_step(str(change), repo_root=str(repo))
+            self.assertEqual(rc0, 0, out0)
+            self.assertIn("HUMAN_SIGN_CHECKPOINT", out0)
+
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            units = [u["unit_id"] for u in plan_ir.derive_review_units(plan)]
+            delta_file = change / ".osmp" / "archify" / "ARCHITECTURE_DELTA.html"
+
+            server, token, url = osmp.create_review_http_server(
+                str(change), repo_root=str(repo), host="127.0.0.1", port=0,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                base = url.rstrip("/")
+
+                with opener.open(base + "/", timeout=15) as resp:
+                    self.assertEqual(resp.status, 200)
+                    index_html = resp.read().decode("utf-8")
+                self.assertIn('"/api/feedback"', index_html)
+                self.assertIn('"feedbackUrl": "/api/feedback"', index_html)
+                self.assertIn('"deltaUrl": "/ARCHITECTURE_DELTA.html"', index_html)
+
+                if delta_file.is_file():
+                    expected_delta = delta_file.read_text(encoding="utf-8")
+                else:
+                    delta_file.parent.mkdir(parents=True, exist_ok=True)
+                    expected_delta = "<html><body>DELTA_OK_MARKER</body></html>"
+                    delta_file.write_text(expected_delta, encoding="utf-8")
+
+                with opener.open(base + "/ARCHITECTURE_DELTA.html", timeout=15) as resp_delta:
+                    self.assertEqual(resp_delta.status, 200)
+                    self.assertEqual(resp_delta.read().decode("utf-8"), expected_delta)
+
+                st_code, st_body = _get_json_local(opener, base + "/api/status")
+                self.assertEqual(st_code, 200)
+                env1 = st_body["truth_envelope"]
+                self.assertEqual(len(env1), 6)
+                self.assertEqual(st_body["pending_feedback"]["count"], 0)
+
+                # 无令牌 POST /api/feedback 返 403
+                bad_tok_code, bad_tok_body = _post_json_local(
+                    opener, base + "/api/feedback",
+                    {"envelope": env1, "items": [{"id": "FB-1", "body": "no token"}]},
+                    token="bad-token",
+                )
+                self.assertEqual(bad_tok_code, 403, json.dumps(bad_tok_body, ensure_ascii=False))
+                self.assertIn("[osmp:审阅会话令牌非法]", json.dumps(bad_tok_body, ensure_ascii=False))
+
+                # 先落盘同哈希锁，随后提交流程批注时应自动吊销同哈希锁
+                lock_path = change / ".osmp" / "plan.lock.json"
+                rc_s0, lines_s0 = osmp.cmd_sign(str(change), sha, given_ack=ack, repo_root=str(repo))
+                self.assertEqual(rc_s0, 0, "\n".join(lines_s0))
+                self.assertTrue(lock_path.is_file())
+
+                # 签字写入了 plan.lock.json，重新拉取最新 truth_envelope 再提交批注
+                _, st_after_sign = _get_json_local(opener, base + "/api/status")
+                env_signed = st_after_sign["truth_envelope"]
+                fb_text = "请收口缓存失效边界至主权模块"
+                fb_code, fb_body = _post_json_local(
+                    opener,
+                    base + "/api/feedback",
+                    {
+                        "token": token,
+                        "envelope": env_signed,
+                        "items": [{
+                            "id": "FB-1",
+                            "unit_id": units[0],
+                            "panel_id": "p1",
+                            "node_id": "mod_demo",
+                            "quote": "边界描述",
+                            "fingerprint": "fp-1",
+                            "body": fb_text,
+                        }],
+                    },
+                    token=token,
+                )
+                self.assertEqual(fb_code, 200, json.dumps(fb_body, ensure_ascii=False))
+                self.assertFalse(lock_path.exists(), "写入同哈希批注应吊销已有同哈希签字锁")
+                self.assertIsNotNone(osmp.active_feedback_of(str(change), sha))
+
+                # osmp step 路由 OMEGA_PLAN_REPAIR (FEEDBACK_PENDING) 并回显全部锚点字段
+                rc_rep, lines_rep, out_rep = osmp.cmd_step(str(change), repo_root=str(repo))
+                self.assertEqual(rc_rep, 0, out_rep + "\n" + "\n".join(lines_rep))
+                self.assertIn("NEXT_TASK_TYPE: OMEGA_PLAN_REPAIR", out_rep)
+                self.assertIn("EXECUTOR_ROLE: OMEGA", out_rep)
+                self.assertIn("FEEDBACK_PENDING", out_rep)
+                for tok in ("FB-1", units[0], "p1", "mod_demo", "边界描述", fb_text):
+                    self.assertIn(tok, out_rep)
+
+                # CLI 清空并再次通过 CLI 写入批注
+                rc_cli_clr = osmp.main([
+                    "feedback", str(change), "--feedback-json", json.dumps({"items": []}), "--repo", str(repo),
+                ])
+                self.assertEqual(rc_cli_clr, 0)
+                self.assertFalse((change / ".osmp" / "feedback.json").exists())
+                rc_cli_add = osmp.main([
+                    "feedback", str(change), "--feedback-json",
+                    json.dumps({"items": [{"id": "FB-CLI", "unit_id": units[0], "body": fb_text}]}, ensure_ascii=False),
+                    "--repo", str(repo),
+                ])
+                self.assertEqual(rc_cli_add, 0)
+                self.assertIsNotNone(osmp.active_feedback_of(str(change), sha))
+
+                # plan.json 语义哈希演进后旧 feedback.json 自然失效并恢复可签字
+                evolved = copy.deepcopy(plan)
+                evolved["contracts"][0]["then"] += "（已收敛主权边界）"
+                (change / "plan.json").write_text(json.dumps(evolved, ensure_ascii=False, indent=2), encoding="utf-8")
+                new_sha = plan_ir.semantic_hash(evolved)
+                self.assertNotEqual(new_sha, sha)
+                self.assertIsNone(osmp.active_feedback_of(str(change), new_sha))
+
+                rc_res, _, out_res = osmp.cmd_step(str(change), repo_root=str(repo))
+                self.assertEqual(rc_res, 0, out_res)
+                self.assertIn("HUMAN_SIGN_CHECKPOINT", out_res)
+
+                _, st_new = _get_json_local(opener, base + "/api/status")
+                sign_code, sign_body = _post_json_local(
+                    opener,
+                    base + "/api/sign",
+                    {
+                        "token": token,
+                        "sha256": st_new["current_sha256"],
+                        "ack": st_new["current_ack_digest"],
+                        "approved_units": st_new["required_units"],
+                        "envelope": st_new["truth_envelope"],
+                    },
+                    token=token,
+                )
+                self.assertEqual(sign_code, 200, json.dumps(sign_body, ensure_ascii=False))
+                self.assertTrue(lock_path.is_file())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+            # v3 derive_v3_step_state 与 sign_v3 联动验证
+            v3_repo = Path(tmp) / "v3-repo"
+            v3_repo.mkdir(parents=True, exist_ok=True)
+            v3_env = _init_git_repo(v3_repo)
+            (v3_repo / "src").mkdir(parents=True, exist_ok=True)
+            (v3_repo / "src" / "a.py").write_text("def compute(x):\n    return x + 1\n", encoding="utf-8")
+            (v3_repo / "src" / "b.py").write_text("from src.a import compute\ndef entry(x):\n    return compute(x)\n", encoding="utf-8")
+            _commit_all(v3_repo, v3_env, "v3 baseline")
+            head = subprocess.run(["git", "-C", str(v3_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+            v3_cdir = v3_repo / "openspec" / "changes" / "v3-fb-demo"
+            (v3_cdir / ".osmp").mkdir(parents=True, exist_ok=True)
+            v3_plan = make_valid_v3_plan("v3-fb-demo")
+            (v3_cdir / "plan.json").write_text(json.dumps(v3_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            (v3_cdir / ".osmp" / "probe.json").write_text(
+                json.dumps({"schema_version": 3, "change": "v3-fb-demo", "base_commit": head}),
+                encoding="utf-8",
+            )
+            v3_sha = plan_ir.semantic_hash(v3_plan)
+            v3_ack = plan_ir.review_ack_digest(v3_plan)
+            rc_v3_fb, lines_v3_fb, _ = osmp.cmd_feedback(
+                str(v3_cdir),
+                {"items": [{"id": "FB-V3", "body": "v3 契约需要补充错误码语义"}]},
+                repo_root=str(v3_repo),
+            )
+            self.assertEqual(rc_v3_fb, 0, "\n".join(lines_v3_fb))
+            rc_v3_step, _, out_v3_step = osmp.cmd_step(str(v3_cdir), repo_root=str(v3_repo))
+            self.assertEqual(rc_v3_step, 0, out_v3_step)
+            self.assertIn("NEXT_TASK_TYPE: OMEGA_PLAN_REPAIR", out_v3_step)
+            self.assertIn("FEEDBACK_PENDING", out_v3_step)
+            self.assertIn("FB-V3", out_v3_step)
+            rc_v3_sign, lines_v3_sign = ephemeral_engine.sign_v3(str(v3_cdir), v3_sha, v3_ack, repo_root=str(v3_repo))
+            self.assertNotEqual(rc_v3_sign, 0)
+            self.assertIn("[osmp:存在未决批注]", "\n".join(lines_v3_sign))
+
+    def test_cas_rejects_stale_truth_envelope_with_409(self):
+        osmp = load_osmp()
+        import plan_ir
+        from tests.test_osmp_direct import setup_demo_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _ = setup_demo_repo(tmp)
+            osmp.cmd_step(str(change), repo_root=str(repo))
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            units = [u["unit_id"] for u in plan_ir.derive_review_units(plan)]
+            (change / ".osmp" / "counterexamples.json").write_text(
+                json.dumps({"counterexamples": [{"id": "CE-1", "summary": "drift"}], "hard_blocks": []}),
+                encoding="utf-8",
+            )
+
+            server, token, url = osmp.create_review_http_server(
+                str(change), repo_root=str(repo), host="127.0.0.1", port=0,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                base = url.rstrip("/")
+                _, st_body = _get_json_local(opener, base + "/api/status")
+                fresh = st_body["truth_envelope"]
+                stale = dict(fresh)
+                stale["counterexamples_sha256"] = "0" * 64 if fresh["counterexamples_sha256"] != "0" * 64 else "f" * 64
+
+                lock_path = change / ".osmp" / "plan.lock.json"
+                fb_path = change / ".osmp" / "feedback.json"
+                rulings_path = change / ".osmp" / "rulings.json"
+
+                c_sign, r_sign = _post_json_local(
+                    opener, base + "/api/sign",
+                    {"token": token, "sha256": sha, "ack": ack, "approved_units": units, "envelope": stale},
+                    token=token,
+                )
+                self.assertEqual(c_sign, 409, json.dumps(r_sign, ensure_ascii=False))
+                self.assertEqual(r_sign.get("code"), "VIEW_STALE")
+                self.assertIn("[osmp:视图真源过期]", json.dumps(r_sign, ensure_ascii=False))
+                self.assertFalse(lock_path.exists())
+
+                c_fb, r_fb = _post_json_local(
+                    opener, base + "/api/feedback",
+                    {"token": token, "envelope": stale, "items": [{"id": "FB-1", "body": "stale"}]},
+                    token=token,
+                )
+                self.assertEqual(c_fb, 409, json.dumps(r_fb, ensure_ascii=False))
+                self.assertEqual(r_fb.get("code"), "VIEW_STALE")
+                self.assertIn("[osmp:视图真源过期]", json.dumps(r_fb, ensure_ascii=False))
+                self.assertFalse(fb_path.exists())
+
+                c_rule, r_rule = _post_json_local(
+                    opener, base + "/api/rule",
+                    {
+                        "token": token,
+                        "envelope": stale,
+                        "rulings": [{"counterexample_id": "CE-1", "decision": "waive", "reason": "ok"}],
+                    },
+                    token=token,
+                )
+                self.assertEqual(c_rule, 409, json.dumps(r_rule, ensure_ascii=False))
+                self.assertEqual(r_rule.get("code"), "VIEW_STALE")
+                self.assertIn("[osmp:视图真源过期]", json.dumps(r_rule, ensure_ascii=False))
+                self.assertFalse(rulings_path.exists())
+
+                rc_cli_fb, lines_cli_fb, _ = osmp.cmd_feedback(
+                    str(change),
+                    {"envelope": stale, "items": [{"id": "FB-CLI", "body": "stale cli"}]},
+                    repo_root=str(repo),
+                )
+                self.assertNotEqual(rc_cli_fb, 0)
+                self.assertIn("[osmp:视图真源过期]", "\n".join(lines_cli_fb))
+                self.assertFalse(fb_path.exists())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    def test_sign_rejects_when_pending_feedback_matches_current_sha(self):
+        osmp = load_osmp()
+        import plan_ir
+        from tests.test_osmp_direct import setup_demo_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change, _ = setup_demo_repo(tmp)
+            osmp.cmd_step(str(change), repo_root=str(repo))
+            plan = plan_ir.load_plan(str(change))
+            sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            units = [u["unit_id"] for u in plan_ir.derive_review_units(plan)]
+            lock_path = change / ".osmp" / "plan.lock.json"
+
+            rc_fb, lines_fb, _ = osmp.cmd_feedback(
+                str(change),
+                {"items": [{"id": "FB-1", "unit_id": units[0], "body": "存在未决设计分歧"}]},
+                repo_root=str(repo),
+            )
+            self.assertEqual(rc_fb, 0, "\n".join(lines_fb))
+
+            rc_sign, lines_sign = osmp.cmd_sign(str(change), sha, given_ack=ack, repo_root=str(repo))
+            self.assertNotEqual(rc_sign, 0)
+            self.assertIn("[osmp:存在未决批注]", "\n".join(lines_sign))
+            self.assertFalse(lock_path.exists())
+
+            server, token, url = osmp.create_review_http_server(
+                str(change), repo_root=str(repo), host="127.0.0.1", port=0,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                base = url.rstrip("/")
+                _, st_body = _get_json_local(opener, base + "/api/status")
+                code_409, resp_409 = _post_json_local(
+                    opener, base + "/api/sign",
+                    {
+                        "token": token,
+                        "sha256": sha,
+                        "ack": ack,
+                        "approved_units": units,
+                        "envelope": st_body["truth_envelope"],
+                    },
+                    token=token,
+                )
+                self.assertEqual(code_409, 409, json.dumps(resp_409, ensure_ascii=False))
+                self.assertIn("[osmp:存在未决批注]", json.dumps(resp_409, ensure_ascii=False))
+                self.assertFalse(lock_path.exists())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    def test_stage_b_reject_persists_notes_and_echoes_in_s2_step(self):
+        osmp = load_osmp()
+        import ephemeral_engine
+        import plan_ir
+        from tests.test_v3_review_and_concurrency import _commit_all, _init_git_repo, make_valid_v3_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            env = _init_git_repo(repo)
+            (repo / "src").mkdir(parents=True, exist_ok=True)
+            (repo / "src" / "a.py").write_text("def compute(x):\n    return x + 1\n", encoding="utf-8")
+            (repo / "src" / "b.py").write_text("from src.a import compute\ndef entry(x):\n    return compute(x)\n", encoding="utf-8")
+            _commit_all(repo, env, "baseline")
+            head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+            cdir = repo / "openspec" / "changes" / "v3-reject-notes"
+            osmp_dir = cdir / ".osmp"
+            proven_dir = osmp_dir / "proven"
+            proven_dir.mkdir(parents=True, exist_ok=True)
+            plan = make_valid_v3_plan("v3-reject-notes")
+            (cdir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            plan_sha = plan_ir.semantic_hash(plan)
+            ack = plan_ir.review_ack_digest(plan)
+            (osmp_dir / "plan.lock.json").write_text(
+                json.dumps({
+                    "schema_version": 3,
+                    "change": "v3-reject-notes",
+                    "base_commit": head,
+                    "semantic_sha256": plan_sha,
+                    "ack_digest": ack,
+                }),
+                encoding="utf-8",
+            )
+            (proven_dir / "WO-A.json").write_text(
+                json.dumps({"wo_id": "WO-A", "leaves": ["01-core#01.1"], "touches": ["src/a.py"], "file_hashes": {}}),
+                encoding="utf-8",
+            )
+            (osmp_dir / "counterexamples.json").write_text(
+                json.dumps({
+                    "schema_version": 3,
+                    "change": "v3-reject-notes",
+                    "plan_sha256": plan_sha,
+                    "hard_blocks": [],
+                    "counterexamples": [{"id": "CE-REJ-1", "file": "src/a.py", "line": 2, "summary": "off by one"}],
+                }),
+                encoding="utf-8",
+            )
+
+            # 非法 notes 应被拒
+            bad_rc, bad_lines = ephemeral_engine.apply_rulings(
+                cdir,
+                [{"counterexample_id": "CE-REJ-1", "decision": "reject", "notes": [{"quote": "missing body"}]}],
+                repo_root=repo,
+            )
+            self.assertNotEqual(bad_rc, 0)
+            self.assertIn("[osmp:反例裁决非法]", "\n".join(bad_lines))
+
+            note_body = "边界 x=0 时应保持幂等返回 1"
+            ok_rc, ok_lines = ephemeral_engine.apply_rulings(
+                cdir,
+                [{
+                    "counterexample_id": "CE-REJ-1",
+                    "decision": "reject",
+                    "reason": "需要修复边界返回值",
+                    "notes": [{
+                        "body": note_body,
+                        "quote": "return x + 1",
+                        "file": "src/a.py",
+                        "line": 2,
+                        "node_id": "mod_a",
+                    }],
+                }],
+                repo_root=repo,
+            )
+            self.assertEqual(ok_rc, 0, "\n".join(ok_lines))
+            self.assertFalse((proven_dir / "WO-A.json").exists(), "reject 裁决应撤销受影响 proven 收据")
+
+            rulings_doc = json.loads((osmp_dir / "rulings.json").read_text(encoding="utf-8"))
+            self.assertEqual(rulings_doc["rulings"][0]["notes"][0]["body"], note_body)
+            self.assertEqual(rulings_doc["rulings"][0]["notes"][0]["node_id"], "mod_a")
+
+            step_rc, _, step_out = osmp.cmd_step(str(cdir), repo_root=str(repo))
+            self.assertEqual(step_rc, 0, step_out)
+            self.assertIn("S2_SANDBOX_EXEC", step_out)
+            self.assertIn("REJECT_NOTES", step_out)
+            self.assertIn(note_body, step_out)
+            self.assertIn("src/a.py:2", step_out)
 
 
 if __name__ == "__main__":

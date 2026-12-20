@@ -1,0 +1,1016 @@
+{
+  "change": "archify-evidence-console-review",
+  "why": "以人为本彻底重构审阅工作台：将 archify 确立为与 openspec 对等的一等硬依赖，移除 logical_view.py 中 2800+ 行脆弱手搓 SVG、6-Tab 孤岛、内嵌滚轮劫持与重型针孔播放器，重构为基于 Archify Explainer（结论先行、12 栅格问题驱动面板、10px 字号底线保护、正文词汇与图节点双向悬停聚光、1/N 原位步进条、1-Hop 变更超集图与原位删除幽灵几何、Semantic Passport 源码卡片）与 Architecture Delta（Before/Delta/After 全图拓扑三态审计）的一页式证据控制台，并通过单一规范化投影 CanonicalReviewProjection、6-Hash 真源信封 CAS 乐观并发防过期门控（409 VIEW_STALE）、内容寻址 localStorage 命名空间与无状态双向批注返工凭证（.osmp/feedback.json 驱动 OMEGA_PLAN_REPAIR，Stage-B 批注并入 .osmp/rulings.json）锁死七方数据一致性。",
+  "symptom": {
+    "user_quotes": [
+      {
+        "id": "P1",
+        "quote": "坦白地说，我不满意当前的审阅交互，只是一些小修小补，而且由于交互太差效率反而更低了。我觉得你并没有充分理解和考虑如何设计审阅面板"
+      },
+      {
+        "id": "P2",
+        "quote": "充分搜集社区经验，学习一下如何设计和优化交互，以人为本作为第一性原理；也在社交网络上充分搜索和学习一些问题和经验"
+      },
+      {
+        "id": "P3",
+        "quote": "archify可以作为依赖项，就好像openspec也是一个依赖项；追问卡的建议我都同意"
+      },
+      {
+        "id": "P4",
+        "quote": "注意真源对齐，这里是怎么保障多方数据一致性的"
+      }
+    ],
+    "anchor_test": {
+      "command": "python3 -m unittest tests.test_archify_evidence_console_direct -v",
+      "test_cases": [
+        "test_d1_canonical_review_projection_and_six_hash_truth_envelope",
+        "test_d2_archify_explainer_console_and_architecture_delta_zero_tab_silo",
+        "test_d3_cas_stale_guard_and_stateless_feedback_rework_loop",
+        "test_d4_checkcov_antipattern_docs_wiring_and_self_bootstrap"
+      ],
+      "red_log": "acceptance/red/archify-evidence-console-day1.log"
+    },
+    "must_answer_no": {
+      "question": "若全部叶任务与门禁全绿归档，是否仍可能保留旧版 6-Tab 孤岛或手搓 SVG 播放器、在缺失 archify 时静默回退劣质旧页、出现结论统计与 1-Hop 子图或 derive_review_units 口径分裂、允许在过期网页视图上越过 6-Hash CAS 落锁签字、被旧版本 localStorage 污染重审状态，或审阅者发现问题时无法原位留批注驱动 OMEGA_PLAN_REPAIR 局部返工？",
+      "answer": "不会——logical_view 强制经 archify finalize explainer 与 compare architecture 硬校验原子交付单轴一页式证据控制台（含编译期 unit_id 双射断言与 .osmp/archify/view-manifest.json 防漂移清单），CanonicalReviewProjection 保证全局 1:1 稳定 ID 与同源分桶计数，页面内嵌 6-Hash #osmp-truth-envelope 配合 /api/sign、/api/feedback、/api/rule 的 CAS 409 VIEW_STALE 硬门拦截过期提交，localStorage 按真源哈希内容寻址隔离，且 Stage-A 原位批注落盘 .osmp/feedback.json 阻断误签并纯函数推导 OMEGA_PLAN_REPAIR（Stage-B 批注直入 .osmp/rulings.json）。"
+    }
+  },
+  "adrs": [
+    {
+      "id": "ADR-1",
+      "title": "将 archify 确立为一等硬依赖，以 Explainer + 1-Hop 变更超集 + Architecture Delta 彻底替代手搓 SVG 与 6-Tab 孤岛",
+      "decision": "对标 openspec CLI 建立 resolve_archify_cli 硬依赖探测与健康 Node>=18 解析器，删除 logical_view.py 中 2800+ 行手搓 SVG 布局、内嵌 _wrap_pan_viewport 与时间轴播放器代码；将变更按注意力热力解缠结编译为 Archify Explainer（置顶 #answer 结论先行且严禁机器自评 SAFE/LOW RISK、左 @steps 因果步骤与精准代码 diff + 右 1-Hop 变更超集图并排、linkTerms 词图自动双向悬停聚光、1/N 原位步进条、点击节点打开原生 Semantic Passport）与全图 Architecture Delta（Before/Delta/After 模态抽屉）。",
+      "rejected_alternatives": [
+        {
+          "option": "保留 Python 手搓 SVG 渲染器作为软依赖双轨回退",
+          "reason": "长期背负两套完全异构的排版引擎与测试矩阵，且手搓布局无法根除边标签撞线、单词硬断行与字号缩略失真。"
+        },
+        {
+          "option": "继续维持按 ADR/架构/逻辑/工单/Diff 拆分的 6-Tab 结构仅美化配色",
+          "reason": "违背空间邻近与解缠结认知规律，仍迫使人类在多个孤岛 Tab 之间人肉记忆对照架构承诺与代码改动。"
+        }
+      ],
+      "tradeoff": "运行环境须同 openspec 一样具备 Node>=18 与 archify CLI，换取经过严格几何净空与 10px 字号底线校验的高可读离线单文件证据控制台，并消减近三千行脆弱前端拼接代码。",
+      "high_risk": true,
+      "leaves": [
+        "02-archify-console#02.1"
+      ]
+    },
+    {
+      "id": "ADR-2",
+      "title": "单向 CanonicalReviewProjection 投影、6-Hash 真源信封 CAS 硬门与内容寻址 localStorage 保障七方真源对齐",
+      "decision": "在 plan_ir.py 建立唯一规范化投影 build_canonical_review_projection 与 6-Hash 真源信封 compute_truth_envelope（封存 plan_semantic_sha256、ack_digest、base_commit、probe_sha256、cand_tree_sha256、counterexamples_sha256），严禁对 HTML 或 .osmp/archify/*.json 执行反向 patch；编译期强制断言面板审阅单元集合等于 derive_review_units，前端 localStorage 按 <change>:<plan_sha>:<ce_sha> 内容寻址隔离，提交端对 /api/sign、/api/feedback、/api/rule 执行 CAS 原子核验，任一哈希失配立即返回 409 VIEW_STALE（osmp:视图真源过期）。",
+      "rejected_alternatives": [
+        {
+          "option": "允许调用 archify patch explainer 直接局部改写已交付 HTML",
+          "reason": "会使 HTML 与唯一契约真源 plan.json 发生双真源撕裂，直接违反 R36 派生文件零手改铁律。"
+        },
+        {
+          "option": "仅校验 plan_semantic_sha256 而不校验 probe/cand_tree/counterexamples 联合信封及 localStorage 版本前缀",
+          "reason": "当工作树代码、动态探针或反例重跑更新时，旧页面仍可能提交过期裁决或复用上一版残留勾选绕过 R42 重审。"
+        }
+      ],
+      "tradeoff": "每次审阅提交多携带并核验 6 项 SHA-256 指纹字段，从物理上彻底根除跨时刻 TOCTOU 误签与同页多图统计口径分裂。",
+      "high_risk": true,
+      "leaves": [
+        "01-truth-projection#01.1",
+        "02-archify-console#02.1",
+        "03-cas-feedback-server#03.1"
+      ]
+    },
+    {
+      "id": "ADR-3",
+      "title": "阅读驱动焦点确认 + 原位划词/节点指纹批注驱动无状态局部返工闭环（零 state.json）",
+      "decision": "提供 J/K/Space/C/Cmd+Enter 全键盘审阅流并打通 Archify CSS.highlights 划词指纹与图节点原位批注：0 异议且全焦点确认时走签字锁定；一旦存在 >=1 条批注，Stage-A 经 POST /api/feedback 或 CLI osmp feedback 写入绑定 target_semantic_sha256 的 .osmp/feedback.json，硬拦截 osmp sign 并由 osmp step 纯函数推导 OMEGA_PLAN_REPAIR（SUBSTATE: FEEDBACK_PENDING）指导主代理局部修 plan.json；Stage-B 批注直接作为结构化 notes[] 并入 .osmp/rulings.json 的 reject 项并失效对应工单收据。",
+      "rejected_alternatives": [
+        {
+          "option": "维持仅支持打勾批准的单向审阅面板，异议靠人工切回终端手写描述",
+          "reason": "丢失精确 unit_id、node_id 与引用文本指纹锚点，跨窗口解释成本高且极易导致主代理全盘重写已确认部分。"
+        },
+        {
+          "option": "引入可变 state.json 记录当前处于批注返工态还是待签字态",
+          "reason": "违背 osmp 无状态纯函数推导铁律，且一旦人工编辑 plan.json 极易与指针文件失步死锁。"
+        }
+      ],
+      "tradeoff": "osmp.py 与 ephemeral_engine.py 增加约 160 行批注凭证核验与 CAS 路由逻辑，打通从单向打勾台到双向精准纠偏工作台的完整人机闭环。",
+      "high_risk": true,
+      "leaves": [
+        "02-archify-console#02.1",
+        "03-cas-feedback-server#03.1"
+      ]
+    }
+  ],
+  "architecture": {
+    "strict_edges": true,
+    "modules": [
+      {
+        "id": "verdict",
+        "path_prefix": "scripts/verdict.py",
+        "role": "底层统一判决出口与 OSMP_DEGRADE 变异降级钩子",
+        "op": "keep",
+        "leaves": [],
+        "ports": [
+          {
+            "name": "verdict_exit",
+            "signature": "fail(lines, msg, rule) -> int / ok(lines, msg, rule) -> int",
+            "symbols": ["fail", "ok"],
+            "op": "keep",
+            "breaking": false,
+            "leaves": []
+          }
+        ]
+      },
+      {
+        "id": "leaf",
+        "path_prefix": "scripts/leaf.py",
+        "role": "叶任务运行器验证与台账读写底座",
+        "op": "keep",
+        "leaves": [],
+        "ports": [
+          {
+            "name": "ledger_reader",
+            "signature": "read_ledger(change_dir) -> list",
+            "symbols": ["read_ledger"],
+            "op": "keep",
+            "breaking": false,
+            "leaves": []
+          }
+        ]
+      },
+      {
+        "id": "witness",
+        "path_prefix": "scripts/witness.py",
+        "role": "承诺见证三分类校验门",
+        "op": "keep",
+        "leaves": [],
+        "ports": [
+          {
+            "name": "witness_gate",
+            "signature": "check_change(change_dir) -> tuple[int, list[str]]",
+            "symbols": ["check_change"],
+            "op": "keep",
+            "breaking": false,
+            "leaves": []
+          }
+        ]
+      },
+      {
+        "id": "comments",
+        "path_prefix": "scripts/comments.py",
+        "role": "源码约束性注释见证登记门",
+        "op": "keep",
+        "leaves": [],
+        "ports": [
+          {
+            "name": "comments_gate",
+            "signature": "check_change(change_dir, root=None, files=None) -> tuple[int, list[str]]",
+            "symbols": ["check_change"],
+            "op": "keep",
+            "breaking": false,
+            "leaves": []
+          }
+        ]
+      },
+      {
+        "id": "plan_ir",
+        "path_prefix": "scripts/plan_ir.py",
+        "role": "Plan IR 唯一契约真源校验、CanonicalReviewProjection 同源投影与 6-Hash 真源信封计算器",
+        "op": "modify",
+        "leaves": ["01-truth-projection#01.1"],
+        "ports": [
+          {
+            "name": "plan_ir_projection_and_envelope_api",
+            "signature": "build_canonical_review_projection(plan, probe=None, git_diff=None, counterexamples=None) -> dict / compute_truth_envelope(change_dir, plan=None, repo_root=None) -> dict / derive_review_units(plan) -> list[dict]",
+            "symbols": [
+              "load_plan",
+              "validate_plan",
+              "semantic_hash",
+              "derive_review_checkpoints",
+              "derive_review_units",
+              "review_ack_digest",
+              "safe_archify_id",
+              "compute_truth_envelope",
+              "build_canonical_review_projection"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": ["01-truth-projection#01.1"]
+          }
+        ]
+      },
+      {
+        "id": "plan_compile",
+        "path_prefix": "scripts/plan_compile.py",
+        "role": "向下物理层 OpenSpec 四件套与防漂移清单单向编译器",
+        "op": "keep",
+        "leaves": [],
+        "ports": [
+          {
+            "name": "plan_compiler_api",
+            "signature": "compile_change(change_dir, repo_root=None) -> tuple / check_drift(change_dir) -> tuple",
+            "symbols": ["compile_change", "check_drift"],
+            "op": "keep",
+            "breaking": false,
+            "leaves": []
+          }
+        ]
+      },
+      {
+        "id": "logical_view",
+        "path_prefix": "scripts/logical_view.py",
+        "role": "OSMP -> Archify Explainer & Architecture Delta 纯函数单向编译器、原子交付门与 OSMP Decision Dock 注入器",
+        "op": "modify",
+        "leaves": ["02-archify-console#02.1"],
+        "ports": [
+          {
+            "name": "archify_console_compiler_api",
+            "signature": "resolve_archify_cli() -> tuple / render_html(change_dir, output_path=None) -> tuple / check_view_drift(change_dir) -> tuple / build_cli_commands(change_dir, sha, ack_token) -> dict",
+            "symbols": [
+              "resolve_archify_cli",
+              "render_html",
+              "check_view_drift",
+              "compute_work_orders",
+              "ready_work_orders",
+              "batch_by_wave_concurrency",
+              "lock_status_of",
+              "build_cli_commands"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": ["02-archify-console#02.1"]
+          }
+        ]
+      },
+      {
+        "id": "ephemeral_engine",
+        "path_prefix": "scripts/ephemeral_engine.py",
+        "role": "v3 无历史双树即焚对抗引擎、待决批注感知状态推导与 Stage-B 带原位批注反例裁决器",
+        "op": "modify",
+        "leaves": ["03-cas-feedback-server#03.1"],
+        "ports": [
+          {
+            "name": "ephemeral_v3_feedback_and_ruling_api",
+            "signature": "derive_v3_step_state(change_dir, repo_root=None) -> tuple / sign_v3(change_dir, given_sha, given_ack, repo_root=None) -> tuple / apply_rulings(change_dir, rulings_input, repo_root=None) -> tuple",
+            "symbols": [
+              "derive_v3_step_state",
+              "sign_v3",
+              "done_v3",
+              "cmd_probe",
+              "cmd_synth",
+              "apply_rulings",
+              "cmd_rule",
+              "cmd_fold",
+              "compute_cand_tree_sha256"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": ["03-cas-feedback-server#03.1"]
+          }
+        ]
+      },
+      {
+        "id": "antipattern",
+        "path_prefix": "scripts/antipattern.py",
+        "role": "R01-R48 反模式注册表及 Archify 依赖/视图过期 CAS/未决批注四要素诊断富化器",
+        "op": "modify",
+        "leaves": ["03-cas-feedback-server#03.1"],
+        "ports": [
+          {
+            "name": "antipattern_diagnose",
+            "signature": "diagnose_lines(verdict_lines) -> list[str] / check_coverage(...) -> tuple",
+            "symbols": ["diagnose_lines", "check_coverage", "report"],
+            "op": "modify",
+            "breaking": false,
+            "leaves": ["03-cas-feedback-server#03.1"]
+          }
+        ]
+      },
+      {
+        "id": "osmp",
+        "path_prefix": "scripts/osmp.py",
+        "role": "无状态步进喂食器、6-Hash CAS 审阅微服务端（/api/sign、/api/feedback、/api/rule）与 osmp feedback CLI",
+        "op": "modify",
+        "leaves": ["03-cas-feedback-server#03.1"],
+        "ports": [
+          {
+            "name": "osmp_cas_review_and_feedback_api",
+            "signature": "cmd_step(change_dir, ...) / cmd_sign(change_dir, ...) / cmd_feedback(change_dir, feedback_input, ...) / create_review_http_server(change_dir, ...)",
+            "symbols": [
+              "cmd_step",
+              "cmd_sign",
+              "cmd_feedback",
+              "cmd_done",
+              "cmd_review_server",
+              "create_review_http_server",
+              "active_feedback_of"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": ["03-cas-feedback-server#03.1"]
+          }
+        ]
+      }
+    ],
+    "edges": [
+      {
+        "from": "plan_ir",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "keep",
+        "reason": "输出规划期契约校验判决规则号",
+        "leaves": []
+      },
+      {
+        "from": "leaf",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "keep",
+        "reason": "输出叶生命周期判决",
+        "leaves": []
+      },
+      {
+        "from": "witness",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "keep",
+        "reason": "输出承诺见证三分类判决",
+        "leaves": []
+      },
+      {
+        "from": "comments",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "keep",
+        "reason": "输出约束性注释登记判决",
+        "leaves": []
+      },
+      {
+        "from": "antipattern",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "keep",
+        "reason": "输出反模式覆盖与生命周期判决",
+        "leaves": []
+      },
+      {
+        "from": "plan_compile",
+        "to": "plan_ir",
+        "contract": "plan_ir_projection_and_envelope_api",
+        "op": "keep",
+        "reason": "读取 Plan IR 编译物理 OpenSpec 四件套",
+        "leaves": []
+      },
+      {
+        "from": "plan_compile",
+        "to": "leaf",
+        "contract": "ledger_reader",
+        "op": "keep",
+        "reason": "只读台账推导已证叶勾选态",
+        "leaves": []
+      },
+      {
+        "from": "plan_compile",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "keep",
+        "reason": "输出编译与防漂移判决",
+        "leaves": []
+      },
+      {
+        "from": "logical_view",
+        "to": "plan_ir",
+        "contract": "plan_ir_projection_and_envelope_api",
+        "op": "modify",
+        "reason": "读取 CanonicalReviewProjection 同源投影与 6-Hash 真源信封单向编译 Archify Explainer 与 Architecture Delta",
+        "leaves": ["02-archify-console#02.1"]
+      },
+      {
+        "from": "logical_view",
+        "to": "leaf",
+        "contract": "ledger_reader",
+        "op": "keep",
+        "reason": "只读台账计算并发工单状态泳道",
+        "leaves": []
+      },
+      {
+        "from": "logical_view",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "modify",
+        "reason": "输出 view:计划缺失、view:archify依赖缺失 与 view:archify编译失败 硬门判决",
+        "leaves": ["02-archify-console#02.1"]
+      },
+      {
+        "from": "ephemeral_engine",
+        "to": "plan_ir",
+        "contract": "plan_ir_projection_and_envelope_api",
+        "op": "modify",
+        "reason": "校验 v3 计划语义哈希与 6-Hash 真源信封一致性",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      },
+      {
+        "from": "ephemeral_engine",
+        "to": "logical_view",
+        "contract": "archify_console_compiler_api",
+        "op": "keep",
+        "reason": "惰性读取 lock_status_of、ready_work_orders 与重绘审阅台",
+        "leaves": []
+      },
+      {
+        "from": "ephemeral_engine",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "keep",
+        "reason": "输出 v3 沙箱、校准器与反例裁决判决",
+        "leaves": []
+      },
+      {
+        "from": "osmp",
+        "to": "plan_ir",
+        "contract": "plan_ir_projection_and_envelope_api",
+        "op": "modify",
+        "reason": "在 /api/status、/api/sign、/api/feedback、/api/rule 实时计算并 CAS 比对 6-Hash 真源信封与审阅单元集合",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      },
+      {
+        "from": "osmp",
+        "to": "plan_compile",
+        "contract": "plan_compiler_api",
+        "op": "keep",
+        "reason": "步进与签字时触发物理四件套单向编译与防漂移校验",
+        "leaves": []
+      },
+      {
+        "from": "osmp",
+        "to": "logical_view",
+        "contract": "archify_console_compiler_api",
+        "op": "modify",
+        "reason": "调用 Archify 证据控制台渲染器、校验视图清单并在 127.0.0.1 服务内存注入会话配置",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      },
+      {
+        "from": "osmp",
+        "to": "ephemeral_engine",
+        "contract": "ephemeral_v3_feedback_and_ruling_api",
+        "op": "modify",
+        "reason": "驱动支持未决批注拦截与 Stage-B 原位批注透传的 v3 步进、签字与裁决回路",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      },
+      {
+        "from": "osmp",
+        "to": "antipattern",
+        "contract": "antipattern_diagnose",
+        "op": "modify",
+        "reason": "对视图真源过期 CAS 冲突、存在未决批注拒签及 Archify 依赖异常输出四要素诊断",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      },
+      {
+        "from": "osmp",
+        "to": "comments",
+        "contract": "comments_gate",
+        "op": "keep",
+        "reason": "交单与收尾期校验约束性注释见证",
+        "leaves": []
+      },
+      {
+        "from": "osmp",
+        "to": "witness",
+        "contract": "witness_gate",
+        "op": "keep",
+        "reason": "签字后校验承诺见证三分类闭合",
+        "leaves": []
+      },
+      {
+        "from": "osmp",
+        "to": "leaf",
+        "contract": "ledger_reader",
+        "op": "keep",
+        "reason": "触发叶级运行器核验与台账写入",
+        "leaves": []
+      },
+      {
+        "from": "osmp",
+        "to": "verdict",
+        "contract": "verdict_exit",
+        "op": "modify",
+        "reason": "输出 osmp:视图真源过期 与 osmp:存在未决批注 等硬门判决",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      }
+    ],
+    "forbidden_edges": [
+      {
+        "from": "plan_ir",
+        "to": "osmp",
+        "reason": "唯一契约与投影底座严禁反向导入顶层步进与 HTTP 微服务端"
+      },
+      {
+        "from": "plan_ir",
+        "to": "plan_compile",
+        "reason": "唯一契约与投影底座严禁反向导入物理文档编译器"
+      },
+      {
+        "from": "plan_ir",
+        "to": "logical_view",
+        "reason": "唯一契约与投影底座严禁反向导入 Archify HTML 渲染层"
+      },
+      {
+        "from": "plan_ir",
+        "to": "ephemeral_engine",
+        "reason": "唯一契约与投影底座严禁反向导入 v3 沙箱引擎"
+      },
+      {
+        "from": "plan_compile",
+        "to": "osmp",
+        "reason": "物理编译器严禁反向导入顶层步进门面"
+      },
+      {
+        "from": "plan_compile",
+        "to": "logical_view",
+        "reason": "物理文档编译器与 Archify HTML 渲染层正交隔离，禁止互相导入"
+      },
+      {
+        "from": "logical_view",
+        "to": "osmp",
+        "reason": "Archify 证据控制台编译器严禁反向导入顶层步进与 HTTP 服务端"
+      },
+      {
+        "from": "logical_view",
+        "to": "plan_compile",
+        "reason": "Archify 证据控制台编译器只读 Plan IR 与台账，禁止导入物理编译器"
+      },
+      {
+        "from": "antipattern",
+        "to": "osmp",
+        "reason": "反模式诊断底座严禁反向导入顶层步进门面"
+      }
+    ],
+    "state_ownership": [
+      {
+        "id": "plan_source",
+        "kind": "authority",
+        "carrier": "openspec/changes/<top>/plan.json",
+        "owner_module": "plan_ir",
+        "derived_from": "-",
+        "invalidated_by": "-",
+        "rebuilt_by": "-",
+        "op": "keep",
+        "leaves": []
+      },
+      {
+        "id": "sign_lock",
+        "kind": "authority",
+        "carrier": "openspec/changes/<top>/.osmp/plan.lock.json",
+        "owner_module": "osmp",
+        "derived_from": "-",
+        "invalidated_by": "-",
+        "rebuilt_by": "-",
+        "op": "modify",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      },
+      {
+        "id": "feedback_receipt",
+        "kind": "authority",
+        "carrier": "openspec/changes/<top>/.osmp/feedback.json",
+        "owner_module": "osmp",
+        "derived_from": "-",
+        "invalidated_by": "-",
+        "rebuilt_by": "-",
+        "op": "add",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      },
+      {
+        "id": "rulings_receipt",
+        "kind": "authority",
+        "carrier": "openspec/changes/<top>/.osmp/rulings.json",
+        "owner_module": "ephemeral_engine",
+        "derived_from": "-",
+        "invalidated_by": "-",
+        "rebuilt_by": "-",
+        "op": "modify",
+        "leaves": ["03-cas-feedback-server#03.1"]
+      },
+      {
+        "id": "execution_ledger",
+        "kind": "authority",
+        "carrier": "openspec/changes/<top>/acceptance/ledger.tsv",
+        "owner_module": "leaf",
+        "derived_from": "-",
+        "invalidated_by": "-",
+        "rebuilt_by": "-",
+        "op": "keep",
+        "leaves": []
+      },
+      {
+        "id": "logical_plan_html",
+        "kind": "projection",
+        "carrier": "openspec/changes/<top>/LOGICAL_PLAN.html",
+        "owner_module": "logical_view",
+        "derived_from": "plan_source + sign_lock + feedback_receipt + rulings_receipt + execution_ledger",
+        "invalidated_by": "lock_status_of 检测到 6-Hash 真源信封变化、批注落盘或视图清单失配",
+        "rebuilt_by": "render_html 调用 archify finalize explainer 单向原子重编并注入 OSMP Decision Dock",
+        "op": "modify",
+        "leaves": ["02-archify-console#02.1"]
+      },
+      {
+        "id": "architecture_delta_html",
+        "kind": "projection",
+        "carrier": "openspec/changes/<top>/.osmp/archify/ARCHITECTURE_DELTA.html",
+        "owner_module": "logical_view",
+        "derived_from": "plan_source",
+        "invalidated_by": "lock_status_of 检测到架构模块、端口或契约边语义哈希变化",
+        "rebuilt_by": "render_html 调用 archify compare architecture 单向原子重编 Before/Delta/After 拓扑图",
+        "op": "add",
+        "leaves": ["02-archify-console#02.1"]
+      },
+      {
+        "id": "physical_openspec_docs",
+        "kind": "projection",
+        "carrier": "proposal.md + design.md + tasks.md + specs/*/spec.md + claims.tsv + derived.tsv",
+        "owner_module": "plan_compile",
+        "derived_from": "plan_source + execution_ledger",
+        "invalidated_by": "check_drift 检测到 plan.json 语义变更或已证叶集合变化",
+        "rebuilt_by": "compile_change 单向确定性重编物理四件套",
+        "op": "keep",
+        "leaves": []
+      }
+    ]
+  },
+  "core_logic": {
+    "sequences": [
+      {
+        "id": "SEQ-ARCHIFY-CONSOLE-AND-FEEDBACK-LOOP",
+        "title": "Archify 一页式证据控制台审阅、6-Hash CAS 核验与双向原位批注返工闭环分叉对比",
+        "participants": ["Omega", "osmp", "logical_view", "archify", "HumanReviewer"],
+        "shared_prefix": [
+          {
+            "from": "Omega",
+            "to": "osmp",
+            "action": "调用 osmp step 汇总 plan.json、probe.json、git diff 与 counterexamples.json 计算 6-Hash 真源信封"
+          }
+        ],
+        "fork": {
+          "divergence_point": "审阅面板渲染架构、多方数据一致性保障与人类异议纠偏闭环",
+          "guard_before": "旧版由 Python 手搓 SVG、堆叠 45% 首屏顶栏与 6-Tab 孤岛，无 6-Hash CAS 视图防过期门控且仅支持单向机械打勾",
+          "branch_before": [
+            {
+              "from": "logical_view",
+              "to": "HumanReviewer",
+              "action": "输出 6-Tab 孤岛、内嵌滚轮劫持缩放框与时间轴播放器，出现边标签叠压与单词硬断行",
+              "note": "审阅者被迫跨 Tab 人肉拼凑架构图与代码 Diff，效率反降"
+            },
+            {
+              "from": "HumanReviewer",
+              "to": "Omega",
+              "action": "发现设计不妥无法原位批注，只能关闭页面切回聊天手写长段说明；过期页面提交亦无 6-Hash CAS 拦截",
+              "note": "极易触发全盘重写或跨时刻误签"
+            }
+          ],
+          "guard_after": "新版经 CanonicalReviewProjection 单向编译并调 archify finalize/compare 硬校验，支持阅读即确认与原位划词/节点批注返工 + 6-Hash CAS 防过期核验",
+          "branch_after": [
+            {
+              "from": "logical_view",
+              "to": "archify",
+              "action": "按注意力热力编译 Explainer（#answer 结论先行 + 左 Steps/Diff 右 1-Hop 超集图）与 Architecture Delta 并过几何净空及双射校验",
+              "note": "原子交付单文件离线 HTML，内嵌 6-Hash #osmp-truth-envelope，localStorage 按真源哈希隔离"
+            },
+            {
+              "from": "HumanReviewer",
+              "to": "osmp",
+              "action": "J/K/Space 顺流确认焦点调 POST /api/sign（或 Stage-B /api/rule），或划词/点节点留批注调 POST /api/feedback 写 .osmp/feedback.json",
+              "note": "服务端 CAS 比对 6-Hash（过期返 409 VIEW_STALE）；存在批注时阻断签字并由 osmp step 路由 OMEGA_PLAN_REPAIR 驱动局部修订"
+            }
+          ],
+          "equivalence": "behavioral_change"
+        },
+        "shared_suffix": [
+          {
+            "from": "osmp",
+            "to": "Omega",
+            "action": "全焦点确认且零未决异议时原子落锁 .osmp/plan.lock.json（或 Stage-B .osmp/rulings.json）推进下一状态机阶段"
+          }
+        ],
+        "leaves": [
+          "01-truth-projection#01.1",
+          "02-archify-console#02.1",
+          "03-cas-feedback-server#03.1"
+        ]
+      }
+    ],
+    "state_machines": [
+      {
+        "id": "SM-TRUTH-ALIGNED-REVIEW-CONSOLE",
+        "title": "真源对齐的一页式证据控制台审阅、批注返工与 CAS 落锁状态机",
+        "states": [
+          "ARCHIFY_COMPILED_UNSIGNED",
+          "FEEDBACK_BLOCKED_REPAIR",
+          "SIGNED_LOCKED",
+          "STAGE_B_RULING_PENDING",
+          "STAGE_B_RULED"
+        ],
+        "invariants": [
+          "□ LOGICAL_PLAN.html 与 ARCHITECTURE_DELTA.html 100% 由 CanonicalReviewProjection 经 archify CLI 单向编译，严禁反向 patch 或手改（✗R36）",
+          "□ 编译期恒有 set(rendered_panel_unit_ids) == set(derive_review_units(plan)) 且零外部 http(s) 脚本/样式引用、零 emoji",
+          "□ 任一提交请求携带的 6-Hash 真源信封与磁盘实时真源不一致时，服务端必返 409 VIEW_STALE（osmp:视图真源过期 ✗R29）且零落盘副作用",
+          "□ 凡 .osmp/feedback.json 非空且 target_semantic_sha256 等于当前 plan_semantic_sha256，osmp sign 必拒签（osmp:存在未决批注 ✗R42）且 osmp step 唯一推导 OMEGA_PLAN_REPAIR"
+        ],
+        "transitions": [
+          {
+            "id": "T-ARCHIFY-ATOMIC-COMPILE",
+            "from_state": "FEEDBACK_BLOCKED_REPAIR",
+            "to_state": "ARCHIFY_COMPILED_UNSIGNED",
+            "event": "Omega 按批注局部修订 plan.json 推进 semantic_sha256 后运行 render_html / osmp step",
+            "guard": "resolve_archify_cli 就绪 ∧ archify finalize explainer 与 compare architecture 校验 exit 0 ∧ unit_id 双射断言通过",
+            "action": "在 .osmp/archify/ 暂存并通过全部校验后 os.replace 原子替换 LOGICAL_PLAN.html 与 ARCHITECTURE_DELTA.html，写入 view-manifest.json 并切换全新 localStorage 命名空间",
+            "op": "add",
+            "failure_post": {
+              "disk": "清理暂存候选文件，保留既有 LOGICAL_PLAN.html 与 manifest 字节不变",
+              "memory": "记录精确 archify diagnostics 或依赖缺失规则号（view:archify依赖缺失 / view:archify编译失败）并返回非零退出码",
+              "retry": "安装修复 archify 或修正输入契约后重跑 render_html 幂等生成完全一致字节"
+            },
+            "leaves": [
+              "01-truth-projection#01.1",
+              "02-archify-console#02.1"
+            ]
+          },
+          {
+            "id": "T-SUBMIT-INLINE-FEEDBACK",
+            "from_state": "ARCHIFY_COMPILED_UNSIGNED",
+            "to_state": "FEEDBACK_BLOCKED_REPAIR",
+            "event": "POST /api/feedback 或 validate.sh osmp feedback <change-dir> --feedback-json",
+            "guard": "会话令牌合法（在线） ∧ 请求 6-Hash 信封与当前磁盘真源 CAS 一致 ∧ items 非空且含精确锚点",
+            "action": "原子写入绑定 target_semantic_sha256 的 .osmp/feedback.json（若同哈希锁存在则吊销），使 osmp step 进入 OMEGA_PLAN_REPAIR (FEEDBACK_PENDING)",
+            "op": "add",
+            "failure_post": {
+              "disk": "令牌错误、6-Hash 过期或 items 非法时拒绝写入或覆盖 .osmp/feedback.json",
+              "memory": "返回 403/409/400 JSON 及四要素诊断，保持服务会话存活供审阅者刷新或修正",
+              "retry": "刷新至最新真源视图重新锚定批注提交即可幂等写入"
+            },
+            "leaves": [
+              "02-archify-console#02.1",
+              "03-cas-feedback-server#03.1"
+            ]
+          },
+          {
+            "id": "T-CAS-DIRECT-SIGN",
+            "from_state": "ARCHIFY_COMPILED_UNSIGNED",
+            "to_state": "SIGNED_LOCKED",
+            "event": "POST /api/sign 或 validate.sh osmp sign",
+            "guard": "6-Hash 信封 CAS 一致 ∧ 当前哈希无未决 feedback.json ∧ approved_units 100% 覆盖 derive_review_units ∧ 首日红锚为红",
+            "action": "原子写入 .osmp/plan.lock.json 并重编物理四件套与 SIGNED 态证据控制台",
+            "op": "modify",
+            "failure_post": {
+              "disk": "视图过期（409）、存在未决批注或漏批任一焦点时拒绝创建或改写 plan.lock.json",
+              "memory": "返回精确规则号（osmp:视图真源过期 / osmp:存在未决批注 / osmp:审阅焦点未确认）与四要素诊断",
+              "retry": "清除异议或刷新确认全部焦点单元后再次提交即幂等落锁"
+            },
+            "leaves": [
+              "01-truth-projection#01.1",
+              "03-cas-feedback-server#03.1"
+            ]
+          },
+          {
+            "id": "T-CAS-STAGE-B-RULE",
+            "from_state": "STAGE_B_RULING_PENDING",
+            "to_state": "STAGE_B_RULED",
+            "event": "POST /api/rule 或 validate.sh osmp rule（支持携带 reject 原位批注 notes[]）",
+            "guard": "6-Hash 信封 CAS 匹配当前 plan_sha256/cand_tree_sha256/counterexamples_sha256 ∧ 硬阻断未豁免 ∧ waive/fold_as_law 满足 R48",
+            "action": "将三态裁决与原位批注 notes[] 原子落盘至单一 .osmp/rulings.json，若含 reject 则失效关联工单收据并将精确批注透传回 S2 返工提示",
+            "op": "modify",
+            "failure_post": {
+              "disk": "信封过期或违反 R48 时拒绝写入 .osmp/rulings.json 且不误删既有已证工单收据",
+              "memory": "返回 409 VIEW_STALE 或 400 osmp:反例裁决非法 诊断信息",
+              "retry": "刷新对齐最新反例快照并补全必填理由或定律目标后重交即幂等生效"
+            },
+            "leaves": [
+              "02-archify-console#02.1",
+              "03-cas-feedback-server#03.1"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "contracts": [
+    {
+      "id": "C46",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "01-truth-projection",
+      "title": "单一规范化投影 CanonicalReviewProjection、全局 1:1 稳定 ID 同构与 6-Hash 真源信封计算",
+      "when": "从 Plan IR、probe.json、工作树代码快照与 counterexamples.json 构建审阅投影与真源信封",
+      "then": "导出全局唯一稳定 Archify ID、同源分桶爆炸半径计数、1-Hop 诱导子图与 100% 闭合 derive_review_units 的面板映射，并确定性计算 6-Hash 真源信封（plan_semantic_sha256、ack_digest、base_commit、probe_sha256、cand_tree_sha256、counterexamples_sha256）",
+      "witness": "test",
+      "leaf": "01-truth-projection#01.1",
+      "test": "test_builds_canonical_projection_1hop_induced_subgraphs_and_truth_envelope",
+      "command": "python3 -m unittest tests.test_plan_ir.TestPlanIR.test_builds_canonical_projection_1hop_induced_subgraphs_and_truth_envelope tests.test_plan_ir.TestPlanIR.test_truth_envelope_changes_on_any_upstream_artifact_mutation -v"
+    },
+    {
+      "id": "C47",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "02-archify-console",
+      "title": "基于 Archify 硬依赖的一页式 Explainer 证据控制台、Architecture Delta 三态图与零孤岛双向交互",
+      "when": "调用 logical_view.render_html 编译 Stage-A 与 Stage-B 离线审阅台",
+      "then": "硬校验 archify CLI 就绪（缺失报 view:archify依赖缺失），单向编译并通过 archify finalize explainer 与 compare architecture 校验（失败报 view:archify编译失败 且不污染目标文件），原子输出零外部 CDN、零 emoji、零 6-Tab 孤岛、零重型播放器、零截断的单轴证据控制台（含 #answer 结论先行、左 Steps/Diff 右 1-Hop 超集图、Architecture Delta 模态抽屉、6-Hash 信封、内容寻址 localStorage、J/K/Space/C 键盘流及划词/节点原位批注），并落盘 .osmp/archify/view-manifest.json 支持 check_view_drift",
+      "witness": "test",
+      "leaf": "02-archify-console#02.1",
+      "test": "test_renders_archify_explainer_console_delta_and_decision_dock",
+      "command": "python3 -m unittest tests.test_logical_view.TestLogicalView.test_renders_archify_explainer_console_delta_and_decision_dock tests.test_logical_view.TestLogicalView.test_rejects_missing_or_broken_archify_dependency tests.test_logical_view.TestLogicalView.test_rejects_failed_archify_compile_without_clobbering_target -v"
+    },
+    {
+      "id": "C48",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "03-cas-feedback-server",
+      "title": "6-Hash CAS 视图防过期门控（409 VIEW_STALE）、.osmp/feedback.json 无状态返工回路与 Stage-B 批注并入裁决",
+      "when": "通过 osmp review（/api/status、/api/sign、/api/feedback、/api/rule）或 CLI（osmp sign、osmp feedback、osmp rule、osmp step）提交审阅动作",
+      "then": "实时比对请求 6-Hash 信封与磁盘真源（失配返 409 osmp:视图真源过期 ✗R29），Stage-A 批注写入绑定 target_semantic_sha256 的 .osmp/feedback.json 后硬拦截 osmp sign（osmp:存在未决批注 ✗R42）并驱动 v2/v3 osmp step 纯函数返回 OMEGA_PLAN_REPAIR（FEEDBACK_PENDING）直至 plan.json 哈希演进，Stage-B reject 原位批注 notes[] 原子写入 .osmp/rulings.json 并失效关联已证工单收据",
+      "witness": "test",
+      "leaf": "03-cas-feedback-server#03.1",
+      "test": "test_feedback_blocks_sign_routes_omega_repair_and_lifts_on_plan_evolution",
+      "command": "python3 -m unittest tests.test_osmp_stepper.TestOsmpStepper.test_feedback_blocks_sign_routes_omega_repair_and_lifts_on_plan_evolution tests.test_osmp_stepper.TestOsmpStepper.test_cas_rejects_stale_truth_envelope_with_409 tests.test_osmp_stepper.TestOsmpStepper.test_sign_rejects_when_pending_feedback_matches_current_sha -v"
+    },
+    {
+      "id": "C49",
+      "kind": "MUST",
+      "capability": "gates",
+      "domain": "04-docs-checkcov-e2e",
+      "title": "新增四条规则 checkcov 降级击杀闭合、技能四件套文档接线 Archify 证据控制台及自举端到端验收",
+      "when": "运行 checkcov、antipattern coverage、test_docs_wiring 与端到端直译症状锚",
+      "then": "scripts/rules.tsv 完整登记 view:archify依赖缺失、view:archify编译失败、osmp:视图真源过期、osmp:存在未决批注 并 100% 击杀降级变异，SKILL.md、apply-orchestration.md、review-checklist.md、scripts/validate.sh 完整接线 archify 一等依赖、osmp feedback 与 6-Hash CAS 真源对齐协议且兼容 C26/C36/C41/C45，本变更自举产物与全仓 selftest 全绿",
+      "witness": "test",
+      "leaf": "04-docs-checkcov-e2e#04.1",
+      "test": "test_skill_wires_archify_evidence_console_cas_and_feedback_loop",
+      "command": "python3 -m unittest tests.test_docs_wiring.TestDocsWiring.test_skill_wires_archify_evidence_console_cas_and_feedback_loop tests.test_docs_wiring.TestDocsWiring.test_docs_wiring_rejects_missing_archify_or_feedback_protocol tests.test_archify_evidence_console_direct -v"
+    }
+  ],
+  "domains": [
+    {
+      "id": "01-truth-projection",
+      "milestone": "M1: CanonicalReviewProjection 同源投影与 6-Hash 真源信封底座",
+      "responsibility": "在 scripts/plan_ir.py 实现 safe_archify_id、compute_truth_envelope 与 build_canonical_review_projection，保证全局 1:1 稳定 ID、1-Hop 诱导子图、分桶统计计数与 derive_review_units 严格同源闭合",
+      "depends_on": [],
+      "interface": "plan_ir.safe_archify_id(raw_id) -> str / plan_ir.compute_truth_envelope(change_dir, plan=None, repo_root=None) -> dict / plan_ir.build_canonical_review_projection(plan, probe=None, git_diff=None, counterexamples=None) -> dict",
+      "forbidden": "禁止在 plan_ir 中导入 osmp/logical_view/ephemeral_engine，禁止输出 SAFE/LOW RISK 等机器越权风险评语，禁止有损截断任何端口签名或状态字段",
+      "capability": "gates",
+      "design_notes": "safe_archify_id 对已满足 ^[a-zA-Z][a-zA-Z0-9_-]*$ 的 ID 原样保留，对含 :/#. 等符号的复合 ID 编码确定性可读前缀加短哈希后缀确保单射零碰撞；build_canonical_review_projection 统一输出 base_architecture_spec、head_architecture_spec、attention_slices（按 Stage-B 硬阻断/反例 -> 暗耦合与破坏性契约/核心边界 1-Hop 诱导子图 -> ADR 取舍 -> 时序与异常三态状态机 -> 并发波次泳道排序）、summary_buckets 与 unit_bijection_map；compute_truth_envelope 统一计算 6-Hash（缺省文件记 NONE）。",
+      "leaves": [
+        {
+          "id": "01.1",
+          "goal": "扩展 scripts/plan_ir.py 导出 CanonicalReviewProjection 同源投影、1-Hop 诱导子图与 6-Hash 真源信封并补齐单测",
+          "symptom_ids": ["P1", "P2", "P4"],
+          "depends_on": [],
+          "touches": [
+            "scripts/plan_ir.py",
+            "tests/test_plan_ir.py"
+          ],
+          "verify": "python3 -m unittest tests.test_plan_ir.TestPlanIR.test_builds_canonical_projection_1hop_induced_subgraphs_and_truth_envelope tests.test_plan_ir.TestPlanIR.test_truth_envelope_changes_on_any_upstream_artifact_mutation -v",
+          "anchors": {
+            "pos": [
+              "test_builds_canonical_projection_1hop_induced_subgraphs_and_truth_envelope"
+            ],
+            "neg": [
+              "test_truth_envelope_changes_on_any_upstream_artifact_mutation"
+            ],
+            "consumer": "scripts/logical_view.py#plan_ir"
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-archify-console",
+      "milestone": "M2: Archify Explainer 证据控制台、Architecture Delta 与 OSMP Decision Dock 编译器",
+      "responsibility": "重写 scripts/logical_view.py 删除手搓 SVG/6-Tab/播放器代码，接入 resolve_archify_cli 硬依赖与 archify finalize explainer / compare architecture 原子编译，注入极薄 OSMP Decision Dock（单行顶栏、6-Hash 信封、内容寻址 localStorage、J/K/Space/C 键盘流、划词/节点原位批注、Stage-B 三态裁决与 Architecture Delta 抽屉）并同步更新视图单测",
+      "depends_on": [
+        "01-truth-projection#01.1"
+      ],
+      "interface": "logical_view.resolve_archify_cli() -> tuple / logical_view.render_html(change_dir, output_path=None) -> tuple / logical_view.check_view_drift(change_dir) -> tuple",
+      "forbidden": "禁止保留 6-Tab 孤岛、_wrap_pan_viewport 滚轮劫持框或时间轴重型播放器，禁止在 archify 缺失或失败时静默回退手搓 HTML，禁止外部 CDN 引用或 emoji 字符，禁止把会话令牌落盘静态 HTML",
+      "capability": "gates",
+      "design_notes": "保留 compute_work_orders、ready_work_orders、batch_by_wave_concurrency、group_touch_components、lock_status_of、build_cli_commands（新增 feedback_cmd_prefix）公开接口完全兼容；render_html 在 .osmp/archify/ 写入规范化 review.explainer.json 与 base/head.architecture.json，带 ARCHIFY_UPDATE_CHECK_DISABLED=1 与 ARCHIFY_UPDATE_NOTICE_DISABLED=1 调用 archify（对相同 (archify_version, spec_sha256) 可复用本地内容寻址确定性缓存加速重复编译，但每次均执行 unit_id 双射断言与原子 os.replace 并写 .osmp/archify/view-manifest.json）；前端注入 #osmp-truth-envelope、顶栏状态/焦点进度/Delta 模态按钮/自适应主 CTA（签字/返工批注/反例裁决）、各决策面板右上角 data-unit-id 确认开关与 [C 批注] 按钮，桥接 Archify CSS.highlights 划词批注至内容寻址 localStorage 命名空间 osmp:v3:<change>:<plan_sha>:<ce_sha>，并同步升级 test_logical_view.py、test_diagram_review_direct.py 与 test_arch_logic_delta_direct.py。",
+      "leaves": [
+        {
+          "id": "02.1",
+          "goal": "重构 scripts/logical_view.py 为 Archify 一页式证据控制台与 Architecture Delta 原子编译器并同步升级三套视图测试",
+          "symptom_ids": ["P1", "P2", "P3", "P4"],
+          "depends_on": [
+            "01-truth-projection#01.1"
+          ],
+          "touches": [
+            "scripts/logical_view.py",
+            "tests/test_logical_view.py",
+            "tests/test_diagram_review_direct.py",
+            "tests/test_arch_logic_delta_direct.py"
+          ],
+          "verify": "python3 -m unittest tests.test_logical_view.TestLogicalView.test_renders_archify_explainer_console_delta_and_decision_dock tests.test_logical_view.TestLogicalView.test_rejects_missing_or_broken_archify_dependency tests.test_logical_view.TestLogicalView.test_rejects_failed_archify_compile_without_clobbering_target -v",
+          "anchors": {
+            "pos": [
+              "test_renders_archify_explainer_console_delta_and_decision_dock"
+            ],
+            "neg": [
+              "test_rejects_missing_or_broken_archify_dependency",
+              "test_rejects_failed_archify_compile_without_clobbering_target"
+            ],
+            "consumer": "scripts/osmp.py#logical_view"
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-cas-feedback-server",
+      "milestone": "M3: 6-Hash CAS 微服务端、无状态 .osmp/feedback.json 返工回路与 Stage-B 批注透传",
+      "responsibility": "升级 scripts/osmp.py、scripts/ephemeral_engine.py、scripts/antipattern.py 与 references/anti-patterns/registry.tsv，实现 /api/status 实时 6-Hash 输出、/api/sign 与 /api/feedback 与 /api/rule 的 409 VIEW_STALE CAS 硬门、osmp feedback CLI、未决批注拒签并路由 OMEGA_PLAN_REPAIR，以及 Stage-B reject 原位批注 notes[] 落盘与工单收据失效",
+      "depends_on": [
+        "01-truth-projection#01.1"
+      ],
+      "interface": "osmp.cmd_feedback(change_dir, feedback_input, repo_root=None) -> tuple / osmp.active_feedback_of(change_dir, plan_sha) -> Optional[dict] / POST /api/feedback {token, envelope, items}",
+      "forbidden": "禁止创建或读取任何 state.json，禁止在存在同哈希未决 feedback.json 时放行 osmp sign，禁止在 6-Hash 信封失配时落盘任何锁或裁决文件",
+      "capability": "gates",
+      "design_notes": "GET /api/status 新增 truth_envelope 与 pending_feedback 字段；当请求体携带 envelope（或 target_semantic_sha256 / counterexamples_sha256 等字段）与当前 compute_truth_envelope 失配时，/api/sign、/api/feedback、/api/rule 返回 HTTP 409 与规则 osmp:视图真源过期（✗R29），未携带 envelope 的旧调用仅校验其显式传入的 sha256/ack 以保既有编程接口向后兼容；active_feedback_of 读取 .osmp/feedback.json，当 items 非空且 target_semantic_sha256 == plan_sha 时，cmd_sign 与 sign_v3 报 osmp:存在未决批注（✗R42）拒签，cmd_step 与 derive_v3_step_state 返回 NEXT_TASK_TYPE: OMEGA_PLAN_REPAIR（SUBSTATE: FEEDBACK_PENDING）并逐条打印人类批注锚点；Stage-B apply_rulings 支持在 reject 项保存 notes[] 并清理关联已证工单 .osmp/proven/<WO>.json，同时同步更新 test_v3_review_and_concurrency.py 与 test_v3_ephemeral_e2e.py。",
+      "leaves": [
+        {
+          "id": "03.1",
+          "goal": "升级 scripts/osmp.py、scripts/ephemeral_engine.py 与反模式注册表实现 6-Hash CAS 门控、osmp feedback 返工回路与 Stage-B 批注透传",
+          "symptom_ids": ["P1", "P2", "P4"],
+          "depends_on": [
+            "01-truth-projection#01.1"
+          ],
+          "touches": [
+            "scripts/osmp.py",
+            "scripts/ephemeral_engine.py",
+            "scripts/antipattern.py",
+            "references/anti-patterns/registry.tsv",
+            "tests/test_osmp_stepper.py",
+            "tests/test_v3_review_and_concurrency.py",
+            "tests/test_v3_ephemeral_e2e.py"
+          ],
+          "verify": "python3 -m unittest tests.test_osmp_stepper.TestOsmpStepper.test_feedback_blocks_sign_routes_omega_repair_and_lifts_on_plan_evolution tests.test_osmp_stepper.TestOsmpStepper.test_cas_rejects_stale_truth_envelope_with_409 tests.test_osmp_stepper.TestOsmpStepper.test_sign_rejects_when_pending_feedback_matches_current_sha -v",
+          "anchors": {
+            "pos": [
+              "test_feedback_blocks_sign_routes_omega_repair_and_lifts_on_plan_evolution"
+            ],
+            "neg": [
+              "test_cas_rejects_stale_truth_envelope_with_409",
+              "test_sign_rejects_when_pending_feedback_matches_current_sha"
+            ],
+            "consumer": "scripts/osmp.py#ephemeral_engine"
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-docs-checkcov-e2e",
+      "milestone": "M4: checkcov 四规则降级击杀、技能文档四件套接线与全链路自举闭合",
+      "responsibility": "在 scripts/rules.tsv 登记四条新规则负例通过 checkcov 变异击杀，更新 SKILL.md、apply-orchestration.md、review-checklist.md 与 scripts/validate.sh 接线 archify 一等依赖、osmp feedback 与 6-Hash CAS 协议，重编本变更 Archify 证据控制台并全通直译锚与 selftest",
+      "depends_on": [
+        "02-archify-console#02.1",
+        "03-cas-feedback-server#03.1"
+      ],
+      "interface": "scripts/validate.sh osmp feedback <change-dir> --feedback-json '<json>' / scripts/validate.sh checkcov scripts/rules.tsv",
+      "forbidden": "禁止遗漏任何新增 verdict 规则的 rules.tsv 降级击杀登记，禁止破坏 C26/C36/C41/C45 既有文档接线断言，禁止篡改已锁定的首日症状锚测试文件 AST",
+      "capability": "gates",
+      "design_notes": "在 scripts/rules.tsv 登记 view:archify依赖缺失、view:archify编译失败、osmp:视图真源过期、osmp:存在未决批注 四行负例；在 scripts/validate.sh 用法行与 osmp 分发中补充 feedback 子命令说明；在 SKILL.md、apply-orchestration.md、review-checklist.md 写明 archify 硬依赖、Explainer 证据控制台 + 1-Hop 超集 + Architecture Delta、6-Hash CAS 真源对齐与 .osmp/feedback.json 双向批注返工协议（保留既有必检词条并新增 C49 正反接线测试）。",
+      "leaves": [
+        {
+          "id": "04.1",
+          "goal": "登记 scripts/rules.tsv 四条新增规则过 checkcov，更新技能四件套文档接线并完成自举与全仓回归闭合",
+          "symptom_ids": ["P1", "P2", "P3", "P4"],
+          "depends_on": [
+            "02-archify-console#02.1",
+            "03-cas-feedback-server#03.1"
+          ],
+          "touches": [
+            "scripts/rules.tsv",
+            "scripts/validate.sh",
+            "SKILL.md",
+            "apply-orchestration.md",
+            "review-checklist.md",
+            "tests/test_docs_wiring.py",
+            "tests/test_antipattern.py"
+          ],
+          "verify": "python3 -m unittest tests.test_docs_wiring.TestDocsWiring.test_skill_wires_archify_evidence_console_cas_and_feedback_loop tests.test_docs_wiring.TestDocsWiring.test_docs_wiring_rejects_missing_archify_or_feedback_protocol tests.test_archify_evidence_console_direct -v",
+          "anchors": {
+            "pos": [
+              "test_skill_wires_archify_evidence_console_cas_and_feedback_loop"
+            ],
+            "neg": [
+              "test_docs_wiring_rejects_missing_archify_or_feedback_protocol"
+            ],
+            "consumer": "scripts/validate.sh#antipattern"
+          }
+        }
+      ]
+    }
+  ],
+  "f_gates": {
+    "allowed_roots": [
+      "SKILL.md",
+      "apply-orchestration.md",
+      "review-checklist.md",
+      "references",
+      "scripts",
+      "tests",
+      "openspec"
+    ]
+  }
+}

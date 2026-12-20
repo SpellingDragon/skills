@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ⚙ 结构验证器。规则改动必跑: validate.sh selftest（正反样例内嵌自测）
-# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <report|diagnose|coverage|retire|escalate> ... (R01-R43 覆盖/四要素诊断) | osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex>) | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
+# 用法: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <report|diagnose|coverage|retire|escalate> ... (R01-R43 覆盖/四要素诊断) | osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex> | osmp feedback <change-dir> --feedback-json '<json>' | v3: probe|synth|rule|fold | archify 一等硬依赖 | 6-Hash truth_envelope/VIEW_STALE) | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest
 set -u
 PASS=0; FAIL=0
 ok(){ echo "PASS $1"; PASS=$((PASS+1)); }
@@ -753,7 +753,7 @@ case "${1:-}" in
     exit $?
     ;;
   osmp)
-    [ $# -ge 2 ] || { echo "usage: validate.sh osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex>)"; exit 2; }
+    [ $# -ge 2 ] || { echo "usage: validate.sh osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex> | osmp feedback <change-dir> --feedback-json '<json>' | v3: probe|synth|rule|fold | archify 一等硬依赖 | 6-Hash truth_envelope/VIEW_STALE)"; exit 2; }
     shift
     python3 "$(cd "$(dirname "$0")" && pwd)/osmp.py" "$@"
     exit $?
@@ -788,7 +788,7 @@ case "${1:-}" in
     exit $?
     ;;
   *)
-    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <report|diagnose|coverage|retire|escalate> ... (R01-R43 覆盖/四要素诊断) | osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex>) | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
+    echo "usage: validate.sh top|sub|orch|sub/orch|review <dir> | r-ids <file|dir> | claims|verify <change-dir> <s5|f> | wave|witness <change-dir> | comments <change-dir> [--root DIR] | antipattern <report|diagnose|coverage|retire|escalate> ... (R01-R43 覆盖/四要素诊断) | osmp <step|sign|done|compile|view|status> <change-dir> ... (osmp review <change-dir> [--no-browser] [--once] | sign <change-dir> --sha256 <hex> --ack <hex> | osmp feedback <change-dir> --feedback-json '<json>' | v3: probe|synth|rule|fold | archify 一等硬依赖 | 6-Hash truth_envelope/VIEW_STALE) | constants <change-dir> | checkcov <rules.tsv> | closure <change-dir> | runtime-evidence <manifest.tsv> | leaf ready <change-dir>|done <domain-dir> <叶号> [--cwd DIR]|status <change-dir>|guard <domain-dir> | selftest"
     exit 2
     ;;
 esac

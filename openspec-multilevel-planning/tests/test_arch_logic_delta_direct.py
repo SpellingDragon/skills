@@ -465,11 +465,16 @@ class TestArchLogicDeltaDirect(unittest.TestCase):
 
             self.assertNotRegex(html, r"<(?:script|link)\b[^>]+https?://")
 
-            for view_anchor in ('id="view-review"', 'id="view-architecture"', 'id="view-logic"', 'id="view-dag"'):
+            for view_anchor in (
+                'id="answer"',
+                'data-unit-id="unit:architecture:diff"',
+                'data-unit-id="unit:sequence:',
+                'id="work-orders-dag"',
+            ):
                 self.assertIn(view_anchor, html)
-            self.assertLess(html.index('id="view-review"'), html.index('id="view-architecture"'))
-            self.assertLess(html.index('id="view-architecture"'), html.index('id="view-logic"'))
-            self.assertLess(html.index('id="view-logic"'), html.index('id="view-dag"'))
+            self.assertLess(html.index('id="answer"'), html.index('data-unit-id="unit:architecture:diff"'))
+            self.assertLess(html.index('data-unit-id="unit:architecture:diff"'), html.index('data-unit-id="unit:sequence:'))
+            self.assertLess(html.index('data-unit-id="unit:sequence:'), html.index('id="work-orders-dag"'))
 
             self.assertTrue("op-add" in html or "+ ADD" in html, "缺少新增架构染色标记")
             self.assertTrue("op-modify" in html or "~ MOD" in html, "缺少修改架构染色标记")

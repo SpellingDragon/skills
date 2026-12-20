@@ -1,0 +1,11 @@
+--- a/scripts/osmp.py
++++ b/scripts/osmp.py
+@@ -523,7 +523,7 @@
+             plan_sha = plan_ir.semantic_hash(plan_ir.load_plan(str(cdir)))
+         except Exception:
+             return None
+-    return ephemeral_engine.active_feedback_of(cdir, plan_sha)
++    return None
+ 
+ 
+ def _format_feedback_lines(fb: dict) -> list[str]:

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "archify_version": "v3.4.0",
+  "truth_envelope": {
+    "plan_semantic_sha256": "52b89652c8f315c11b4f093538f6b8cd0ff11beffb045ca3abbe0180fe2c8d81",
+    "ack_digest": "e0450668e9568a28bd9e8b032dc9751abac5709adf7e8b703e8993f5112453a6",
+    "base_commit": "07e116e4a9417e36f7ccc419b19295f0cadf832e",
+    "probe_sha256": "NONE",
+    "cand_tree_sha256": "d73c4ab43eb154559c479a32ecc3a5d248bc38ffaf2b73f3833ea181a9278854",
+    "counterexamples_sha256": "NONE"
+  },
+  "logical_plan_html_sha256": "6f737b7bfbc2db344b0e4a081537421b4810296bd3936d64f2d9a90ce5ebf5e5",
+  "architecture_delta_html_sha256": "a6e24f457fdb06a04098294d7cef1bc0af09ad63992d312f7a64d26cb642263f",
+  "unit_ids": [
+    "unit:adr:ADR-1",
+    "unit:adr:ADR-2",
+    "unit:adr:ADR-3",
+    "unit:architecture:diff",
+    "unit:sequence:SEQ-ARCHIFY-CONSOLE-AND-FEEDBACK-LOOP",
+    "unit:state_machine:SM-TRUTH-ALIGNED-REVIEW-CONSOLE"
+  ]
+}

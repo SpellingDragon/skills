@@ -143,17 +143,18 @@ class TestDiagramReviewDirect(unittest.TestCase):
 
             self.assertNotRegex(html, r"<(?:script|link)\b[^>]+https?://")
             self.assertNotRegex(html, r"[\U0001F300-\U0001FAFF]")
+            for legacy_tok in ('class="view-tabs"', "frame-scrubber", "togglePlayer", "stepPlayer"):
+                self.assertNotIn(legacy_tok, html)
 
-            self.assertIn('data-svg-kind="adr"', html)
-            self.assertIn('data-svg-kind="architecture"', html)
-            self.assertIn('id="arch-svg"', html)
-            self.assertIn("<ellipse", html)
-            self.assertIn('data-svg-kind="sequence"', html)
-            self.assertIn('data-svg-kind="state_machine"', html)
+            self.assertIn('data-archify-artifact="explainer"', html)
+            self.assertIn('id="answer"', html)
+            self.assertIn('id="osmp-truth-envelope"', html)
+            self.assertIn('id="osmp-delta-dialog"', html)
+            self.assertIn('id="work-orders-dag"', html)
+            self.assertTrue((change_dir / ".osmp" / "archify" / "ARCHITECTURE_DELTA.html").is_file())
+            self.assertIn("<svg", html)
             for pill in ("DISK", "MEM", "RETRY"):
                 self.assertIn(pill, html)
-            self.assertIn('data-svg-kind="work_order_dag"', html)
-            self.assertIn('id="wo-dag-svg"', html)
 
             self.assertTrue(hasattr(plan_ir, "derive_review_units"), "plan_ir 缺少 derive_review_units")
             units = plan_ir.derive_review_units(v2_plan)

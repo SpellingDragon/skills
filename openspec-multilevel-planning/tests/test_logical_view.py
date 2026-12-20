@@ -49,11 +49,15 @@ class TestLogicalView(unittest.TestCase):
             out_file = change / "LOGICAL_PLAN.html"
             self.assertTrue(out_file.is_file())
             self.assertNotRegex(html, r'<(?:script|link)\b[^>]+https?://')
+            self.assertNotRegex(html, r"[\U0001F300-\U0001FAFF]")
+            for legacy_tok in ('class="view-tabs"', "frame-scrubber", "togglePlayer", "stepPlayer"):
+                self.assertNotIn(legacy_tok, html)
             for marker in (
-                'id="view-review"',
-                'id="view-architecture"',
-                'id="view-logic"',
-                'id="view-dag"',
+                'data-archify-artifact="explainer"',
+                'id="answer"',
+                'id="osmp-truth-envelope"',
+                'id="osmp-decision-bar"',
+                'id="osmp-delta-dialog"',
                 "op-add",
                 "+ ADD",
                 "op-modify",
@@ -64,16 +68,20 @@ class TestLogicalView(unittest.TestCase):
                 "projection",
                 "--ack",
                 "checkbox",
-                "wo-drawer",
                 "<svg",
                 "01-core#01.1",
                 "01-core#01.2",
                 "UNSIGNED",
+                'id="work-orders-dag"',
             ):
                 self.assertIn(marker, html)
-            self.assertLess(html.index('id="view-review"'), html.index('id="view-architecture"'))
-            self.assertLess(html.index('id="view-architecture"'), html.index('id="view-logic"'))
-            self.assertLess(html.index('id="view-logic"'), html.index('id="view-dag"'))
+            idx_answer = html.index('id="answer"')
+            idx_arch = html.index('data-unit-id="unit:architecture:diff"')
+            idx_seq = html.index('data-unit-id="unit:sequence:')
+            idx_wo = html.index('id="work-orders-dag"')
+            self.assertLess(idx_answer, idx_arch)
+            self.assertLess(idx_arch, idx_seq)
+            self.assertLess(idx_seq, idx_wo)
 
     def test_directory_touch_merges_with_files_beneath_it(self):
         logical_view = load_logical_view()
@@ -140,14 +148,8 @@ class TestLogicalView(unittest.TestCase):
         from tests.test_arch_logic_delta_direct import sample_v2_plan_dict, setup_v2_demo_repo
 
         self.assertTrue(hasattr(logical_view, "build_cli_commands"), "logical_view 缺少 build_cli_commands")
-        for fn_name in (
-            "_render_adr_svg",
-            "_render_architecture_svg",
-            "_render_sequence_svg",
-            "_render_state_machine_svg",
-            "_render_work_order_dag_svg",
-        ):
-            self.assertTrue(hasattr(logical_view, fn_name), f"logical_view 缺少 {fn_name}")
+        self.assertTrue(hasattr(logical_view, "resolve_archify_cli"), "logical_view 缺少 resolve_archify_cli")
+        self.assertTrue(hasattr(logical_view, "check_view_drift"), "logical_view 缺少 check_view_drift")
 
         validate_sh_abs = str((SCRIPTS / "validate.sh").resolve())
         plan = sample_v2_plan_dict()
@@ -166,23 +168,26 @@ class TestLogicalView(unittest.TestCase):
 
             self.assertNotRegex(html, r"<(?:script|link)\b[^>]+https?://")
             self.assertNotRegex(html, r"[\U0001F300-\U0001FAFF]")
+            for legacy_tok in ('class="view-tabs"', "frame-scrubber", "togglePlayer", "stepPlayer"):
+                self.assertNotIn(legacy_tok, html)
 
             for marker in (
-                'data-svg-kind="adr"',
-                'data-svg-kind="architecture"',
-                'id="arch-svg"',
-                "<ellipse",
-                'data-svg-kind="sequence"',
-                'data-svg-kind="state_machine"',
+                'data-archify-artifact="explainer"',
+                'id="answer"',
+                'id="osmp-truth-envelope"',
+                'id="osmp-decision-bar"',
+                'id="osmp-delta-dialog"',
+                'id="work-orders-dag"',
+                "<svg",
                 "DISK",
                 "MEM",
                 "RETRY",
-                'data-svg-kind="work_order_dag"',
-                'id="wo-dag-svg"',
                 "<details",
                 "execCommand",
                 "/api/sign",
-                "__OSMP_LIVE_REVIEW__",
+                "/api/feedback",
+                "osmp feedback",
+                "osmp:v3:",
                 validate_sh_abs,
                 str(change.resolve()),
             ):
@@ -212,11 +217,12 @@ class TestLogicalView(unittest.TestCase):
             ack = plan_ir.review_ack_digest(loaded)
 
             cmds = logical_view.build_cli_commands(str(space_change), sha, ack)
-            for k in ("validate_sh", "change_dir", "review_cmd", "sign_cmd", "step_cmd"):
+            for k in ("validate_sh", "change_dir", "review_cmd", "sign_cmd", "step_cmd", "rule_cmd_prefix", "feedback_cmd_prefix"):
                 self.assertIn(k, cmds)
                 self.assertTrue(isinstance(cmds[k], str) and cmds[k].strip(), k)
             self.assertEqual(cmds["validate_sh"], validate_sh_abs)
             self.assertEqual(cmds["change_dir"], str(space_change.resolve()))
+            self.assertIn("osmp feedback", cmds["feedback_cmd_prefix"])
 
             proc = subprocess.run(
                 cmds["sign_cmd"],
@@ -228,6 +234,142 @@ class TestLogicalView(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertTrue((space_change / ".osmp" / "plan.lock.json").is_file())
+
+    def test_renders_archify_explainer_console_delta_and_decision_dock(self):
+        import html as html_lib
+        import plan_ir
+        from tests.test_arch_logic_delta_direct import commit_all, init_git_repo, sample_v2_plan_dict
+
+        logical_view = load_logical_view()
+        long_sig = (
+            "reconcile_archify_console_with_six_hash_cas_envelope("
+            "change_dir: str, expected_envelope: dict, allow_feedback: bool = True, "
+            "retry_limit: int = 3"
+            ") -> ReviewConsoleManifest"
+        )
+        self.assertGreater(len(long_sig), 130)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "svc.py").write_text("VALUE = 1\n", encoding="utf-8")
+            env = init_git_repo(repo)
+            commit_all(repo, env, "baseline")
+
+            marker = "LIVE_DIFF_MARKER_LOGICAL_VIEW_CONSOLE"
+            (repo / "src" / "svc.py").write_text(f"{marker} = 2\n", encoding="utf-8")
+
+            change = repo / "openspec" / "changes" / "console-v3"
+            change.mkdir(parents=True)
+            plan = sample_v2_plan_dict()
+            plan["change"] = "console-v3"
+            plan["architecture"]["modules"][0]["ports"][0]["signature"] = long_sig
+            (change / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            rc, lines, html = logical_view.render_html(str(change))
+            self.assertEqual(rc, 0, "\n".join(lines))
+
+            html_path = change / "LOGICAL_PLAN.html"
+            delta_path = change / ".osmp" / "archify" / "ARCHITECTURE_DELTA.html"
+            manifest_path = change / ".osmp" / "archify" / "view-manifest.json"
+            self.assertTrue(html_path.is_file())
+            self.assertTrue(delta_path.is_file())
+            self.assertTrue(manifest_path.is_file())
+
+            drift_rc, drift_lines = logical_view.check_view_drift(str(change))
+            self.assertEqual(drift_rc, 0, "\n".join(drift_lines))
+
+            self.assertNotRegex(html, r"<(?:script|link)\b[^>]+https?://")
+            self.assertNotRegex(html, r"[\U0001F300-\U0001FAFF]")
+            for legacy_tok in ('class="view-tabs"', "frame-scrubber", "togglePlayer", "stepPlayer", "_wrap_pan_viewport"):
+                self.assertNotIn(legacy_tok, html)
+
+            for required in (
+                'data-archify-artifact="explainer"',
+                'id="answer"',
+                'id="osmp-truth-envelope"',
+                'id="osmp-decision-bar"',
+                'id="osmp-delta-dialog"',
+                "osmp:v3:",
+                "/api/feedback",
+                "osmp feedback",
+                "<svg",
+            ):
+                self.assertIn(required, html)
+
+            unescaped = html_lib.unescape(html)
+            self.assertIn(long_sig, unescaped)
+            self.assertIn(marker, unescaped)
+
+            ans_start = html.index('id="answer"')
+            ans_end = html.index("</section>", ans_start)
+            ans_slice = html[ans_start:ans_end]
+            for banned in ("SAFE", "LOW RISK", "MERGEABLE", "NO IMPACT", "VERIFIED PR"):
+                self.assertNotIn(banned, ans_slice)
+
+            units = plan_ir.derive_review_units(plan)
+            self.assertGreater(len(units), 0)
+            for u in units:
+                uid = u["unit_id"]
+                self.assertIn(f'data-unit-id="{uid}"', html)
+                self.assertIn(f'data-jump-unit="{uid}"', html)
+
+            plan["contracts"][0]["then"] += "（漂移检测）"
+            (change / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            drift_rc2, drift_lines2 = logical_view.check_view_drift(str(change))
+            self.assertNotEqual(drift_rc2, 0, "\n".join(drift_lines2))
+
+    def test_rejects_missing_or_broken_archify_dependency(self):
+        import os
+
+        logical_view = load_logical_view()
+        with tempfile.TemporaryDirectory() as tmp:
+            change, _ = make_view_change(tmp)
+            old_val = os.environ.get("OSMP_ARCHIFY_BIN")
+            os.environ["OSMP_ARCHIFY_BIN"] = "/nonexistent/archify-missing"
+            try:
+                cli, err = logical_view.resolve_archify_cli()
+                self.assertIsNone(cli)
+                self.assertTrue(err.strip())
+                rc, lines, html_out = logical_view.render_html(str(change))
+            finally:
+                if old_val is None:
+                    os.environ.pop("OSMP_ARCHIFY_BIN", None)
+                else:
+                    os.environ["OSMP_ARCHIFY_BIN"] = old_val
+            self.assertNotEqual(rc, 0, "\n".join(lines))
+            self.assertTrue(
+                any(line.startswith("FAIL ") and line.endswith("[view:archify依赖缺失]") for line in lines),
+                lines,
+            )
+            self.assertEqual(html_out, "")
+            self.assertFalse((change / "LOGICAL_PLAN.html").exists())
+
+    def test_rejects_failed_archify_compile_without_clobbering_target(self):
+        import os
+
+        logical_view = load_logical_view()
+        sentinel = "SENTINEL_EXISTING_CONSOLE_HTML_DO_NOT_CLOBBER"
+        with tempfile.TemporaryDirectory() as tmp:
+            change, _ = make_view_change(tmp)
+            target = change / "LOGICAL_PLAN.html"
+            target.write_text(sentinel, encoding="utf-8")
+            old_val = os.environ.get("OSMP_ARCHIFY_FORCE_FAIL")
+            os.environ["OSMP_ARCHIFY_FORCE_FAIL"] = "1"
+            try:
+                rc, lines, html_out = logical_view.render_html(str(change))
+            finally:
+                if old_val is None:
+                    os.environ.pop("OSMP_ARCHIFY_FORCE_FAIL", None)
+                else:
+                    os.environ["OSMP_ARCHIFY_FORCE_FAIL"] = old_val
+            self.assertNotEqual(rc, 0, "\n".join(lines))
+            self.assertTrue(
+                any(line.startswith("FAIL ") and line.endswith("[view:archify编译失败]") for line in lines),
+                lines,
+            )
+            self.assertEqual(html_out, "")
+            self.assertEqual(target.read_text(encoding="utf-8"), sentinel)
 
 
 if __name__ == "__main__":

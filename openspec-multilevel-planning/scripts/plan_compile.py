@@ -709,8 +709,9 @@ def _render_orchestration(plan: dict, waves: list, existing_notes: list) -> str:
     )
 
 
-def _render_claims_tsv(plan: dict, proven: set) -> str:
+def _render_claims_tsv(plan: dict, proven: set, cdir=None) -> str:
     total_leaves = sum(len(d["leaves"]) for d in plan["domains"])
+    sym_red = str(((plan.get("symptom") or {}).get("anchor_test") or {}).get("red_log") or "").strip()
     rows = [CLAIMS_HEAD_12]
     for c in plan["contracts"]:
         dom = c.get("domain", "-")
@@ -726,16 +727,31 @@ def _render_claims_tsv(plan: dict, proven: set) -> str:
             state = "green" if (lf == "-" and len(proven) == total_leaves and total_leaves > 0) or lf in proven else "pending"
         else:
             state = "green" if lf in proven else "pending"
+        cid = str(c["id"])
+        red_log = str(c.get("red_log", "-") or "-")
+        if red_log == "-" and cdir is not None:
+            per_claim_red = f"acceptance/red/{cid}.log"
+            if (cdir / per_claim_red).is_file():
+                red_log = per_claim_red
+            elif state == "green" and sym_red and sym_red != "-" and (cdir / sym_red).is_file():
+                red_log = sym_red
+        mutation = str(c.get("mutation", "-") or "-")
+        if mutation == "-" and cdir is not None:
+            for ext in (".diff", ".patch"):
+                cand_mut = f"acceptance/mutations/{cid}{ext}"
+                if (cdir / cand_mut).is_file():
+                    mutation = cand_mut
+                    break
         rows.append("\t".join([
-            c["id"],
+            cid,
             c["kind"],
             spec_rel,
             state,
             lf,
             c.get("test", "-"),
             c.get("command", "-"),
-            c.get("red_log", "-"),
-            c.get("mutation", "-"),
+            red_log,
+            mutation,
             c.get("require", "-"),
             c.get("forbid", "-"),
             wit,
@@ -846,6 +862,10 @@ def compile_change(change_dir, repo_root=None, f_checked=None) -> tuple:
         lines.extend(v_lines)
         return 1, lines
 
+    if plan_ir.is_v3_plan(plan):
+        ok(lines, f"compile:{plan['change']} v3 轻量计划校验通过（零重文档手工台账派生）", "compile:编译完成")
+        return 0, lines
+
     proven = proven_leaves(cdir)
     waves = _compute_waves(plan)
     existing_notes = _read_existing_ledger_notes(cdir / "ORCHESTRATION.md")
@@ -864,7 +884,7 @@ def compile_change(change_dir, repo_root=None, f_checked=None) -> tuple:
         "specs/orchestration/spec.md": _render_top_spec(plan),
         "tasks.md": _render_top_tasks(plan, waves, proven, f_checked=f_checked),
         "ORCHESTRATION.md": _render_orchestration(plan, waves, existing_notes),
-        "acceptance/claims.tsv": _render_claims_tsv(plan, proven),
+        "acceptance/claims.tsv": _render_claims_tsv(plan, proven, cdir=cdir),
     }
 
     all_closure_rows = []

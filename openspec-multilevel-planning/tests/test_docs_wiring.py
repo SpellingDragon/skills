@@ -1,4 +1,4 @@
-"""文档接线（spec gates [C26], [C36] & [C41]）：SKILL / apply / review-checklist / validate.sh 接线契约校验。"""
+"""文档接线（spec gates [C26], [C36], [C41], [C45] & [C49]）：SKILL / apply / review-checklist / validate.sh 接线契约校验。"""
 import unittest
 from pathlib import Path
 
@@ -166,6 +166,42 @@ def check_diagram_review_and_direct_sign_docs(skill_text, apply_text, review_tex
     return missing
 
 
+def check_archify_evidence_console_docs(skill_text, apply_text, review_text, validate_text):
+    """返回 C49 Archify 一页式证据控制台、6-Hash CAS 防过期与无状态批注返工协议接线缺失项。"""
+    missing = []
+    doc_tokens = (
+        "archify",
+        "Explainer",
+        "Architecture Delta",
+        "CanonicalReviewProjection",
+        "6-Hash",
+        "truth_envelope",
+        "VIEW_STALE",
+        "localStorage",
+        "osmp feedback",
+        ".osmp/feedback.json",
+        "OMEGA_PLAN_REPAIR",
+        "notes[]",
+    )
+    for label, text in (
+        ("SKILL.md", skill_text),
+        ("apply-orchestration.md", apply_text),
+        ("review-checklist.md", review_text),
+    ):
+        for token in doc_tokens:
+            if token not in text:
+                missing.append(f"{label} 缺 {token}")
+    for token in ("archify", "osmp feedback", "6-Hash", "truth_envelope", "VIEW_STALE"):
+        if token not in validate_text:
+            missing.append(f"scripts/validate.sh 缺 {token}")
+    if "osmp feedback" in validate_text and any(
+        "osmp <step|sign|done|compile|view|status>" in line and "osmp feedback" not in line
+        for line in validate_text.splitlines()
+    ):
+        missing.append("scripts/validate.sh 存在未接线 osmp feedback 的 osmp 用法行")
+    return missing
+
+
 def read(path):
     return path.read_text(encoding="utf-8")
 
@@ -275,6 +311,46 @@ class TestDocsWiring(unittest.TestCase):
                 "scripts/validate.sh 缺 osmp review <change-dir>" in missing_partial
                 or "scripts/validate.sh 存在未接线 osmp review <change-dir> 的 osmp 用法行" in missing_partial
             )
+
+    def test_skill_wires_archify_evidence_console_cas_and_feedback_loop(self):
+        self.assertEqual(
+            [],
+            check_archify_evidence_console_docs(
+                read(SKILL),
+                read(APPLY),
+                read(REVIEW),
+                read(VALIDATE),
+            ),
+        )
+
+    def test_docs_wiring_rejects_missing_archify_or_feedback_protocol(self):
+        missing = check_archify_evidence_console_docs(
+            drop_lines(drop_lines(drop_lines(read(SKILL), "archify"), "osmp feedback"), "VIEW_STALE"),
+            drop_lines(drop_lines(drop_lines(read(APPLY), "archify"), "osmp feedback"), "6-Hash"),
+            drop_lines(drop_lines(drop_lines(read(REVIEW), "archify"), "osmp feedback"), "6-Hash"),
+            drop_lines(drop_lines(drop_lines(read(VALIDATE), "archify"), "osmp feedback"), "VIEW_STALE"),
+        )
+        self.assertIn("SKILL.md 缺 archify", missing)
+        self.assertIn("SKILL.md 缺 osmp feedback", missing)
+        self.assertIn("SKILL.md 缺 VIEW_STALE", missing)
+        self.assertIn("apply-orchestration.md 缺 archify", missing)
+        self.assertIn("apply-orchestration.md 缺 osmp feedback", missing)
+        self.assertIn("apply-orchestration.md 缺 6-Hash", missing)
+        self.assertIn("review-checklist.md 缺 archify", missing)
+        self.assertIn("review-checklist.md 缺 osmp feedback", missing)
+        self.assertIn("review-checklist.md 缺 6-Hash", missing)
+        self.assertIn("scripts/validate.sh 缺 archify", missing)
+        self.assertIn("scripts/validate.sh 缺 osmp feedback", missing)
+        self.assertIn("scripts/validate.sh 缺 VIEW_STALE", missing)
+
+        partial_validate = read(VALIDATE).replace("osmp feedback", "osmp_fb_removed", 1)
+        missing_partial = check_archify_evidence_console_docs(
+            read(SKILL),
+            read(APPLY),
+            read(REVIEW),
+            partial_validate,
+        )
+        self.assertIn("scripts/validate.sh 存在未接线 osmp feedback 的 osmp 用法行", missing_partial)
 
 
 if __name__ == "__main__":

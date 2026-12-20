@@ -21,6 +21,7 @@ R14	enforced	closure:入口指测试	用测试文件、桩或 monkeypatch 伪造
 R15	unjudged	-	编辑工具返回成功但发生空文件、占位符残留或延迟落盘，后续命令读到残缺状态却误判完成	落盘后立即运行 after-write.sh 校验行数、末尾三行与关键符号锚点，确认真实写盘	连续3轮零命中且文件写入统一经后置锚点校验封装
 R16	unjudged	-	测试强依赖未隔离的全局状态（sys.modules、环境变量、单例缓存），单跑全绿而全量跑随顺序污染变红	独立审者检查并改写脆弱全局态断言为显式状态保存恢复或独立子进程隔离校验	连续3轮零命中且全局态污染检测纳入测试框架钩子
 R17	unjudged	-	多并发代理同时读写共享文件、锁、包环境或端口，各自自洽而合体产生覆盖踩踏与乱账	独立审者依据 touches 连通分量合单或串行化共享写面，隔离临时目录并回滚越界修改	连续3轮零命中且 osmp 写面隔离与合单门禁升格为 enforced
+R17	enforced	osmp:沙箱写面越界	沙箱或瞬时验证执行越出隔离目录边界，擅自修改未授权生产树或跨单写面造成并发踩踏污染	回滚沙箱越界写入，将临时验证脚本与产物严格收束在 Sandbox_ephemeral/harness/ 内后重跑校准	连续3轮零命中且对应负例降级回放仍被击杀
 R18	unjudged	-	资源划拨只记占用未记等待队列，锁或独占资源释放时下游未及时消费导致闲置与欠账堆积	独立审者核对释放事件与等待队列消费者登记，确保解锁即刻触发对应就绪单派发	连续3轮零命中且调度器事件驱动解锁消费固化完成
 R19	enforced	leaf:无凭据	忽略脚本非零退出或空命中链路，在未取得有效落盘与复跑凭据前先行宣称绿灯并推进提交	禁止手工勾选 tasks.md，强制经 validate.sh leaf done 实跑留账并复核台账退出码	连续3轮零命中且对应负例降级回放仍被击杀
 R19	enforced	leaf:复跑未过	忽略脚本非零退出或空命中链路，在未取得有效落盘与复跑凭据前先行宣称绿灯并推进提交	禁止手工勾选未复跑通过的叶任务，先修复验证命令至 exit 0 再经 leaf done 落账	连续3轮零命中且对应负例降级回放仍被击杀
@@ -67,3 +68,21 @@ R43	enforced	plan:增量缺叶映射	非 keep 架构或核心逻辑增量未绑�
 R43	enforced	osmp:删除边残留依赖	架构声明 op=remove 且承载叶已交付，源码 AST 仍残留目标模块 import 形成图码脱节	在交单白名单源码中移除已删除边的残留 import 或将其路由至声明的新端口后重跑 osmp done	连续3轮零命中且对应负例降级回放仍被击杀
 R43	enforced	osmp:未声明跨模块暗边	strict_edges 闭合边界下代码私自导入架构内其他模块且未在 edges 声明契约，绕过拓扑隔离	清理未声明的跨模块暗边 import，或在规划阶段经人类重新审阅签字将合法边纳入 architecture.edges	连续3轮零命中且对应负例降级回放仍被击杀
 R43	enforced	osmp:端口符号未兑现	架构端口声明的公开符号在承载叶交单或 keep 模块源码 AST 中不存在，导致接口承诺落空	在模块对应源码顶层真实实现并导出 ports[*].symbols 声明的公开类/函数/绑定名后重跑 osmp done	连续3轮零命中且对应负例降级回放仍被击杀
+R44	enforced	plan:写面禁止目录前缀	叶任务 touches 使用目录前缀而非精确文件路径，扩大写面交集并制造伪互斥导致并发塌缩	将叶任务 touches 中的目录前缀展开为精确文件路径后重新校验 plan.json	连续3轮零命中且对应负例降级回放仍被击杀
+R44	enforced	plan:单叶多文件未声明	单叶 touches 捆绑多个文件却未声明非空 atomic_reason，粗粒度合批阻塞可并发文件簇	按单文件单机制拆分多文件叶，或确属不可拆耦合时补全非空 atomic_reason 理由	连续3轮零命中且对应负例降级回放仍被击杀
+R44	enforced	plan:禁止整域粗依赖	叶任务 depends_on 引用整域而非具体 domain#leaf 叶号，制造跨域串行栅栏压扁并发度	将整域粗依赖下沉改写为真实依赖的具体 domain#leaf 叶号列表后重验	连续3轮零命中且对应负例降级回放仍被击杀
+R45	enforced	plan:生产树禁驻留测试	未声明 allow_test_touches: true 的计划在叶 touches 中包含测试路径，把一次性变更测试写入生产树制造永久验证债	从叶 touches 移除一次性测试路径并改用 Sandbox_ephemeral/harness/ 瞬时验证，仅测试框架仓显式开启 allow_test_touches	连续3轮零命中且对应负例降级回放仍被击杀
+R45	enforced	osmp:候选树驻留测试	实施期在未授权 allow_test_touches 的候选树 Tree_cand 中新增或改动测试文件，遗留 O(t) 一次性验证债	从 Tree_cand 移除一次性测试文件并迁移至 Sandbox_ephemeral/harness/，仅将永久不变量内化至生产代码	连续3轮零命中且对应负例降级回放仍被击杀
+R46	enforced	osmp:探针脚本失格	瞬时验证探针脚本结构非法或 probe_trace/blind_pbt 实际 executed_cases 为 0，以空跑零退出码制造假绿	修复探针脚本并确保 probe_trace 与 blind_pbt 真实执行用例数大于 0 后重跑校准	连续3轮零命中且对应负例降级回放仍被击杀
+R46	enforced	osmp:切片探针漏扫	probe_slice 漏报 Tree_cand 相对 tree-base 真实修改的源码文件，触发 CALIBRATION_FAIL:SLICER_INCOMPLETE	补齐 probe_slice 切片覆盖范围，确保全部 diff 变更源码文件均纳入切片与验证追踪后重跑	连续3轮零命中且对应负例降级回放仍被击杀
+R46	enforced	osmp:双树症状未闭合	symptom_witness 在未修复的 tree-base 基线树上直接通过或未在候选树闭合，触发 CALIBRATION_FAIL:SYMPTOM_WITNESS	修正 symptom_witness 使其在 tree-base 基线树实测必红、在 Tree_cand 候选树实测必绿后重跑双树校准	连续3轮零命中且对应负例降级回放仍被击杀
+R46	enforced	osmp:变异探针失格	diff_mutator 产出空补丁或纯注释改动导致去注释源码 SHA-256 不变，触发 CALIBRATION_FAIL:MUTATOR_FAKE	改写 diff_mutator 生成改变非注释生产逻辑且改变去注释 SHA-256 的真实变异补丁后重跑校准	连续3轮零命中且对应负例降级回放仍被击杀
+R47	enforced	osmp:盲对抗视野泄露	blind-adversary 越权读取 Tree_cand 源码路径或 .osmp/ 产物，破坏基于 tree-base 与契约的盲对抗独立性	重派隔离视野的 blind-adversary，仅基于 tree-base 与 plan.json 契约重写 PBT 性质并清除一切越权引用	连续3轮零命中且对应负例降级回放仍被击杀
+R47	enforced	osmp:基线树被篡改	只读参照系 tree-base 在沙箱执行期间被写入、增删或篡改，摧毁双树症状对照与切片基准可信度	立即中止本轮校准并从只读基准重建干净 tree-base 快照，严禁任何子代理写入 tree-base	连续3轮零命中且对应负例降级回放仍被击杀
+R48	enforced	osmp:反例裁决非法	企图豁免硬校准阻断、提交无非空理由的 waive 或缺少合法 carrier/target 的 fold_as_law 裁决	禁止豁免校准硬阻断；为每条 Stage-B waive 补齐非空理由，为 fold_as_law 补全有效载体与生产落盘目标	连续3轮零命中且对应负例降级回放仍被击杀
+R48	enforced	osmp:存在未闭合反例	仍有未修复闭合的 reject 反例残留即调用 osmp fold，企图带病销毁瞬时验证沙箱	逐条修复全部 reject 反例并在双树校准与盲对抗复验通过归零后再执行 osmp fold	连续3轮零命中且对应负例降级回放仍被击杀
+R48	enforced	osmp:铁律未内化落盘	Stage-B 裁定 fold_as_law 的断言、类型或拓扑规则尚未真实写入生产源码并通过双树复验即尝试折叠	将全部 fold_as_law 声明的铁律真实内化至目标生产代码并复过双树验证后再执行 osmp fold	连续3轮零命中且对应负例降级回放仍被击杀
+R36	enforced	view:archify依赖缺失	未安装或无法执行 archify CLI，审阅台编译器缺失一等硬依赖而无法构建证据控制台	安装并确认 archify CLI 在 PATH 中可执行后重试 osmp view / osmp review	连续3轮零命中且对应负例降级回放仍被击杀
+R36	enforced	view:archify编译失败	archify finalize explainer 或 compare architecture 校验失败，产物不符合 Schema 或结构契约	按 archify stderr 报错定位 review.explainer.json 或 architecture.json 字段缺漏修复后重编，未通过前原目标 HTML 保持未覆写	连续3轮零命中且对应负例降级回放仍被击杀
+R29	enforced	osmp:视图真源过期	客户端提交的 6-Hash 真源信封与当前磁盘实时真源（plan/ack/base/probe/cand/counterexamples）任一项失配，存在陈旧视图并发覆写风险	刷新审阅台获取最新 truth_envelope 并核对变更后的逻辑图与反例后再重新提交签字、批注或裁决	连续3轮零命中且对应负例降级回放仍被击杀
+R42	enforced	osmp:存在未决批注	当前计划语义哈希对应的 .osmp/feedback.json 仍存在非空未决人类批注，直接签字将跳过人类返工诉求	由 Ω 按 osmp step 输出的 FEEDBACK_PENDING 清单修订 plan.json 使语义哈希演进，或由人类撤回清空批注后再签字	连续3轮零命中且对应负例降级回放仍被击杀

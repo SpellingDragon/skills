@@ -348,6 +348,34 @@ class TestPlanCompile(unittest.TestCase):
             self.assertNotEqual(d_rc, 0, "\n".join(d_lines))
             self.assertTrue(any(line.startswith("FAIL ") and line.endswith("[compile:清单缺失]") for line in d_lines), d_lines)
 
+    def test_compile_autobinds_on_disk_red_log_and_mutation_diff_without_mutating_plan(self):
+        plan_compile = load_plan_compile()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, change = make_compile_repo(tmp)
+            plan_path = change / "plan.json"
+            raw_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            raw_plan["contracts"][0]["red_log"] = "-"
+            raw_plan["contracts"][0]["mutation"] = "-"
+            plan_path.write_text(json.dumps(raw_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            (change / "acceptance" / "red").mkdir(parents=True, exist_ok=True)
+            (change / "acceptance" / "red" / "day1.log").write_text("FAIL: day1\n", encoding="utf-8")
+            (change / "acceptance" / "mutations").mkdir(parents=True, exist_ok=True)
+            (change / "acceptance" / "mutations" / "C1.diff").write_text("--- a/pkg/service.py\n+++ b/pkg/service.py\n", encoding="utf-8")
+
+            rc, lines = plan_compile.compile_change(str(change), repo_root=str(repo))
+            self.assertEqual(rc, 0, "\n".join(lines))
+            dom_dir = change / "changes" / "01-svc"
+            done = subprocess.run(
+                ["bash", str(SCRIPTS / "validate.sh"), "leaf", "done", str(dom_dir), "01.1", "--cwd", str(repo)],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            rc2, lines2 = plan_compile.compile_change(str(change), repo_root=str(repo))
+            self.assertEqual(rc2, 0, "\n".join(lines2))
+            claims_text = (change / "acceptance" / "claims.tsv").read_text(encoding="utf-8")
+            self.assertIn("\tacceptance/red/day1.log\tacceptance/mutations/C1.diff\t", claims_text)
+
     def test_drift_rejects_uncompiled_source_change(self):
         plan_compile = load_plan_compile()
         with tempfile.TemporaryDirectory() as tmp:

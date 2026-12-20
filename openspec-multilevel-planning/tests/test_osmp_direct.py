@@ -478,7 +478,7 @@ class TestOsmpDirect(unittest.TestCase):
             self.assertTrue(html_path.is_file(), "未生成 LOGICAL_PLAN.html")
             html = html_path.read_text(encoding="utf-8")
             self.assertNotRegex(html, r'<(?:script|link)\b[^>]+https?://')
-            for marker in ("view-review", "view-architecture", "view-logic", "view-dag", "UNSIGNED"):
+            for marker in ('data-archify-artifact="explainer"', "osmp-decision-bar", "osmp-truth-envelope", "osmp-delta-dialog", "UNSIGNED"):
                 self.assertIn(marker, html)
             review = subprocess.run(
                 ["bash", str(SCRIPTS / "validate.sh"), "review", str(change)],

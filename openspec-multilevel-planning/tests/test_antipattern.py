@@ -43,7 +43,7 @@ class TestAntipattern(unittest.TestCase):
         rc, lines = antipattern.check_coverage()
         self.assertEqual(rc, 0, "\n".join(lines))
         self.assertTrue(any(line.endswith("[antipattern:全量覆盖闭合]") for line in lines), lines)
-        self.assertTrue(any("43 项" in line for line in lines), lines)
+        self.assertTrue(any("48 项" in line for line in lines), lines)
 
         raw = [
             "PASS 忽略行 [verify:字段非空]",

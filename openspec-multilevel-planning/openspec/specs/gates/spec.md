@@ -221,3 +221,19 @@
 #### Scenario: 技能文档四件套接线图表原位审阅与双模直签协议及本变更五图自举闭合 [C45]
 - 当 检查 SKILL.md、apply-orchestration.md、review-checklist.md、scripts/validate.sh 与本变更自举产物
 - 则 完整写明 osmp review 本地一键直签与静态绝对路径双模签字协议、五类原生 SVG 图表与图上原位点批审阅规范，保持 C26/C36/C41 兼容，重绘本变更五图 LOGICAL_PLAN.html 并通过四条端到端直译症状锚
+
+#### Scenario: 单一规范化投影 CanonicalReviewProjection、全局 1:1 稳定 ID 同构与 6-Hash 真源信封计算 [C46]
+- 当 从 Plan IR、probe.json、工作树代码快照与 counterexamples.json 构建审阅投影与真源信封
+- 则 导出全局唯一稳定 Archify ID、同源分桶爆炸半径计数、1-Hop 诱导子图与 100% 闭合 derive_review_units 的面板映射，并确定性计算 6-Hash 真源信封（plan_semantic_sha256、ack_digest、base_commit、probe_sha256、cand_tree_sha256、counterexamples_sha256）
+
+#### Scenario: 基于 Archify 硬依赖的一页式 Explainer 证据控制台、Architecture Delta 三态图与零孤岛双向交互 [C47]
+- 当 调用 logical_view.render_html 编译 Stage-A 与 Stage-B 离线审阅台
+- 则 硬校验 archify CLI 就绪（缺失报 view:archify依赖缺失），单向编译并通过 archify finalize explainer 与 compare architecture 校验（失败报 view:archify编译失败 且不污染目标文件），原子输出零外部 CDN、零 emoji、零 6-Tab 孤岛、零重型播放器、零截断的单轴证据控制台（含 #answer 结论先行、左 Steps/Diff 右 1-Hop 超集图、Architecture Delta 模态抽屉、6-Hash 信封、内容寻址 localStorage、J/K/Space/C 键盘流及划词/节点原位批注），并落盘 .osmp/archify/view-manifest.json 支持 check_view_drift
+
+#### Scenario: 6-Hash CAS 视图防过期门控（409 VIEW_STALE）、.osmp/feedback.json 无状态返工回路与 Stage-B 批注并入裁决 [C48]
+- 当 通过 osmp review（/api/status、/api/sign、/api/feedback、/api/rule）或 CLI（osmp sign、osmp feedback、osmp rule、osmp step）提交审阅动作
+- 则 实时比对请求 6-Hash 信封与磁盘真源（失配返 409 osmp:视图真源过期 ✗R29），Stage-A 批注写入绑定 target_semantic_sha256 的 .osmp/feedback.json 后硬拦截 osmp sign（osmp:存在未决批注 ✗R42）并驱动 v2/v3 osmp step 纯函数返回 OMEGA_PLAN_REPAIR（FEEDBACK_PENDING）直至 plan.json 哈希演进，Stage-B reject 原位批注 notes[] 原子写入 .osmp/rulings.json 并失效关联已证工单收据
+
+#### Scenario: 新增四条规则 checkcov 降级击杀闭合、技能四件套文档接线 Archify 证据控制台及自举端到端验收 [C49]
+- 当 运行 checkcov、antipattern coverage、test_docs_wiring 与端到端直译症状锚
+- 则 scripts/rules.tsv 完整登记 view:archify依赖缺失、view:archify编译失败、osmp:视图真源过期、osmp:存在未决批注 并 100% 击杀降级变异，SKILL.md、apply-orchestration.md、review-checklist.md、scripts/validate.sh 完整接线 archify 一等依赖、osmp feedback 与 6-Hash CAS 真源对齐协议且兼容 C26/C36/C41/C45，本变更自举产物与全仓 selftest 全绿

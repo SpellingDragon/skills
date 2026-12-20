@@ -1,0 +1,13 @@
+FAIL comments:约束注释未登记 scripts/osmp.py:2817 :: 围栏 ②：架构禁止依赖边（✗R02） [comments:约束注释未登记]
+FAIL comments:约束注释未登记 scripts/osmp.py:2824 :: 围栏 ④：约束性注释必须登记见证（✗R37；已物理删除的写面条目不计范围文件缺失） [comments:约束注释未登记]
+FAIL comments:约束注释未登记 scripts/ephemeral_engine.py:1958 :: 确定性集合裁决：changed_syms -> 反向传播(UNDECLARED_BLAST) & 正向不可达(ORPHAN_SYMBOL) [comments:约束注释未登记]
+FAIL comments:约束注释未登记 scripts/ephemeral_engine.py:2266 :: Step 3a: 未变异 tree-scratch 全套验证必须全绿 [comments:约束注释未登记]
+FAIL comments:约束注释未登记 scripts/ephemeral_engine.py:3413 :: 双树 symptom_witness 始终验证（base 红、cand 绿） [comments:约束注释未登记]
+FAIL comments:约束注释未登记 tests/test_v3_review_and_concurrency.py:812 :: openspec/topology.json 尚未内化落盘该 law_target，cmd_fold 必须拦截 [comments:约束注释未登记]
+FAIL comments:约束注释未登记 tests/test_v3_review_and_concurrency.py:1042 :: Stage-B counterexamples.json: 同时包含 1 条不可豁免 hard_block 与 1 条可裁决软反例 [comments:约束注释未登记]
+FAIL comments:约束注释未登记 tests/test_v3_ephemeral_e2e.py:1586 :: S5_READY_TO_FOLD: 铁律尚未内化进 src/billing.py 前，fold 必须被 [osmp:铁律未内化落盘] 拒绝 [comments:约束注释未登记]
+FAIL osmp:叶 03-cas-feedback-server#03.1 验证未通过：FAIL leaf:03.1 验证未过（exit=1，失败事件=1），未勾选 [leaf:验证未过]
+FAIL tests.test_osmp_stepper.TestOsmpStepper.test_feedback_blocks_sign_routes_omega_repair_and_lifts_on_plan_evolution
+ok tests.test_osmp_stepper.TestOsmpStepper.test_cas_rejects_stale_truth_envelope_with_409
+ok tests.test_osmp_stepper.TestOsmpStepper.test_sign_rejects_when_pending_feedback_matches_current_sha  [osmp:叶验证未过]
+FAIL compile:派生文件被手改或缺失 ORCHESTRATION.md (✗R36) [compile:派生文件被手改]

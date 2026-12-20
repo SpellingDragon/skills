@@ -1,0 +1,22 @@
+{
+  "SKILL.md": "76258cc27dca1ba9202ce259ca43a95942623e79dfa35f958b9556f425cd07c3",
+  "apply-orchestration.md": "5693d52789cef6586bc7981e5a9e3e69a93a6b59c368b6a205028f515010aa8c",
+  "references/anti-patterns/registry.tsv": "0c1ed0fe92e75d8527bd021ce65514aa8e82b77e0491482e845a0c42917d5820",
+  "review-checklist.md": "33720fd7878b256b9baf0afd88b543fa8d80fa25bc8a16b65c9d8f44a14e376b",
+  "scripts/antipattern.py": "7033724aad660418d2606e5a421eee53a0104b80348a33da86c219788f10aa9e",
+  "scripts/ephemeral_engine.py": "e769eddc35e9849e76416f2d16b797bda73492917b3f705bf399655c4307a8f2",
+  "scripts/logical_view.py": "6abb65ec58feaff0a69a89fcea89427de3a8d5c10c278854eab0e7ca8f20a295",
+  "scripts/osmp.py": "c08dacb4dc26b46120c40212e386f3dda308f53fb3ed45a53dd1e548e441bd98",
+  "scripts/plan_ir.py": "a0534e1372581982f55ba518cb5809604b721cacd6deab8b7d10d06b99c505d6",
+  "scripts/rules.tsv": "202e1aef9c77ddd574487b51ae465062b62e1927b20f2f433dc69155228a2334",
+  "scripts/validate.sh": "7be5cc241c6d52f5151df1f53cb3e232bfff0b2fffb9b015c98a188ac3b6b669",
+  "tests/test_antipattern.py": "284ff2af7b6636c525f10b98da5a0263d0d7bc307b7d5ae0238dcaf7fb860fde",
+  "tests/test_arch_logic_delta_direct.py": "410e3ed583fa4c172b2ff9d130c28d17eae66399e88c65108474b15f1112fb30",
+  "tests/test_diagram_review_direct.py": "068e6e82d54f9a731ec1d22352369f4aece80c1e1b29a3773278d38b0586eee3",
+  "tests/test_docs_wiring.py": "eb9da9473c4f40ec4c5529e7b624080da074570270e2c1f9c362271c25102e48",
+  "tests/test_logical_view.py": "35bfe33e52612178b1df01badb9d40cde7f833af8e5fa2efae1437aa47e58f56",
+  "tests/test_osmp_stepper.py": "6a1ef0104e7efaa63d07e79ffa19b967f513692afcd6bb82f8f2aa569e128487",
+  "tests/test_plan_ir.py": "cf5f0df35e4fcbae38f7f8e50dffcfd693b44981dfefd51c7d5fa0561a282bd3",
+  "tests/test_v3_ephemeral_e2e.py": "de1372cb0fb0c62774703ca2f4d257b493d86e599f7db6f54cfb454f5f343db7",
+  "tests/test_v3_review_and_concurrency.py": "d5dc6eac73cf711e6024644e37a40e5717e4eea22c8e923410928599fe7d75f4"
+}

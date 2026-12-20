@@ -1,0 +1,11 @@
+--- a/scripts/plan_ir.py
++++ b/scripts/plan_ir.py
+@@ -1923,7 +1923,7 @@
+         "ack_digest": ack_dig,
+         "base_commit": base_commit,
+         "probe_sha256": probe_sha,
+-        "cand_tree_sha256": cand_sha,
++        "cand_tree_sha256": "MUTATED_CAND_TREE",
+         "counterexamples_sha256": ce_sha,
+     }
+ 

@@ -1,0 +1,252 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "archify-evidence-console-review — Head Architecture",
+    "output": "head.architecture.html",
+    "feedback_links": false
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "verdict",
+      "type": "security",
+      "label": "verdict",
+      "detail": "id=verdict\nop=keep\npath_prefix=scripts/verdict.py\nrole=底层统一判决出口与 OSMP_DEGRADE 变异降级钩子\nport[verdict_exit]: op=keep breaking=False signature=fail(lines, msg, rule) -> int / ok(lines, msg, rule) -> int symbols=fail,ok leaves=",
+      "sublabel": "verdict.py"
+    },
+    {
+      "id": "leaf",
+      "type": "backend",
+      "label": "leaf",
+      "detail": "id=leaf\nop=keep\npath_prefix=scripts/leaf.py\nrole=叶任务运行器验证与台账读写底座\nport[ledger_reader]: op=keep breaking=False signature=read_ledger(change_dir) -> list symbols=read_ledger leaves=",
+      "sublabel": "leaf.py"
+    },
+    {
+      "id": "witness",
+      "type": "backend",
+      "label": "witness",
+      "detail": "id=witness\nop=keep\npath_prefix=scripts/witness.py\nrole=承诺见证三分类校验门\nport[witness_gate]: op=keep breaking=False signature=check_change(change_dir) -> tuple[int, list[str]] symbols=check_change leaves=",
+      "sublabel": "witness.py"
+    },
+    {
+      "id": "comments",
+      "type": "backend",
+      "label": "comments",
+      "detail": "id=comments\nop=keep\npath_prefix=scripts/comments.py\nrole=源码约束性注释见证登记门\nport[comments_gate]: op=keep breaking=False signature=check_change(change_dir, root=None, files=None) -> tuple[int, list[str]] symbols=check_change leaves=",
+      "sublabel": "comments.py"
+    },
+    {
+      "id": "plan_ir",
+      "type": "frontend",
+      "label": "plan_ir",
+      "detail": "id=plan_ir\nop=modify\npath_prefix=scripts/plan_ir.py\nrole=Plan IR 唯一契约真源校验、CanonicalReviewProjection 同源投影与 6-Hash 真源信封计算器\nleaves=01-truth-projection#01.1\nport[plan_ir_projection_and_envelope_api]: op=modify breaking=False signature=build_canonical_review_projection(plan, probe=None, git_diff=None, counterexamples=None) -> dict / compute_truth_envelope(change_dir, plan=None, repo_root=None) -> dict / derive_review_units(plan) -> list[dict] symbols=load_plan,validate_plan,semantic_hash,derive_review_checkpoints,derive_review_units,review_ack_digest,safe_archify_id,compute_truth_envelope,build_canonical_review_projection leaves=01-truth-projection#01.1",
+      "sublabel": "plan_ir.py",
+      "tag": "modified"
+    },
+    {
+      "id": "plan_compile",
+      "type": "backend",
+      "label": "plan_compile",
+      "detail": "id=plan_compile\nop=keep\npath_prefix=scripts/plan_compile.py\nrole=向下物理层 OpenSpec 四件套与防漂移清单单向编译器\nport[plan_compiler_api]: op=keep breaking=False signature=compile_change(change_dir, repo_root=None) -> tuple / check_drift(change_dir) -> tuple symbols=compile_change,check_drift leaves=",
+      "sublabel": "plan_compile"
+    },
+    {
+      "id": "logical_view",
+      "type": "frontend",
+      "label": "logical_view",
+      "detail": "id=logical_view\nop=modify\npath_prefix=scripts/logical_view.py\nrole=OSMP -> Archify Explainer & Architecture Delta 纯函数单向编译器、原子交付门与 OSMP Decision Dock 注入器\nleaves=02-archify-console#02.1\nport[archify_console_compiler_api]: op=modify breaking=False signature=resolve_archify_cli() -> tuple / render_html(change_dir, output_path=None) -> tuple / check_view_drift(change_dir) -> tuple / build_cli_commands(change_dir, sha, ack_token) -> dict symbols=resolve_archify_cli,render_html,check_view_drift,compute_work_orders,ready_work_orders,batch_by_wave_concurrency,lock_status_of,build_cli_commands leaves=02-archify-console#02.1",
+      "sublabel": "logical_view",
+      "tag": "modified"
+    },
+    {
+      "id": "ephemeral_engine",
+      "type": "backend",
+      "label": "ephemeral_engine",
+      "detail": "id=ephemeral_engine\nop=modify\npath_prefix=scripts/ephemeral_engine.py\nrole=v3 无历史双树即焚对抗引擎、待决批注感知状态推导与 Stage-B 带原位批注反例裁决器\nleaves=03-cas-feedback-server#03.1\nport[ephemeral_v3_feedback_and_ruling_api]: op=modify breaking=False signature=derive_v3_step_state(change_dir, repo_root=None) -> tuple / sign_v3(change_dir, given_sha, given_ack, repo_root=None) -> tuple / apply_rulings(change_dir, rulings_input, repo_root=None) -> tuple symbols=derive_v3_step_state,sign_v3,done_v3,cmd_probe,cmd_synth,apply_rulings,cmd_rule,cmd_fold,compute_cand_tree_sha256 leaves=03-cas-feedback-server#03.1",
+      "sublabel": "v3 无历史双树即焚",
+      "tag": "modified"
+    },
+    {
+      "id": "antipattern",
+      "type": "security",
+      "label": "antipattern",
+      "detail": "id=antipattern\nop=modify\npath_prefix=scripts/antipattern.py\nrole=R01-R48 反模式注册表及 Archify 依赖/视图过期 CAS/未决批注四要素诊断富化器\nleaves=03-cas-feedback-server#03.1\nport[antipattern_diagnose]: op=modify breaking=False signature=diagnose_lines(verdict_lines) -> list[str] / check_coverage(...) -> tuple symbols=diagnose_lines,check_coverage,report leaves=03-cas-feedback-server#03.1",
+      "sublabel": "antipattern.py",
+      "tag": "modified"
+    },
+    {
+      "id": "osmp",
+      "type": "backend",
+      "label": "osmp",
+      "detail": "id=osmp\nop=modify\npath_prefix=scripts/osmp.py\nrole=无状态步进喂食器、6-Hash CAS 审阅微服务端（/api/sign、/api/feedback、/api/rule）与 osmp feedback CLI\nleaves=03-cas-feedback-server#03.1\nport[osmp_cas_review_and_feedback_api]: op=modify breaking=False signature=cmd_step(change_dir, ...) / cmd_sign(change_dir, ...) / cmd_feedback(change_dir, feedback_input, ...) / create_review_http_server(change_dir, ...) symbols=cmd_step,cmd_sign,cmd_feedback,cmd_done,cmd_review_server,create_review_http_server,active_feedback_of leaves=03-cas-feedback-server#03.1",
+      "sublabel": "osmp.py",
+      "tag": "modified"
+    }
+  ],
+  "connections": [
+    {
+      "id": "edge_plan_ir_verdict_verdict_exit",
+      "from": "plan_ir",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "plan_ir -> verdict | contract=verdict_exit | op=keep | reason=输出规划期契约校验判决规则号 | leaves="
+    },
+    {
+      "id": "edge_leaf_verdict_verdict_exit",
+      "from": "leaf",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "leaf -> verdict | contract=verdict_exit | op=keep | reason=输出叶生命周期判决 | leaves="
+    },
+    {
+      "id": "edge_witness_verdict_verdict_exit",
+      "from": "witness",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "witness -> verdict | contract=verdict_exit | op=keep | reason=输出承诺见证三分类判决 | leaves="
+    },
+    {
+      "id": "edge_comments_verdict_verdict_exit",
+      "from": "comments",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "comments -> verdict | contract=verdict_exit | op=keep | reason=输出约束性注释登记判决 | leaves="
+    },
+    {
+      "id": "edge_antipattern_verdict_verdict_exit",
+      "from": "antipattern",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "antipattern -> verdict | contract=verdict_exit | op=keep | reason=输出反模式覆盖与生命周期判决 | leaves="
+    },
+    {
+      "id": "edge_plan_compile_plan_ir_plan_ir_projection_and_envelope_api",
+      "from": "plan_compile",
+      "to": "plan_ir",
+      "variant": "default",
+      "detail": "plan_compile -> plan_ir | contract=plan_ir_projection_and_envelope_api | op=keep | reason=读取 Plan IR 编译物理 OpenSpec 四件套 | leaves="
+    },
+    {
+      "id": "edge_plan_compile_leaf_ledger_reader",
+      "from": "plan_compile",
+      "to": "leaf",
+      "variant": "default",
+      "detail": "plan_compile -> leaf | contract=ledger_reader | op=keep | reason=只读台账推导已证叶勾选态 | leaves="
+    },
+    {
+      "id": "edge_plan_compile_verdict_verdict_exit",
+      "from": "plan_compile",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "plan_compile -> verdict | contract=verdict_exit | op=keep | reason=输出编译与防漂移判决 | leaves="
+    },
+    {
+      "id": "edge_logical_view_plan_ir_plan_ir_projection_and_envelope_api",
+      "from": "logical_view",
+      "to": "plan_ir",
+      "variant": "emphasis",
+      "detail": "logical_view -> plan_ir | contract=plan_ir_projection_and_envelope_api | op=modify | reason=读取 CanonicalReviewProjection 同源投影与 6-Hash 真源信封单向编译 Archify Explainer 与 Architecture Delta | leaves=02-archify-console#02.1"
+    },
+    {
+      "id": "edge_logical_view_leaf_ledger_reader",
+      "from": "logical_view",
+      "to": "leaf",
+      "variant": "default",
+      "detail": "logical_view -> leaf | contract=ledger_reader | op=keep | reason=只读台账计算并发工单状态泳道 | leaves="
+    },
+    {
+      "id": "edge_logical_view_verdict_verdict_exit",
+      "from": "logical_view",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "logical_view -> verdict | contract=verdict_exit | op=modify | reason=输出 view:计划缺失、view:archify依赖缺失 与 view:archify编译失败 硬门判决 | leaves=02-archify-console#02.1"
+    },
+    {
+      "id": "edge_ephemeral_engine_plan_ir_plan_ir_projection_and_envelope_api_dac96267d0",
+      "from": "ephemeral_engine",
+      "to": "plan_ir",
+      "variant": "emphasis",
+      "detail": "ephemeral_engine -> plan_ir | contract=plan_ir_projection_and_envelope_api | op=modify | reason=校验 v3 计划语义哈希与 6-Hash 真源信封一致性 | leaves=03-cas-feedback-server#03.1"
+    },
+    {
+      "id": "edge_ephemeral_engine_logical_view_archify_console_compiler_api",
+      "from": "ephemeral_engine",
+      "to": "logical_view",
+      "variant": "default",
+      "detail": "ephemeral_engine -> logical_view | contract=archify_console_compiler_api | op=keep | reason=惰性读取 lock_status_of、ready_work_orders 与重绘审阅台 | leaves="
+    },
+    {
+      "id": "edge_ephemeral_engine_verdict_verdict_exit",
+      "from": "ephemeral_engine",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "ephemeral_engine -> verdict | contract=verdict_exit | op=keep | reason=输出 v3 沙箱、校准器与反例裁决判决 | leaves="
+    },
+    {
+      "id": "edge_osmp_plan_ir_plan_ir_projection_and_envelope_api",
+      "from": "osmp",
+      "to": "plan_ir",
+      "variant": "emphasis",
+      "detail": "osmp -> plan_ir | contract=plan_ir_projection_and_envelope_api | op=modify | reason=在 /api/status、/api/sign、/api/feedback、/api/rule 实时计算并 CAS 比对 6-Hash 真源信封与审阅单元集合 | leaves=03-cas-feedback-server#03.1"
+    },
+    {
+      "id": "edge_osmp_plan_compile_plan_compiler_api",
+      "from": "osmp",
+      "to": "plan_compile",
+      "variant": "default",
+      "detail": "osmp -> plan_compile | contract=plan_compiler_api | op=keep | reason=步进与签字时触发物理四件套单向编译与防漂移校验 | leaves="
+    },
+    {
+      "id": "edge_osmp_logical_view_archify_console_compiler_api",
+      "from": "osmp",
+      "to": "logical_view",
+      "variant": "emphasis",
+      "detail": "osmp -> logical_view | contract=archify_console_compiler_api | op=modify | reason=调用 Archify 证据控制台渲染器、校验视图清单并在 127.0.0.1 服务内存注入会话配置 | leaves=03-cas-feedback-server#03.1"
+    },
+    {
+      "id": "edge_osmp_ephemeral_engine_ephemeral_v3_feedback_and_ruling_api",
+      "from": "osmp",
+      "to": "ephemeral_engine",
+      "variant": "emphasis",
+      "detail": "osmp -> ephemeral_engine | contract=ephemeral_v3_feedback_and_ruling_api | op=modify | reason=驱动支持未决批注拦截与 Stage-B 原位批注透传的 v3 步进、签字与裁决回路 | leaves=03-cas-feedback-server#03.1"
+    },
+    {
+      "id": "edge_osmp_antipattern_antipattern_diagnose",
+      "from": "osmp",
+      "to": "antipattern",
+      "variant": "security",
+      "detail": "osmp -> antipattern | contract=antipattern_diagnose | op=modify | reason=对视图真源过期 CAS 冲突、存在未决批注拒签及 Archify 依赖异常输出四要素诊断 | leaves=03-cas-feedback-server#03.1"
+    },
+    {
+      "id": "edge_osmp_comments_comments_gate",
+      "from": "osmp",
+      "to": "comments",
+      "variant": "default",
+      "detail": "osmp -> comments | contract=comments_gate | op=keep | reason=交单与收尾期校验约束性注释见证 | leaves="
+    },
+    {
+      "id": "edge_osmp_witness_witness_gate",
+      "from": "osmp",
+      "to": "witness",
+      "variant": "default",
+      "detail": "osmp -> witness | contract=witness_gate | op=keep | reason=签字后校验承诺见证三分类闭合 | leaves="
+    },
+    {
+      "id": "edge_osmp_leaf_ledger_reader",
+      "from": "osmp",
+      "to": "leaf",
+      "variant": "default",
+      "detail": "osmp -> leaf | contract=ledger_reader | op=keep | reason=触发叶级运行器核验与台账写入 | leaves="
+    },
+    {
+      "id": "edge_osmp_verdict_verdict_exit",
+      "from": "osmp",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "osmp -> verdict | contract=verdict_exit | op=modify | reason=输出 osmp:视图真源过期 与 osmp:存在未决批注 等硬门判决 | leaves=03-cas-feedback-server#03.1"
+    }
+  ]
+}

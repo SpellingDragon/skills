@@ -1,0 +1,4 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+logical_plan_html	plan_source + sign_lock + feedback_receipt + rulings_receipt + execution_ledger	lock_status_of	render_html	scripts/logical_view.py
+architecture_delta_html	plan_source	lock_status_of	render_html	scripts/logical_view.py
+physical_openspec_docs	plan_source + execution_ledger	check_drift	compile_change	scripts/plan_compile.py

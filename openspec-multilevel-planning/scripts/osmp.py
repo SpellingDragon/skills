@@ -3,6 +3,8 @@
 
 核心铁律：严禁创建或读取任何 state.json 持久状态指针；一切状态仅由磁盘契约真源、签字锁、台账与 Git Tree 纯函数幂等推导。
 """
+from __future__ import annotations
+
 import ast
 import datetime
 import glob
@@ -26,6 +28,7 @@ if SCRIPTS_DIR not in sys.path:
 
 import antipattern  # noqa: E402
 import comments  # noqa: E402
+import ephemeral_engine  # noqa: E402
 import leaf  # noqa: E402
 import logical_view  # noqa: E402
 import plan_compile  # noqa: E402
@@ -81,6 +84,36 @@ STEP_TASK_ROUTING = {
         "HUMAN_VIA_OMEGA",
         None,
         "法定停点（◉）：主代理作为 Ω 完成运行层亲验后，呈交 DoD 与独立终审放行凭据待人类明示确认；未获明示严禁私自执行 F4 openspec archive。",
+    ),
+    "HUMAN_FUSE_INTERVENTION": (
+        "HUMAN_VIA_OMEGA",
+        None,
+        "法定停点（◉）：同阶段连续失败超 MAX_RETRY=2 触发硬熔断（FUSE_HALTED）；请排查修复根因后使用 --reset-fuse 重置或请人类裁决。",
+    ),
+    "SUBAGENT_PROBE_SYNTH": (
+        "SUBAGENT",
+        "probe",
+        "主代理仅履行 Ω 职责：请分派 probe 子代理在 Sandbox_ephemeral/harness/ 编写语言原生 probe_slice 与 probe_trace，运行 osmp probe <change-dir> 校准生成 .osmp/probe.json 后重跑 osmp step。",
+    ),
+    "SUBAGENT_BLIND_ADVERSARY": (
+        "SUBAGENT",
+        "blind-adversary",
+        "主代理仅履行 Ω 职责：按视野隔离包络并发分派 ① blind-adversary 子代理（仅准读 tree-base + plan.json 契约 + probe.json 基线不变量，严禁挂载或读取 Tree_cand ✗R47）写 harness/blind_pbt，② diff-mutator 子代理对 git diff 写 harness/diff_mutator，随后运行 osmp synth <change-dir>。",
+    ),
+    "HUMAN_RULING_CHECKPOINT": (
+        "HUMAN_VIA_OMEGA",
+        None,
+        "法定停点（◉）：对抗合成已产出反例（.osmp/counterexamples.json）；请经 osmp review Stage-B 网页裁决台或 osmp rule 逐条裁决 reject / waive（必填理由） / fold_as_law（必填载体与目标锚点），严禁代理代裁（✗R48）。",
+    ),
+    "SUBAGENT_LAW_INTERNALIZE": (
+        "SUBAGENT",
+        "implement",
+        "主代理仅履行 Ω 职责：请分派 implement 子代理将 fold_as_law 铁律内化进 Tree_cand 生产入口断言/类型可见性或 openspec/topology.json，完成后重跑 osmp step。",
+    ),
+    "HUMAN_FOLD_CHECKPOINT": (
+        "HUMAN_VIA_OMEGA",
+        None,
+        "法定停点（◉）：全部工单、双树校准与铁律内化均已就绪；请呈交人类明示确认后执行 osmp fold <change-dir> 完成定长状态折叠与零负债沙箱焚毁。",
     ),
 }
 
@@ -437,12 +470,460 @@ def _resolved_cli_commands(change_dir, sha: str, ack_token: str = "<在网页图
     return fallback
 
 
-def cmd_step(change_dir, repo_root=None) -> tuple:
+def _is_v3_change(cdir: Path, force_v3: bool = False) -> bool:
+    if force_v3:
+        return True
+    if (
+        (cdir / ".osmp" / "probe.json").is_file()
+        or (cdir / ".osmp" / "counterexamples.json").is_file()
+        or (cdir / ".osmp" / "v3").is_file()
+        or (cdir / ".osmp" / "attempts.jsonl").is_file()
+    ):
+        return True
+    if (cdir / "plan.json").is_file() or (cdir / "plan.yaml").is_file():
+        try:
+            loaded = plan_ir.load_plan(str(cdir))
+        except Exception:
+            return False
+        return plan_ir.is_v3_plan(loaded)
+    return False
+
+
+def _safe_render_html(cdir: Path) -> None:
+    try:
+        logical_view.render_html(str(cdir))
+    except Exception:
+        pass
+
+
+def _render_v3_cli_output(rc: int, lines: list, out: str) -> str:
+    rendered = out if out.endswith("\n") or not out else out + "\n"
+    if rc != 0:
+        diag = antipattern.diagnose_lines(lines)
+        if diag:
+            rendered += "DIAGNOSIS:\n" + "\n".join(diag) + "\n"
+    return rendered
+
+
+TRUTH_ENVELOPE_KEYS = (
+    "plan_semantic_sha256",
+    "ack_digest",
+    "base_commit",
+    "probe_sha256",
+    "cand_tree_sha256",
+    "counterexamples_sha256",
+)
+
+
+def active_feedback_of(change_dir, plan_sha: str | None = None) -> dict | None:
+    """读取 .osmp/feedback.json；若 items 非空且目标语义哈希匹配 plan_sha 则返回凭证字典。"""
+    cdir = Path(change_dir).resolve()
+    if plan_sha is None:
+        try:
+            plan_sha = plan_ir.semantic_hash(plan_ir.load_plan(str(cdir)))
+        except Exception:
+            return None
+    return ephemeral_engine.active_feedback_of(cdir, plan_sha)
+
+
+def _format_feedback_lines(fb: dict) -> list[str]:
+    items = fb.get("items") or []
+    out = [
+        f"PENDING_FEEDBACK_COUNT: {len(items)}",
+        f"FEEDBACK_TARGET_SHA256: {fb.get('target_semantic_sha256', '')}",
+    ]
+    for idx, item in enumerate(items, start=1):
+        fid = str(item.get("id") or f"FB-{idx}")
+        uid = str(item.get("unit_id") or "-")
+        pid = str(item.get("panel_id") or "-")
+        nid = str(item.get("node_id") or "-")
+        quote = json.dumps(str(item.get("quote") or ""), ensure_ascii=False)
+        body = str(item.get("body") or "")
+        out.append(f"  FEEDBACK [{fid}] unit={uid} panel={pid} node={nid} quote={quote} body={body}")
+    return out
+
+
+def _check_truth_envelope_cas(
+    cdir: Path,
+    repo: Path,
+    plan: dict,
+    payload_envelope,
+    lines: list[str],
+    top_payload: dict | None = None,
+) -> tuple[bool, list[str]]:
+    if payload_envelope is None:
+        if not isinstance(top_payload, dict):
+            return True, []
+        has_plan_ref = "target_semantic_sha256" in top_payload and top_payload.get("target_semantic_sha256") is not None
+        has_ce_ref = "counterexamples_sha256" in top_payload and top_payload.get("counterexamples_sha256") is not None
+        if not has_plan_ref and not has_ce_ref:
+            return True, []
+        live = plan_ir.compute_truth_envelope(str(cdir), plan=plan, repo_root=str(repo))
+        mismatched = []
+        if has_plan_ref and str(top_payload.get("target_semantic_sha256") or "").strip() != str(live.get("plan_semantic_sha256") or ""):
+            mismatched.append("plan_semantic_sha256")
+        if has_ce_ref and str(top_payload.get("counterexamples_sha256") or "").strip() != str(live.get("counterexamples_sha256") or ""):
+            mismatched.append("counterexamples_sha256")
+        if mismatched:
+            ok_flag = fail(
+                lines,
+                f"osmp:视图真源过期 请求信封与磁盘实时真源失配（{', '.join(mismatched)}），请刷新审阅台重审 (✗R29)",
+                "osmp:视图真源过期",
+            ) == 0
+            return ok_flag, mismatched
+        return True, []
+
+    if not isinstance(payload_envelope, dict):
+        ok_flag = fail(
+            lines,
+            "osmp:视图真源过期 请求信封格式非法（应为 6 键 JSON 对象），请刷新审阅台重审 (✗R29)",
+            "osmp:视图真源过期",
+        ) == 0
+        return ok_flag, ["invalid_envelope"]
+
+    live = plan_ir.compute_truth_envelope(str(cdir), plan=plan, repo_root=str(repo))
+    mismatched = [
+        key for key in TRUTH_ENVELOPE_KEYS
+        if str(payload_envelope.get(key) or "") != str(live.get(key) or "")
+    ]
+    if mismatched:
+        ok_flag = fail(
+            lines,
+            f"osmp:视图真源过期 请求信封与磁盘实时真源失配（{', '.join(mismatched)}），请刷新审阅台重审 (✗R29)",
+            "osmp:视图真源过期",
+        ) == 0
+        return ok_flag, mismatched
+    return True, []
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, path)
+
+
+def _pending_feedback_summary(cdir: Path, plan_sha: str) -> dict:
+    fb = active_feedback_of(cdir, plan_sha)
+    if fb is None:
+        return {"count": 0, "items": [], "target_semantic_sha256": ""}
+    return {
+        "count": len(fb["items"]),
+        "items": list(fb["items"]),
+        "target_semantic_sha256": str(fb.get("target_semantic_sha256") or ""),
+    }
+
+
+def cmd_feedback(change_dir, feedback_input, repo_root=None) -> tuple[int, list[str], str]:
+    """校验 6-Hash 真源信封并原子落盘或清除无状态 .osmp/feedback.json 批注凭证。"""
+    cdir = Path(change_dir).resolve()
+    repo = _infer_repo_root(cdir, repo_root)
+    lines: list[str] = []
+
+    try:
+        plan = plan_ir.load_plan(str(cdir))
+    except Exception as exc:
+        lines.append(f"FAIL osmp:计划加载失败 {exc}")
+        return 1, lines, "\n".join(["FEEDBACK: REJECTED", *lines]) + "\n"
+
+    v_rc, v_lines = plan_ir.validate_plan(plan, repo_root=str(repo), change_dir=str(cdir))
+    if v_rc != 0:
+        lines.extend(v_lines)
+        return 1, lines, "\n".join(["FEEDBACK: REJECTED", *lines]) + "\n"
+
+    raw = feedback_input
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError as exc:
+            lines.append(f"FAIL osmp:批注载荷非法 JSON 解析失败: {exc}")
+            return 1, lines, "\n".join(["FEEDBACK: REJECTED", *lines]) + "\n"
+
+    envelope = None
+    top_payload = None
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        top_payload = raw
+        envelope = raw.get("envelope")
+        items = raw.get("items")
+    else:
+        lines.append("FAIL osmp:批注载荷非法 应为 items 数组或含 items 的对象")
+        return 1, lines, "\n".join(["FEEDBACK: REJECTED", *lines]) + "\n"
+
+    cas_ok, _mismatched = _check_truth_envelope_cas(cdir, repo, plan, envelope, lines, top_payload=top_payload)
+    if not cas_ok:
+        return 1, lines, "\n".join(["FEEDBACK: STALE", *lines]) + "\n"
+
+    if not isinstance(items, list):
+        lines.append("FAIL osmp:批注载荷非法 缺少 items 数组")
+        return 1, lines, "\n".join(["FEEDBACK: REJECTED", *lines]) + "\n"
+
+    plan_sha = plan_ir.semantic_hash(plan)
+    fb_path = cdir / ".osmp" / "feedback.json"
+
+    if len(items) == 0:
+        if fb_path.is_file():
+            fb_path.unlink()
+        _safe_render_html(cdir)
+        ok(lines, f"osmp:已清除当前快照未决批注 ({plan['change']} {plan_sha[:12]})", "osmp:批注已清除")
+        return 0, lines, "\n".join(["FEEDBACK: CLEARED", *lines]) + "\n"
+
+    norm_items: list[dict] = []
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            lines.append(f"FAIL osmp:批注载荷非法 items[{idx - 1}] 应为对象")
+            return 1, lines, "\n".join(["FEEDBACK: REJECTED", *lines]) + "\n"
+        body = item.get("body")
+        if not isinstance(body, str) or not body.strip():
+            lines.append(f"FAIL osmp:批注载荷非法 items[{idx - 1}] 缺少非空 body")
+            return 1, lines, "\n".join(["FEEDBACK: REJECTED", *lines]) + "\n"
+        norm_items.append({
+            "id": str(item.get("id") or f"FB-{idx}").strip() or f"FB-{idx}",
+            "unit_id": str(item.get("unit_id") or "").strip(),
+            "panel_id": str(item.get("panel_id") or "").strip(),
+            "node_id": str(item.get("node_id") or "").strip(),
+            "quote": str(item.get("quote") or ""),
+            "fingerprint": str(item.get("fingerprint") or "").strip(),
+            "body": body.strip(),
+        })
+
+    fb_doc = {
+        "schema_version": 1,
+        "change": plan["change"],
+        "target_semantic_sha256": plan_sha,
+        "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "items": norm_items,
+    }
+    _atomic_write_json(fb_path, fb_doc)
+
+    lock_path = cdir / ".osmp" / "plan.lock.json"
+    if lock_path.is_file():
+        try:
+            lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            lock_doc = None
+        if isinstance(lock_doc, dict) and str(lock_doc.get("semantic_sha256") or "").strip().lower() == plan_sha.lower():
+            lock_path.unlink()
+
+    _safe_render_html(cdir)
+    ok(lines, f"osmp:已记录 {len(norm_items)} 条人类原位批注 ({plan['change']} {plan_sha[:12]})", "osmp:批注已记录")
+    return 0, lines, "\n".join(["FEEDBACK: RECORDED", *lines]) + "\n"
+
+
+def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
+    """v3 六态与硬熔断纯函数步进渲染，返回 (rc, lines, rendered_output)。"""
+    rc, v3_lines, meta = ephemeral_engine.derive_v3_step_state(str(cdir), repo_root=str(repo))
+    validate_sh_abs = str((Path(SCRIPTS_DIR) / "validate.sh").resolve())
+    abs_cdir = str(cdir.resolve())
+    vq = shlex.quote(validate_sh_abs)
+    cq = shlex.quote(abs_cdir)
+
+    state = meta["state"]
+    header = _routing_header(f"STATE: {state}", meta["next_task_type"])
+    common_meta = [
+        f"CHANGE: {meta['change']}",
+        f"EPHEMERAL_ROOT: {meta['ephemeral_root']}",
+        f"HARNESS_DIR: {meta['harness_dir']}",
+    ]
+
+    if state == "FUSE_HALTED":
+        out_lines = [
+            *header,
+            *common_meta,
+            f"HALTED_STAGE: {meta['halted_stage']}",
+            f"CONSECUTIVE_FAILURES: {meta['consecutive_failures']}",
+            f"MAX_RETRY: {meta.get('max_retry', ephemeral_engine.MAX_RETRY)}",
+            f"RESET_CMD: bash {vq} osmp step {cq} --reset-fuse",
+        ]
+        out = _format_with_diagnosis(out_lines, v3_lines) if v3_lines else "\n".join(out_lines) + "\n"
+        return rc, v3_lines, out
+
+    if state == "S0_NEED_PROBE":
+        out_lines = [
+            *header,
+            *common_meta,
+            f"HEAD_COMMIT: {meta['head_commit']}",
+            "REQUIRED_HARNESS: probe_slice, probe_trace",
+            f"NEXT: bash {vq} osmp probe {cq}",
+        ]
+        return rc, v3_lines, "\n".join(out_lines) + "\n"
+
+    if state == "S1_DIFF_PLAN_AND_SIGN":
+        substate = meta.get("substate", "")
+        if substate in ("PLAN_MISSING", "PLAN_PARSE_ERROR", "PLAN_INVALID"):
+            if substate == "PLAN_MISSING" and not v3_lines:
+                fail(
+                    v3_lines,
+                    f"osmp:未找到 plan.json 或 plan.yaml ({meta['rel_change_dir']})",
+                    "osmp:计划缺失",
+                )
+            if v3_lines:
+                _append_diagnostics_log(cdir, v3_lines)
+            out = _format_with_diagnosis([*header, *common_meta, f"SUBSTATE: {substate}"], v3_lines)
+            return 1, v3_lines, out
+
+        _safe_render_html(cdir)
+        sha = meta["semantic_sha256"]
+        if substate == "FEEDBACK_PENDING":
+            out_lines = [
+                *header,
+                *common_meta,
+                "SUBSTATE: FEEDBACK_PENDING",
+                f"PLAN_SEMANTIC_SHA256: {sha}",
+                f"REVIEW_VIEW: {cdir / 'LOGICAL_PLAN.html'}",
+                *_format_feedback_lines(meta.get("pending_feedback") or {}),
+            ]
+            return 0, v3_lines, "\n".join(out_lines) + "\n"
+        ack_mask = "<在网页图上全选审阅单元解锁>"
+        cmds = _resolved_cli_commands(cdir, sha, ack_mask)
+        review_cmd = cmds["review_cmd"]
+        sign_cmd_masked = cmds["sign_cmd"].replace(shlex.quote(ack_mask), ack_mask)
+        out_lines = [
+            *header,
+            *common_meta,
+            f"SUBSTATE: {substate}",
+            *([f"LOCKED_SHA256: {meta['locked_sha256']}"] if substate == "DRIFTED" and meta.get("locked_sha256") else []),
+            f"PLAN_SEMANTIC_SHA256: {sha}",
+            f"REVIEW_UNITS: {meta.get('review_units', 0)}",
+            f"REVIEW_CHECKPOINTS: {meta.get('review_checkpoints', 0)}",
+            f"REVIEW_VIEW: {cdir / 'LOGICAL_PLAN.html'}",
+            f"REVIEW_SERVER_ACTION: {review_cmd}",
+            f"OFFLINE_SIGN_FALLBACK: {sign_cmd_masked}",
+        ]
+        if substate == "DRIFTED":
+            locked_sha = meta.get("locked_sha256") or "<缺失>"
+            fail(
+                v3_lines,
+                f"osmp:签字快照漂移 锁定={locked_sha[:12]} 当前={sha[:12]} (✗R29)",
+                "osmp:签字快照漂移",
+            )
+            _append_diagnostics_log(cdir, v3_lines)
+            return 1, v3_lines, _format_with_diagnosis(out_lines, v3_lines)
+        return rc, v3_lines, "\n".join(out_lines) + "\n"
+
+    if state == "S2_SANDBOX_EXEC":
+        ready = meta.get("ready_work_orders") or []
+        proven_leaves = meta.get("proven_leaves") or []
+        remaining_leaves = meta.get("remaining_leaves") or []
+        if len(ready) == 0 and remaining_leaves:
+            v3_lines.append(
+                f"FAIL osmp:就绪面死锁 尚有未完成叶 {', '.join(remaining_leaves)} 但无可执行就绪工单 (✗R02) [osmp:就绪面死锁]"
+            )
+            _append_diagnostics_log(cdir, v3_lines)
+            deadlock_header = [
+                *_routing_header("STATE: S2_SANDBOX_EXEC", "OMEGA_PLAN_REPAIR"),
+                *common_meta,
+                f"PROVEN_LEAVES: {', '.join(proven_leaves) if proven_leaves else 'none'}",
+                f"REMAINING_LEAVES: {', '.join(remaining_leaves)}",
+                "READY_WORK_ORDERS: 0",
+            ]
+            return 1, v3_lines, _format_with_diagnosis(deadlock_header, v3_lines)
+
+        out_lines = [
+            *header,
+            *common_meta,
+            f"BASE_COMMIT: {meta.get('base_commit', '')}",
+            f"PROVEN_LEAVES: {', '.join(proven_leaves) if proven_leaves else 'none'}",
+            f"REMAINING_LEAVES: {', '.join(remaining_leaves) if remaining_leaves else 'none'}",
+            f"READY_WORK_ORDERS: {len(ready)}",
+        ]
+        for wo in ready:
+            merged_str = str(bool(wo.get("merged", False))).lower()
+            weight_val = wo.get("weight", 1.0)
+            out_lines.append(
+                f"WORK_ORDER: {wo['wo_id']} wave={wo.get('wave', 1)} merged={merged_str} weight={weight_val}"
+            )
+            out_lines.append(f"  LEAVES: {', '.join(wo['leaves'])}")
+            out_lines.append(f"  TOUCHES: {', '.join(wo['touches'])}")
+            out_lines.append(f"  HARNESS_VERIFY: {meta['harness_dir']}/wo_{wo['wo_id']}_verify")
+            out_lines.append(f"  DONE_CMD: bash {vq} osmp done {cq} --order {shlex.quote(wo['wo_id'])}")
+        reject_notes = meta.get("reject_notes") or []
+        if reject_notes:
+            out_lines.append(f"REJECT_NOTES_COUNT: {len(reject_notes)}")
+            for entry in reject_notes:
+                cid = entry.get("counterexample_id", "")
+                wid = entry.get("wo_id") or "-"
+                rsn = entry.get("reason") or ""
+                out_lines.append(f"REJECT_NOTES [{cid}] wo={wid} reason={rsn}")
+                for note in entry.get("notes") or []:
+                    loc = f"{note.get('file', '')}:{note.get('line', '')}" if note.get("file") else "-"
+                    nid = note.get("node_id") or "-"
+                    quote = json.dumps(str(note.get("quote") or ""), ensure_ascii=False)
+                    out_lines.append(f"  NOTE loc={loc} node={nid} quote={quote} body={note.get('body', '')}")
+        return rc, v3_lines, "\n".join(out_lines) + "\n"
+
+    if state == "S3_BLIND_ADVERSARY_SYNTH":
+        out_lines = [
+            *header,
+            *common_meta,
+            f"TREE_BASE: {meta['tree_base']}",
+            "BLIND_ENVELOPE: tree-base + plan.json(contracts/ports/core_logic) + .osmp/probe.json(trace) [FORBID reading Tree_cand]",
+            f"MUTATOR_TARGET: git diff {meta.get('base_commit', '')}..Tree_cand",
+        ]
+        hard_blocks = meta.get("hard_blocks") or []
+        if hard_blocks:
+            hb_summary = "; ".join(
+                f"{hb.get('id', '?')}[{hb.get('code', '')}]: {hb.get('message', '')}"
+                if isinstance(hb, dict) else str(hb)
+                for hb in hard_blocks
+            )
+            out_lines.append(f"HARD_BLOCKS: {hb_summary}")
+        out_lines.append(f"NEXT: bash {vq} osmp synth {cq}")
+        return rc, v3_lines, "\n".join(out_lines) + "\n"
+
+    if state == "S4_COUNTEREXAMPLE_RULING":
+        _safe_render_html(cdir)
+        out_lines = [
+            *header,
+            *common_meta,
+            f"COUNTEREXAMPLES_COUNT: {meta.get('counterexamples_count', 0)}",
+            f"REVIEW_VIEW: {cdir / 'LOGICAL_PLAN.html'}",
+            f"REVIEW_SERVER_ACTION: bash {vq} osmp review {cq}",
+            f"CLI_RULE_FALLBACK: bash {vq} osmp rule {cq} --rulings-json '<json>'",
+        ]
+        if meta.get("rulings_error"):
+            out_lines.append(f"RULINGS_STATUS: {meta['rulings_error']}")
+        return rc, v3_lines, "\n".join(out_lines) + "\n"
+
+    if state == "S5_READY_TO_FOLD":
+        if not meta.get("laws_ready"):
+            unmet = meta.get("unmet_laws") or []
+            out_lines = [
+                *header,
+                *common_meta,
+                f"SUBSTATE: {meta.get('substate', 'LAW_INTERNALIZE_PENDING')}",
+                "LAWS_READY: false",
+                f"UNMET_LAWS: {'; '.join(str(item) for item in unmet) if unmet else 'none'}",
+                f"NEXT: bash {vq} osmp step {cq}",
+            ]
+            return rc, v3_lines, "\n".join(out_lines) + "\n"
+
+        out_lines = [
+            *header,
+            *common_meta,
+            f"SUBSTATE: {meta.get('substate', 'READY')}",
+            "LAWS_READY: true",
+            f"FOLD_CMD: bash {vq} osmp fold {cq}",
+        ]
+        return rc, v3_lines, "\n".join(out_lines) + "\n"
+
+    out_lines = [*header, *common_meta]
+    return rc, v3_lines, "\n".join(out_lines) + "\n"
+
+
+def cmd_step(change_dir, repo_root=None, force_v3: bool = False) -> tuple:
     """单按钮纯函数状态推导与动作投喂，返回 (rc, lines, rendered_output)。"""
     cdir = Path(change_dir).resolve()
     repo = _infer_repo_root(cdir, repo_root)
     rel_cdir = _rel_change(cdir, repo)
     lines = []
+
+    if _is_v3_change(cdir, force_v3=force_v3):
+        return _cmd_step_v3(cdir, repo)
 
     if not (cdir / "plan.json").is_file() and not (cdir / "plan.yaml").is_file():
         fail(lines, f"osmp:未找到 plan.json 或 plan.yaml ({rel_cdir})", "osmp:计划缺失")
@@ -465,6 +946,23 @@ def cmd_step(change_dir, repo_root=None) -> tuple:
 
     lock_info = logical_view.lock_status_of(cdir, plan=plan)
     sha = lock_info["current_sha256"]
+
+    if lock_info["status"] in ("UNSIGNED", "DRIFTED"):
+        pending_fb = active_feedback_of(cdir, sha)
+        if pending_fb is not None:
+            if lock_info["status"] == "UNSIGNED":
+                plan_compile.compile_change(str(cdir), repo_root=str(repo))
+            _safe_render_html(cdir)
+            ok(lines, f"osmp:当前快照存在 {len(pending_fb['items'])} 条未决人类批注，路由 Ω 修订 plan.json", "osmp:批注待修订")
+            out = "\n".join([
+                *_routing_header("STATE: S5_HUMAN_CHECKPOINT (FEEDBACK_PENDING)", "OMEGA_PLAN_REPAIR"),
+                f"CHANGE: {plan['change']}",
+                "SUBSTATE: FEEDBACK_PENDING",
+                f"SEMANTIC_SHA256: {sha}",
+                f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html",
+                *_format_feedback_lines(pending_fb),
+            ]) + "\n"
+            return 0, lines, out
 
     if lock_info["status"] == "UNSIGNED":
         plan_compile.compile_change(str(cdir), repo_root=str(repo))
@@ -661,6 +1159,21 @@ def cmd_sign(change_dir, given_sha: str, given_ack: str = None, repo_root=None) 
         )
         return 1, lines
 
+    pending_fb = active_feedback_of(cdir, actual_sha)
+    if pending_fb is not None:
+        if fail(
+            lines,
+            f"osmp:存在未决批注 当前计划快照（{actual_sha[:12]}）仍有 {len(pending_fb['items'])} 条人类原位批注待修订，拒绝签字放行 (✗R42)",
+            "osmp:存在未决批注",
+        ) != 0:
+            return 1, lines
+
+    if plan_ir.is_v3_plan(plan):
+        rc, sign_lines = ephemeral_engine.sign_v3(str(cdir), given_sha, given_ack, repo_root=str(repo))
+        if rc == 0:
+            _safe_render_html(cdir)
+        return rc, sign_lines
+
     anchor = plan["symptom"]["anchor_test"]
     red_path = cdir / anchor["red_log"]
     has_valid_red = red_path.is_file() and bool(
@@ -733,7 +1246,8 @@ def create_review_http_server(
     token = secrets.token_urlsafe(24)
     html_path = cdir / "LOGICAL_PLAN.html"
     if not html_path.is_file():
-        plan_compile.compile_change(str(cdir), repo_root=str(repo))
+        if not plan_ir.is_v3_plan(plan):
+            plan_compile.compile_change(str(cdir), repo_root=str(repo))
         logical_view.render_html(str(cdir))
 
     sign_lock = threading.Lock()
@@ -758,18 +1272,55 @@ def create_review_http_server(
         def _send_html(self, status_code: int, html_text: str):
             self._send_bytes(status_code, "text/html; charset=utf-8", html_text.encode("utf-8"))
 
+        def _validate_session_token(self, payload: dict) -> bool:
+            header_tok = self.headers.get("X-OSMP-Token")
+            has_body_tok = "token" in payload
+            body_tok = payload.get("token") if has_body_tok else None
+            if header_tok is not None and has_body_tok:
+                return (
+                    isinstance(header_tok, str)
+                    and isinstance(body_tok, str)
+                    and bool(header_tok)
+                    and bool(body_tok)
+                    and secrets.compare_digest(header_tok, token)
+                    and secrets.compare_digest(body_tok, token)
+                )
+            if header_tok is not None:
+                return (
+                    isinstance(header_tok, str)
+                    and bool(header_tok)
+                    and secrets.compare_digest(header_tok, token)
+                )
+            if has_body_tok:
+                return (
+                    isinstance(body_tok, str)
+                    and bool(body_tok)
+                    and secrets.compare_digest(body_tok, token)
+                )
+            return False
+
         def do_GET(self):
             req_path = urllib.parse.urlsplit(self.path).path
             if req_path in ("", "/", "/index.html", "/LOGICAL_PLAN.html"):
-                if not html_path.is_file():
-                    logical_view.render_html(str(cdir))
-                raw_html = html_path.read_text(encoding="utf-8")
+                with sign_lock:
+                    try:
+                        logical_view.render_html(str(cdir))
+                    except Exception:
+                        if not html_path.is_file():
+                            raise
+                    raw_html = html_path.read_text(encoding="utf-8")
                 live_cfg = {
                     "token": token,
                     "signUrl": "/api/sign",
                     "sign_url": "/api/sign",
+                    "feedbackUrl": "/api/feedback",
+                    "feedback_url": "/api/feedback",
+                    "ruleUrl": "/api/rule",
+                    "rule_url": "/api/rule",
                     "statusUrl": "/api/status",
                     "status_url": "/api/status",
+                    "deltaUrl": "/ARCHITECTURE_DELTA.html",
+                    "delta_url": "/ARCHITECTURE_DELTA.html",
                 }
                 cfg_json = json.dumps(live_cfg, ensure_ascii=False).replace("</", "<\\/")
                 inject_tag = f"<script>window.__OSMP_LIVE_REVIEW__ = {cfg_json};</script>"
@@ -782,15 +1333,45 @@ def create_review_http_server(
                 self._send_html(200, live_html)
                 return
 
+            if req_path == "/ARCHITECTURE_DELTA.html":
+                delta_path = cdir / ".osmp" / "archify" / "ARCHITECTURE_DELTA.html"
+                if delta_path.is_file():
+                    self._send_html(200, delta_path.read_text(encoding="utf-8"))
+                    return
+                self._send_json(404, {"ok": False, "error": f"not found: {req_path}"})
+                return
+
             if req_path == "/api/status":
                 cur_plan = plan_ir.load_plan(str(cdir))
                 lock_info = logical_view.lock_status_of(cdir, plan=cur_plan)
                 units = plan_ir.derive_review_units(cur_plan)
+                truth_envelope = plan_ir.compute_truth_envelope(str(cdir), plan=cur_plan, repo_root=str(repo))
+                pending_fb = _pending_feedback_summary(cdir, truth_envelope["plan_semantic_sha256"])
+                ce_file = cdir / ".osmp" / "counterexamples.json"
+                has_ce = ce_file.is_file()
+                ce_count = 0
+                hard_blocks_count = 0
+                if has_ce:
+                    try:
+                        ce_raw = json.loads(ce_file.read_text(encoding="utf-8"))
+                        if isinstance(ce_raw, dict):
+                            ce_count = len(ce_raw.get("counterexamples") or [])
+                            hard_blocks_count = len(ce_raw.get("hard_blocks") or [])
+                    except (OSError, ValueError):
+                        pass
                 self._send_json(200, {
                     "ok": True,
                     "change": cur_plan["change"],
                     **lock_info,
+                    "truth_envelope": truth_envelope,
+                    "pending_feedback": pending_fb,
                     "required_units": [u["unit_id"] for u in units],
+                    "stage": "STAGE_B" if has_ce else "STAGE_A",
+                    "counterexamples": {
+                        "count": ce_count,
+                        "hard_blocks_count": hard_blocks_count,
+                    },
+                    "has_rulings": (cdir / ".osmp" / "rulings.json").is_file(),
                 })
                 return
 
@@ -798,7 +1379,7 @@ def create_review_http_server(
 
         def do_POST(self):
             req_path = urllib.parse.urlsplit(self.path).path
-            if req_path != "/api/sign":
+            if req_path not in ("/api/sign", "/api/rule", "/api/feedback"):
                 self._send_json(404, {"ok": False, "error": f"not found: {req_path}"})
                 return
 
@@ -819,36 +1400,9 @@ def create_review_http_server(
                 self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
                 return
 
-            header_tok = self.headers.get("X-OSMP-Token")
-            has_body_tok = "token" in payload
-            body_tok = payload.get("token") if has_body_tok else None
-            if header_tok is not None and has_body_tok:
-                token_valid = (
-                    isinstance(header_tok, str)
-                    and isinstance(body_tok, str)
-                    and bool(header_tok)
-                    and bool(body_tok)
-                    and secrets.compare_digest(header_tok, token)
-                    and secrets.compare_digest(body_tok, token)
-                )
-            elif header_tok is not None:
-                token_valid = (
-                    isinstance(header_tok, str)
-                    and bool(header_tok)
-                    and secrets.compare_digest(header_tok, token)
-                )
-            elif has_body_tok:
-                token_valid = (
-                    isinstance(body_tok, str)
-                    and bool(body_tok)
-                    and secrets.compare_digest(body_tok, token)
-                )
-            else:
-                token_valid = False
-
-            if not token_valid:
+            if not self._validate_session_token(payload):
                 err_lines = []
-                if fail(err_lines, "osmp:审阅会话令牌非法 拒绝未授权本地签字请求 (✗R42)", "osmp:审阅会话令牌非法") != 0:
+                if fail(err_lines, "osmp:审阅会话令牌非法 拒绝未授权本地签字或裁决请求 (✗R42)", "osmp:审阅会话令牌非法") != 0:
                     diag = antipattern.diagnose_lines(err_lines)
                     self._send_json(403, {
                         "ok": False,
@@ -858,33 +1412,165 @@ def create_review_http_server(
                     })
                     return
 
-            cur_plan = plan_ir.load_plan(str(cdir))
-            required_ids = [u["unit_id"] for u in plan_ir.derive_review_units(cur_plan)]
-            approved_raw = payload.get("approved_units")
-            if isinstance(approved_raw, list):
-                approved_set = {str(item) for item in approved_raw}
-                missing = [uid for uid in required_ids if uid not in approved_set]
-            else:
-                missing = list(required_ids)
+            if req_path == "/api/feedback":
+                with sign_lock:
+                    try:
+                        cur_plan = plan_ir.load_plan(str(cdir))
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": f"plan load failed: {exc}"})
+                        return
+                    cas_lines: list[str] = []
+                    cas_ok, mismatched = _check_truth_envelope_cas(
+                        cdir, repo, cur_plan, payload.get("envelope"), cas_lines, top_payload=payload,
+                    )
+                    if not cas_ok:
+                        self._send_json(409, {
+                            "ok": False,
+                            "code": "VIEW_STALE",
+                            "error": cas_lines[0],
+                            "mismatched": mismatched,
+                            "lines": cas_lines,
+                            "diagnosis": antipattern.diagnose_lines(cas_lines),
+                        })
+                        return
+                    fb_input = {"items": payload.get("items")}
+                    rc, fb_lines, fb_out = cmd_feedback(str(cdir), fb_input, repo_root=str(repo))
+                    plan_sha = plan_ir.semantic_hash(cur_plan)
+                    pending_fb = _pending_feedback_summary(cdir, plan_sha)
 
-            if not isinstance(approved_raw, list) or len(missing) > 0:
-                err_lines = []
-                if fail(
-                    err_lines,
-                    f"osmp:审阅焦点未确认 尚有 {len(missing)} 个图表决策单元未批准: {', '.join(missing)} (✗R42)",
-                    "osmp:审阅焦点未确认",
-                ) != 0:
-                    diag = antipattern.diagnose_lines(err_lines)
+                if rc != 0:
                     self._send_json(400, {
                         "ok": False,
-                        "error": err_lines[0],
-                        "missing_units": missing,
-                        "lines": err_lines,
-                        "diagnosis": diag,
+                        "error": fb_lines[0] if fb_lines else "feedback rejected",
+                        "lines": fb_lines,
+                        "diagnosis": antipattern.diagnose_lines(fb_lines),
                     })
                     return
 
+                fb_status = "FEEDBACK_CLEARED" if fb_out.startswith("FEEDBACK: CLEARED") else "FEEDBACK_RECORDED"
+                self._send_json(200, {
+                    "ok": True,
+                    "status": fb_status,
+                    "pending_feedback": pending_fb,
+                    "lines": fb_lines,
+                })
+                if once:
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+                return
+
+            if req_path == "/api/rule":
+                rulings_input = payload.get("rulings") if "rulings" in payload else payload
+                with sign_lock:
+                    try:
+                        cur_plan = plan_ir.load_plan(str(cdir))
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": f"plan load failed: {exc}"})
+                        return
+                    cas_lines = []
+                    cas_ok, mismatched = _check_truth_envelope_cas(
+                        cdir, repo, cur_plan, payload.get("envelope"), cas_lines, top_payload=payload,
+                    )
+                    if not cas_ok:
+                        self._send_json(409, {
+                            "ok": False,
+                            "code": "VIEW_STALE",
+                            "error": cas_lines[0],
+                            "mismatched": mismatched,
+                            "lines": cas_lines,
+                            "diagnosis": antipattern.diagnose_lines(cas_lines),
+                        })
+                        return
+                    rc, rule_lines = ephemeral_engine.apply_rulings(
+                        str(cdir),
+                        rulings_input,
+                        repo_root=str(repo),
+                    )
+                    if rc == 0:
+                        _safe_render_html(cdir)
+
+                if rc != 0:
+                    self._send_json(400, {
+                        "ok": False,
+                        "error": rule_lines[0] if rule_lines else "rule rejected",
+                        "lines": rule_lines,
+                        "diagnosis": antipattern.diagnose_lines(rule_lines),
+                    })
+                    return
+
+                self._send_json(200, {
+                    "ok": True,
+                    "status": "RULED",
+                    "lines": rule_lines,
+                })
+                if once:
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+                return
+
             with sign_lock:
+                try:
+                    cur_plan = plan_ir.load_plan(str(cdir))
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"plan load failed: {exc}"})
+                    return
+
+                cas_lines = []
+                cas_ok, mismatched = _check_truth_envelope_cas(
+                    cdir, repo, cur_plan, payload.get("envelope"), cas_lines, top_payload=payload,
+                )
+                if not cas_ok:
+                    self._send_json(409, {
+                        "ok": False,
+                        "code": "VIEW_STALE",
+                        "error": cas_lines[0],
+                        "mismatched": mismatched,
+                        "lines": cas_lines,
+                        "diagnosis": antipattern.diagnose_lines(cas_lines),
+                    })
+                    return
+
+                cur_sha = plan_ir.semantic_hash(cur_plan)
+                pending_fb = active_feedback_of(cdir, cur_sha)
+                if pending_fb is not None:
+                    fb_err_lines: list[str] = []
+                    if fail(
+                        fb_err_lines,
+                        f"osmp:存在未决批注 当前计划快照（{cur_sha[:12]}）仍有 {len(pending_fb['items'])} 条人类原位批注待修订，拒绝签字放行 (✗R42)",
+                        "osmp:存在未决批注",
+                    ) != 0:
+                        self._send_json(409, {
+                            "ok": False,
+                            "code": "FEEDBACK_PENDING",
+                            "error": fb_err_lines[0],
+                            "lines": fb_err_lines,
+                            "diagnosis": antipattern.diagnose_lines(fb_err_lines),
+                        })
+                        return
+
+                required_ids = [u["unit_id"] for u in plan_ir.derive_review_units(cur_plan)]
+                approved_raw = payload.get("approved_units")
+                if isinstance(approved_raw, list):
+                    approved_set = {str(item) for item in approved_raw}
+                    missing = [uid for uid in required_ids if uid not in approved_set]
+                else:
+                    missing = list(required_ids)
+
+                if not isinstance(approved_raw, list) or len(missing) > 0:
+                    err_lines = []
+                    if fail(
+                        err_lines,
+                        f"osmp:审阅焦点未确认 尚有 {len(missing)} 个图表决策单元未批准: {', '.join(missing)} (✗R42)",
+                        "osmp:审阅焦点未确认",
+                    ) != 0:
+                        diag = antipattern.diagnose_lines(err_lines)
+                        self._send_json(400, {
+                            "ok": False,
+                            "error": err_lines[0],
+                            "missing_units": missing,
+                            "lines": err_lines,
+                            "diagnosis": diag,
+                        })
+                        return
+
                 rc, sign_lines = cmd_sign(
                     str(cdir),
                     given_sha=str(payload.get("sha256") or ""),
@@ -893,7 +1579,8 @@ def create_review_http_server(
                 )
 
             if rc != 0:
-                self._send_json(400, {
+                status_code = 409 if any("[osmp:存在未决批注]" in ln for ln in sign_lines) else 400
+                self._send_json(status_code, {
                     "ok": False,
                     "error": sign_lines[0] if sign_lines else "sign rejected",
                     "lines": sign_lines,
@@ -2068,6 +2755,14 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
     rel_cdir = _rel_change(cdir, repo)
     lines = []
 
+    if (cdir / "plan.json").is_file() or (cdir / "plan.yaml").is_file():
+        try:
+            maybe_plan = plan_ir.load_plan(str(cdir))
+        except Exception:
+            maybe_plan = None
+        if maybe_plan is not None and plan_ir.is_v3_plan(maybe_plan):
+            return ephemeral_engine.done_v3(str(cdir), order_id, repo_root=str(repo))
+
     plan = plan_ir.load_plan(str(cdir))
     lock_info = logical_view.lock_status_of(cdir, plan=plan)
     if lock_info["status"] != "SIGNED":
@@ -2119,14 +2814,14 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
             "osmp:写面越界",
         )
 
-    # 围栏 ②：架构禁止依赖边（✗R02）
+    # 围栏 ②：架构阻断依赖边（✗R02）
     bad += _check_forbidden_edges(repo, plan, lines)
     bad += _check_architecture_refinement(repo, plan, proven | set(wo["leaves"]), lines)
 
     # 围栏 ③：已锁定首日症状锚 AST 零篡改（✗R38）
     bad += _check_symptom_ast_fence(repo, lock, lines)
 
-    # 围栏 ④：约束性注释必须登记见证（✗R37；已物理删除的写面条目不计范围文件缺失）
+    # 围栏 ④：约束性注释见证检查（✗R37；已物理删除的写面条目不计范围文件缺失）
     existing_touches = [rel for rel in wo["touches"] if (repo / rel).is_file()]
     c_rc, c_lines = comments.check_change(str(cdir), root=str(repo), files=existing_touches)
     if c_rc != 0:
@@ -2199,20 +2894,99 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
 
 def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
-    if len(args) < 2 or args[0] not in ("step", "sign", "done", "compile", "view", "status", "review"):
-        print("usage: osmp.py <step|sign|done|compile|view|status|review> <change-dir> [--sha256 HEX] [--ack HEX] [--order WO] [--repo DIR] [--host HOST] [--port PORT] [--no-browser] [--once]")
+    valid_subcmds = (
+        "probe", "step", "sign", "feedback", "done", "synth", "rule", "fold",
+        "compile", "view", "status", "review",
+    )
+    if len(args) < 2 or args[0] not in valid_subcmds:
+        print(
+            "usage: osmp.py <probe|step|sign|feedback|done|synth|rule|fold|compile|view|status|review> <change-dir> "
+            "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] "
+            "[--feedback-json JSON] [--rulings-json JSON | --rulings-file PATH] [--repo DIR] "
+            "[--host HOST] [--port PORT] [--no-browser] [--once]"
+        )
         return 2
 
     subcmd, change_dir = args[0], args[1]
     repo = None
-    if "--repo" in args:
-        at = args.index("--repo")
-        if at + 1 >= len(args):
+    for repo_flag in ("--repo", "--repo-root"):
+        if repo_flag in args:
+            at = args.index(repo_flag)
+            if at + 1 >= len(args):
+                return 2
+            repo = args[at + 1]
+            break
+
+    if subcmd == "probe":
+        rc, lines, out = ephemeral_engine.cmd_probe(change_dir, repo_root=repo)
+        sys.stdout.write(_render_v3_cli_output(rc, lines, out))
+        return rc
+
+    if subcmd == "feedback":
+        if "--feedback-json" not in args:
+            print("usage: osmp.py feedback <change-dir> --feedback-json <JSON> [--repo DIR]", file=sys.stderr)
             return 2
-        repo = args[at + 1]
+        at = args.index("--feedback-json")
+        if at + 1 >= len(args):
+            print("usage: osmp.py feedback <change-dir> --feedback-json <JSON> [--repo DIR]", file=sys.stderr)
+            return 2
+        try:
+            parsed_fb = json.loads(args[at + 1])
+        except ValueError as exc:
+            print(f"invalid --feedback-json: {exc}", file=sys.stderr)
+            return 2
+        rc, lines, out = cmd_feedback(change_dir, parsed_fb, repo_root=repo)
+        sys.stdout.write(_render_v3_cli_output(rc, lines, out))
+        return rc
+
+    if subcmd == "synth":
+        rc, lines, out = ephemeral_engine.cmd_synth(change_dir, repo_root=repo)
+        sys.stdout.write(_render_v3_cli_output(rc, lines, out))
+        return rc
+
+    if subcmd == "rule":
+        parsed_rulings = None
+        if "--rulings-json" in args:
+            at = args.index("--rulings-json")
+            if at + 1 >= len(args):
+                print("usage: osmp.py rule <change-dir> (--rulings-json <JSON> | --rulings-file <PATH>)", file=sys.stderr)
+                return 2
+            try:
+                parsed_rulings = json.loads(args[at + 1])
+            except ValueError as exc:
+                print(f"invalid --rulings-json: {exc}", file=sys.stderr)
+                return 2
+        elif "--rulings-file" in args:
+            at = args.index("--rulings-file")
+            if at + 1 >= len(args):
+                print("usage: osmp.py rule <change-dir> (--rulings-json <JSON> | --rulings-file <PATH>)", file=sys.stderr)
+                return 2
+            rpath = Path(args[at + 1])
+            if not rpath.is_file():
+                print(f"rulings file not found: {rpath}", file=sys.stderr)
+                return 2
+            try:
+                parsed_rulings = json.loads(rpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(f"invalid --rulings-file: {exc}", file=sys.stderr)
+                return 2
+        else:
+            print("usage: osmp.py rule <change-dir> (--rulings-json <JSON> | --rulings-file <PATH>)", file=sys.stderr)
+            return 2
+        rc, lines, out = ephemeral_engine.cmd_rule(change_dir, parsed_rulings, repo_root=repo)
+        sys.stdout.write(_render_v3_cli_output(rc, lines, out))
+        return rc
+
+    if subcmd == "fold":
+        rc, lines, out = ephemeral_engine.cmd_fold(change_dir, repo_root=repo)
+        sys.stdout.write(_render_v3_cli_output(rc, lines, out))
+        return rc
 
     if subcmd in ("step", "status"):
-        rc, _, out = cmd_step(change_dir, repo_root=repo)
+        force_v3 = "--v3" in args
+        if "--reset-fuse" in args:
+            ephemeral_engine.reset_fuse(Path(change_dir).resolve())
+        rc, _, out = cmd_step(change_dir, repo_root=repo, force_v3=force_v3)
         sys.stdout.write(out)
         return rc
 

@@ -5,14 +5,18 @@
 症状三件与禁被测 mock 锚、叶级症状溯源、三锚一致与非测试消费者锚、
 契约表合法性及展开后叶级依赖图无环 DAG，并提供确定性语义哈希。
 """
+from __future__ import annotations
+
 import argparse
 import ast
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
@@ -41,6 +45,40 @@ _MOCK_IDENT_NAMES = frozenset({"MagicMock", "patch", "monkeypatch"})
 _MOCK_ATTR_NAMES = frozenset({"mock", "MagicMock", "patch", "monkeypatch"})
 _MOCK_REGEX = re.compile(r"\b(unittest\.mock|MagicMock|monkeypatch|patch|mock)\b")
 _TEST_FILE_EXTS = ("_test.py", "_test.go", ".spec.ts", ".test.ts")
+_TEST_TOUCH_EXTS = (
+    "_test.py",
+    "_test.go",
+    "_test.rs",
+    ".spec.ts",
+    ".test.ts",
+    ".spec.js",
+    ".test.js",
+)
+
+
+def is_v3_plan(plan: dict) -> bool:
+    """判断计划是否为 Plan IR v3 结构。"""
+    if not isinstance(plan, dict):
+        return False
+    if plan.get("schema_version") in (3, "3", "v3"):
+        return True
+    if "expected_breaks" in plan:
+        return True
+    symptom = plan.get("symptom")
+    return isinstance(symptom, dict) and "witness_script" in symptom
+
+
+def leaf_weight(leaf: dict) -> float:
+    """返回叶任务正权重，缺失或非法时回退 1.0。"""
+    if not isinstance(leaf, dict):
+        return 1.0
+    raw = leaf.get("weight", 1.0)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 1.0
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        return 1.0
+    return val
 
 
 def _is_nonempty_str(val) -> bool:
@@ -154,6 +192,47 @@ def normalize_plan(raw: dict) -> dict:
     elif isinstance(f_gates, dict):
         f_gates.setdefault("allowed_roots", [])
 
+    if is_v3_plan(plan):
+        plan["schema_version"] = 3
+        if plan.get("expected_breaks") is None:
+            plan["expected_breaks"] = []
+        plan["allow_test_touches"] = bool(plan.get("allow_test_touches", False))
+
+        symptom = plan.get("symptom")
+        if isinstance(symptom, dict) and symptom.get("witness_script") is None:
+            symptom["witness_script"] = "harness/symptom_witness"
+
+        if isinstance(domains, list):
+            for dom in domains:
+                if not isinstance(dom, dict):
+                    continue
+                leaves = dom.get("leaves")
+                if not isinstance(leaves, list):
+                    continue
+                for leaf in leaves:
+                    if not isinstance(leaf, dict):
+                        continue
+                    leaf.setdefault("depends_on", [])
+                    if leaf.get("atomic_reason") is None:
+                        leaf["atomic_reason"] = ""
+                    raw_w = leaf.get("weight")
+                    est = leaf.get("estimated_lines")
+                    if "weight" in leaf and isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool):
+                        leaf["weight"] = float(raw_w)
+                    elif isinstance(est, (int, float)) and not isinstance(est, bool) and est > 0:
+                        leaf["weight"] = round(max(0.2, float(est) / 25.0), 3)
+                    else:
+                        leaf["weight"] = 1.0
+                    if leaf.get("verify") is None:
+                        leaf["verify"] = "harness/wo_verify"
+                    if leaf.get("anchors") is None:
+                        leaf["anchors"] = {"pos": [], "neg": [], "consumer": ""}
+                    elif isinstance(leaf["anchors"], dict):
+                        leaf["anchors"].setdefault("pos", [])
+                        leaf["anchors"].setdefault("neg", [])
+                        if leaf["anchors"].get("consumer") is None:
+                            leaf["anchors"]["consumer"] = ""
+
     return plan
 
 
@@ -211,6 +290,7 @@ def load_plan(change_or_file) -> dict:
 def semantic_hash(plan: dict) -> str:
     """对规范化后的锁定契约面计算确定性 UTF-8 SHA-256 hex。"""
     norm = normalize_plan(plan)
+    v3 = is_v3_plan(norm)
     domains = []
     for dom in norm.get("domains") or []:
         if not isinstance(dom, dict):
@@ -219,7 +299,7 @@ def semantic_hash(plan: dict) -> str:
         for leaf in dom.get("leaves") or []:
             if not isinstance(leaf, dict):
                 continue
-            leaves.append({
+            leaf_entry = {
                 "id": leaf.get("id"),
                 "goal": leaf.get("goal"),
                 "symptom_ids": leaf.get("symptom_ids"),
@@ -227,7 +307,11 @@ def semantic_hash(plan: dict) -> str:
                 "touches": leaf.get("touches"),
                 "verify": leaf.get("verify"),
                 "anchors": leaf.get("anchors"),
-            })
+            }
+            if v3:
+                leaf_entry["atomic_reason"] = leaf.get("atomic_reason", "")
+                leaf_entry["weight"] = leaf.get("weight")
+            leaves.append(leaf_entry)
         domains.append({
             "id": dom.get("id"),
             "milestone": dom.get("milestone"),
@@ -249,6 +333,10 @@ def semantic_hash(plan: dict) -> str:
         "f_gates": norm.get("f_gates"),
         "domains": domains,
     }
+    if v3:
+        locked["schema_version"] = norm.get("schema_version", 3)
+        locked["expected_breaks"] = norm.get("expected_breaks", [])
+        locked["allow_test_touches"] = bool(norm.get("allow_test_touches", False))
     encoded = json.dumps(locked, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -288,6 +376,37 @@ def _format_leaves_hint(leaves: list[str]) -> str:
     if leaves == ["-"]:
         return "未绑定具体叶任务"
     return f"承载叶范围：{', '.join(leaves)}"
+
+
+def _extract_expected_break(idx: int, item) -> tuple[str, str, str, list[str]]:
+    """从 expected_breaks 条目提取 (break_id, target, reason, leaves)。"""
+    if isinstance(item, dict):
+        bid = (
+            _clean_text(item.get("id"))
+            or _clean_text(item.get("target"))
+            or _clean_text(item.get("symbol"))
+            or _clean_text(item.get("test"))
+            or _clean_text(item.get("name"))
+            or f"eb-{idx + 1}"
+        )
+        target = (
+            _clean_text(item.get("target"))
+            or _clean_text(item.get("symbol"))
+            or _clean_text(item.get("test"))
+            or _clean_text(item.get("path"))
+            or bid
+        )
+        reason = (
+            _clean_text(item.get("reason"))
+            or _clean_text(item.get("impact"))
+            or _clean_text(item.get("description"))
+            or "经审阅允许的预期破坏"
+        )
+        leaves = list(item.get("leaves") or []) if isinstance(item.get("leaves"), list) else []
+        return bid, target, reason, leaves
+    text = _clean_text(str(item)) if item is not None else ""
+    bid = f"eb-{idx + 1}"
+    return bid, text or bid, text or "经审阅允许的预期破坏", []
 
 
 def derive_review_units(plan: dict) -> list[dict]:
@@ -408,6 +527,27 @@ def derive_review_units(plan: dict) -> list[dict]:
             "leaves": list(edge.get("leaves") or []),
         })
 
+    n_expected_break = 0
+    if is_v3_plan(norm):
+        expected_breaks = norm.get("expected_breaks")
+        if isinstance(expected_breaks, list) and len(expected_breaks) > 0:
+            seen_eb_ids: set[str] = set()
+            for eb_idx, eb in enumerate(expected_breaks):
+                bid, target, reason, eb_leaves = _extract_expected_break(eb_idx, eb)
+                if bid in seen_eb_ids:
+                    bid = f"{bid}-{eb_idx + 1}"
+                seen_eb_ids.add(bid)
+                n_expected_break += 1
+                arch_cps.append({
+                    "id": f"expected_break:{bid}",
+                    "unit_id": arch_unit_id,
+                    "category": "expected_break",
+                    "breaking": True,
+                    "title": f"预期破坏确认 {target}",
+                    "detail": f"经审阅允许的预期破坏说明：{reason}。",
+                    "leaves": eb_leaves,
+                })
+
     if arch_cps:
         arch_high_risk = any(bool(cp.get("breaking")) for cp in arch_cps)
         arch_leaves = _collect_unit_leaves(arch_cps)
@@ -419,6 +559,8 @@ def derive_review_units(plan: dict) -> list[dict]:
             summary_parts.append(f"{n_port} 项端口契约变更{brk_clause}")
         if n_edge:
             summary_parts.append(f"{n_edge} 条跨模块依赖边调整")
+        if n_expected_break:
+            summary_parts.append(f"{n_expected_break} 项预期破坏声明")
         risk_clause = (
             "含破坏性接口调整，需核对调用方兼容"
             if arch_high_risk
@@ -627,6 +769,24 @@ def _canonical_ack_checkpoints(plan: dict) -> list[dict]:
                 "leaves": list(tr.get("leaves") or []),
             })
 
+    if is_v3_plan(norm):
+        expected_breaks = norm.get("expected_breaks")
+        if isinstance(expected_breaks, list) and len(expected_breaks) > 0:
+            seen_eb_ids: set[str] = set()
+            for eb_idx, eb in enumerate(expected_breaks):
+                bid, target, reason, eb_leaves = _extract_expected_break(eb_idx, eb)
+                if bid in seen_eb_ids:
+                    bid = f"{bid}-{eb_idx + 1}"
+                seen_eb_ids.add(bid)
+                checkpoints.append({
+                    "id": f"expected_break:{bid}",
+                    "category": "expected_break",
+                    "breaking": True,
+                    "title": f"[预期破坏] {target}",
+                    "detail": reason,
+                    "leaves": eb_leaves,
+                })
+
     return checkpoints
 
 
@@ -774,6 +934,24 @@ def _is_test_consumer_path(path_part: str) -> bool:
     if fname.startswith("test_") and fname.endswith(".py"):
         return True
     return fname.endswith(_TEST_FILE_EXTS)
+
+
+def _is_test_touch_path(path_part: str) -> bool:
+    """判断写面路径是否指向测试目录或测试文件。"""
+    if _is_test_consumer_path(path_part):
+        return True
+    norm = path_part.strip().replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return False
+    p = PurePosixPath(norm)
+    if any(seg in ("tests", "__tests__") for seg in p.parts):
+        return True
+    fname = p.name
+    if fname.startswith("test_"):
+        return True
+    return fname.endswith(_TEST_TOUCH_EXTS)
 
 
 def _find_cycle(graph: dict[str, set[str]]) -> list[str] | None:
@@ -1190,7 +1368,7 @@ def _check_delta_leaf_mapping(plan: dict, all_leaf_ids: set[str], lines: list[st
     return 0
 
 
-def _check_symptom(symptom: dict, root: Path | None, lines: list[str]) -> tuple[int, set[str]]:
+def _check_symptom(symptom: dict, root: Path | None, lines: list[str], is_v3: bool = False) -> tuple[int, set[str]]:
     bad = 0
     declared_symptoms: set[str] = set()
     sym_errs: list[str] = []
@@ -1207,20 +1385,34 @@ def _check_symptom(symptom: dict, root: Path | None, lines: list[str]) -> tuple[
 
     anchor_test = symptom.get("anchor_test")
     cmd = ""
-    if not isinstance(anchor_test, dict):
-        sym_errs.append("anchor_test 缺失")
+    if is_v3:
+        if anchor_test is not None:
+            if not isinstance(anchor_test, dict):
+                sym_errs.append("anchor_test 非字典")
+            elif _is_nonempty_str(anchor_test.get("command")):
+                cmd = anchor_test["command"]
     else:
-        if not _is_nonempty_str(anchor_test.get("command")):
-            sym_errs.append("anchor_test.command 为空")
+        if not isinstance(anchor_test, dict):
+            sym_errs.append("anchor_test 缺失")
         else:
-            cmd = anchor_test["command"]
-        if not _is_nonempty_str_list(anchor_test.get("test_cases")):
-            sym_errs.append("anchor_test.test_cases 为空")
-        if not _is_nonempty_str(anchor_test.get("red_log")):
-            sym_errs.append("anchor_test.red_log 为空")
+            if not _is_nonempty_str(anchor_test.get("command")):
+                sym_errs.append("anchor_test.command 为空")
+            else:
+                cmd = anchor_test["command"]
+            if not _is_nonempty_str_list(anchor_test.get("test_cases")):
+                sym_errs.append("anchor_test.test_cases 为空")
+            if not _is_nonempty_str(anchor_test.get("red_log")):
+                sym_errs.append("anchor_test.red_log 为空")
 
     must_no = symptom.get("must_answer_no")
-    if not isinstance(must_no, dict) or not isinstance(must_no.get("answer"), str) or not must_no["answer"].strip().startswith("不会"):
+    must_no_ok = (
+        isinstance(must_no, dict)
+        and isinstance(must_no.get("answer"), str)
+        and must_no["answer"].strip().startswith("不会")
+    )
+    if is_v3 and must_no is False:
+        must_no_ok = True
+    if not must_no_ok:
         sym_errs.append("must_answer_no.answer 未以「不会」开头")
 
     if sym_errs:
@@ -1241,7 +1433,14 @@ def _check_symptom(symptom: dict, root: Path | None, lines: list[str]) -> tuple[
     return bad, declared_symptoms
 
 
-def _check_domains_and_leaves(domains: list, declared_symptoms: set[str], lines: list[str]) -> tuple[int, set[str], set[str]]:
+def _check_domains_and_leaves(
+    domains: list,
+    declared_symptoms: set[str],
+    lines: list[str],
+    is_v3: bool = False,
+    root: Path | None = None,
+    allow_test_touches: bool = False,
+) -> tuple[int, set[str], set[str]]:
     bad = 0
     all_domain_ids: set[str] = set()
     all_leaf_ids: set[str] = set()
@@ -1277,20 +1476,40 @@ def _check_domains_and_leaves(domains: list, declared_symptoms: set[str], lines:
 
             anchors = leaf.get("anchors")
             verify = leaf.get("verify")
-            if (
-                not _is_nonempty_str(lid)
-                or not _is_nonempty_str(leaf.get("goal"))
-                or not _is_nonempty_str_list(leaf.get("touches"))
-                or not _is_nonempty_str(verify)
-                or not isinstance(anchors, dict)
-            ):
-                missing_fields.append(full_id)
+            touches = leaf.get("touches")
+            if is_v3:
+                if (
+                    not _is_nonempty_str(lid)
+                    or not _is_nonempty_str(leaf.get("goal"))
+                    or not _is_nonempty_str_list(touches)
+                    or (anchors is not None and not isinstance(anchors, dict))
+                ):
+                    missing_fields.append(full_id)
+                if "weight" in leaf and leaf["weight"] is not None:
+                    w = leaf["weight"]
+                    if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w <= 0:
+                        missing_fields.append(f"{full_id}.weight")
+            else:
+                if (
+                    not _is_nonempty_str(lid)
+                    or not _is_nonempty_str(leaf.get("goal"))
+                    or not _is_nonempty_str_list(touches)
+                    or not _is_nonempty_str(verify)
+                    or not isinstance(anchors, dict)
+                ):
+                    missing_fields.append(full_id)
 
             sids = leaf.get("symptom_ids")
             if not _is_nonempty_str_list(sids) or (declared_symptoms and any(s.strip() not in declared_symptoms for s in sids)):
                 orphan_leaves.append(full_id)
 
-            if isinstance(anchors, dict):
+            check_anchors = isinstance(anchors, dict) and (
+                not is_v3
+                or bool(anchors.get("pos"))
+                or bool(anchors.get("neg"))
+                or _is_nonempty_str(anchors.get("consumer"))
+            )
+            if check_anchors:
                 pos = anchors.get("pos")
                 neg = anchors.get("neg")
                 if not _is_nonempty_str_list(pos) or not _is_nonempty_str_list(neg):
@@ -1307,6 +1526,37 @@ def _check_domains_and_leaves(domains: list, declared_symptoms: set[str], lines:
                         bad_consumer_fmt.append(full_id)
                     elif _is_test_consumer_path(cpath):
                         test_consumers.append((full_id, consumer))
+
+            if is_v3 and isinstance(touches, list):
+                unique_touches: set[str] = set()
+                for t in touches:
+                    if not isinstance(t, str):
+                        continue
+                    ts = t.strip()
+                    if not ts:
+                        continue
+                    norm_t = ts.replace("\\", "/")
+                    if norm_t.startswith("./"):
+                        norm_t = norm_t[2:]
+                    unique_touches.add(norm_t)
+                    if ts.endswith("/") or ts in (".", "./") or (root is not None and (root / ts).is_dir()):
+                        bad += fail(
+                            lines,
+                            f"plan:叶 {full_id} touches 禁止目录前缀 {t}，须按具体单文件分叶 (✗R44)",
+                            "plan:写面禁止目录前缀",
+                        )
+                    if not allow_test_touches and _is_test_touch_path(t):
+                        bad += fail(
+                            lines,
+                            f"plan:叶 {full_id} touches 含测试文件 {t}，v3 即焚验证须置于仓外 Sandbox_ephemeral/harness/ (✗R45)",
+                            "plan:生产树禁驻留测试",
+                        )
+                if len(unique_touches) > 1 and not _is_nonempty_str(leaf.get("atomic_reason")):
+                    bad += fail(
+                        lines,
+                        f"plan:叶 {full_id} 含 {len(touches)} 个文件却未按文件分叶且缺 atomic_reason (✗R44)",
+                        "plan:单叶多文件未声明",
+                    )
 
     if missing_fields:
         bad += fail(lines, f"plan:叶字段缺失 {', '.join(missing_fields)}", "plan:叶字段缺失")
@@ -1357,7 +1607,14 @@ def _check_contracts(contracts: list, all_leaf_ids: set[str], lines: list[str]) 
     return 0
 
 
-def _check_dependencies(plan: dict, domains: list, all_domain_ids: set[str], all_leaf_ids: set[str], lines: list[str]) -> int:
+def _check_dependencies(
+    plan: dict,
+    domains: list,
+    all_domain_ids: set[str],
+    all_leaf_ids: set[str],
+    lines: list[str],
+    is_v3: bool = False,
+) -> int:
     bad = 0
     missing_deps: list[str] = []
     for dom in domains:
@@ -1368,6 +1625,12 @@ def _check_dependencies(plan: dict, domains: list, all_domain_ids: set[str], all
         if not isinstance(d_deps, list):
             missing_deps.append(f"{dom_id}.depends_on 非列表")
         else:
+            if is_v3 and len(d_deps) > 0:
+                bad += fail(
+                    lines,
+                    f"plan:域 {dom_id} 禁止声明域级粗粒度 depends_on ({d_deps})，须按叶在 leaf.depends_on 编排 (✗R44)",
+                    "plan:禁止整域粗依赖",
+                )
             for dep in d_deps:
                 if not _is_nonempty_str(dep):
                     missing_deps.append(f"{dom_id} 存在空依赖")
@@ -1415,19 +1678,27 @@ def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, lis
     if not isinstance(plan, dict):
         return (1, lines) if bad else (0, lines)
 
+    v3 = is_v3_plan(plan)
     root = _resolve_repo_root(repo_root, change_dir)
 
     declared_symptoms: set[str] = set()
     symptom = plan.get("symptom")
     if isinstance(symptom, dict) and symptom:
-        s_bad, declared_symptoms = _check_symptom(symptom, root, lines)
+        s_bad, declared_symptoms = _check_symptom(symptom, root, lines, is_v3=v3)
         bad += s_bad
 
     all_domain_ids: set[str] = set()
     all_leaf_ids: set[str] = set()
     domains = plan.get("domains")
     if isinstance(domains, list) and len(domains) > 0:
-        d_bad, all_domain_ids, all_leaf_ids = _check_domains_and_leaves(domains, declared_symptoms, lines)
+        d_bad, all_domain_ids, all_leaf_ids = _check_domains_and_leaves(
+            domains,
+            declared_symptoms,
+            lines,
+            is_v3=v3,
+            root=root,
+            allow_test_touches=bool(plan.get("allow_test_touches", False)),
+        )
         bad += d_bad
 
     contracts = plan.get("contracts")
@@ -1435,7 +1706,7 @@ def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, lis
         bad += _check_contracts(contracts, all_leaf_ids, lines)
 
     if isinstance(domains, list) and len(domains) > 0:
-        bad += _check_dependencies(plan, domains, all_domain_ids, all_leaf_ids, lines)
+        bad += _check_dependencies(plan, domains, all_domain_ids, all_leaf_ids, lines, is_v3=v3)
 
     bad += _check_adrs_and_architecture(plan.get("adrs"), plan.get("architecture"), lines)
     bad += _check_core_logic(plan.get("core_logic"), lines)
@@ -1446,6 +1717,990 @@ def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, lis
         return 1, lines
     ok(lines, f"plan:{plan.get('change', '-')} 规划校验通过", "plan:校验通过")
     return 0, lines
+
+
+_ARCHIFY_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*\Z")
+_ARCHIFY_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_OP_TO_ARCHIFY_CHANGE = {
+    "add": "added",
+    "modify": "modified",
+    "remove": "removed",
+    "keep": "unchanged",
+}
+_COMP_DATABASE_RE = re.compile(r"(storage|database|\bdb\b|_db|db_|state|ledger|store)")
+_COMP_FRONTEND_RE = re.compile(r"(\bui\b|_ui|ui_|view|html|web|frontend|console)")
+_COMP_SECURITY_RE = re.compile(r"(guard|auth|fence|security|gate|verify|verdict|antipattern)")
+_COMP_BUS_RE = re.compile(r"(bus|queue|event|channel)")
+_WRITE_OP_TOKENS = ("write", "mutate", "delete", "remove", "set", "put", "update", "append", "create")
+
+
+def safe_archify_id(raw_id: str) -> str:
+    """将实体 ID 规范化为满足 Archify 正则且长度 <= 80 的确定性 ID。"""
+    text = str(raw_id)
+    if _ARCHIFY_ID_RE.match(text) and len(text) <= 64:
+        return text
+    prefix = _ARCHIFY_UNSAFE_RE.sub("_", text).strip("_")
+    if not prefix:
+        prefix = "id"
+    elif not ("a" <= prefix[0] <= "z" or "A" <= prefix[0] <= "Z"):
+        prefix = f"id_{prefix}"
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:10]
+    prefix = prefix[:69].rstrip("_-") or "id"
+    return f"{prefix}_{digest}"
+
+
+def _norm_rel_path(path: str) -> str:
+    norm = str(path or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.rstrip("/")
+
+
+def _sha256_file_hex(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _file_sha256_or_absent(path: Path) -> str:
+    return _sha256_file_hex(path) if path.is_file() else "__ABSENT__"
+
+
+def _git_output(repo_path: Path, args: list[str]) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), *args],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return False, ""
+    if proc.returncode != 0:
+        return False, ""
+    return True, proc.stdout
+
+
+def _candidate_changed_files_for_tree(
+    repo_path: Path,
+    base_commit: str,
+    exclude_rel_cdir: str = "",
+    git_top: Path | None = None,
+) -> list[str]:
+    resolved_repo = repo_path.resolve()
+    top = git_top.resolve() if git_top is not None else resolved_repo
+    sub_prefix = ""
+    try:
+        rel_sub = resolved_repo.relative_to(top).as_posix()
+        if rel_sub and rel_sub != ".":
+            sub_prefix = _norm_rel_path(rel_sub)
+    except ValueError:
+        top = resolved_repo
+        sub_prefix = ""
+
+    rel_cdir = _norm_rel_path(exclude_rel_cdir)
+    if sub_prefix and (rel_cdir == sub_prefix or rel_cdir.startswith(sub_prefix + "/")):
+        rel_cdir = rel_cdir[len(sub_prefix):].lstrip("/")
+
+    scope_args = ["--", sub_prefix] if sub_prefix else []
+    changed: set[str] = set()
+    for git_args in (
+        ["-c", "core.quotePath=false", "diff", "--name-only", base_commit, *scope_args],
+        ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", *scope_args],
+    ):
+        ok_out, raw_out = _git_output(top, git_args)
+        if not ok_out:
+            continue
+        for raw in raw_out.splitlines():
+            rel = _norm_rel_path(raw.strip().strip('"'))
+            if sub_prefix:
+                if rel == sub_prefix:
+                    rel = ""
+                elif rel.startswith(sub_prefix + "/"):
+                    rel = rel[len(sub_prefix) + 1 :]
+                else:
+                    continue
+            if rel:
+                changed.add(rel)
+    filtered: list[str] = []
+    for rel in sorted(changed):
+        if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".DS_Store")):
+            continue
+        if rel_cdir and (rel == rel_cdir or rel.startswith(rel_cdir + "/")):
+            continue
+        filtered.append(rel)
+    return filtered
+
+
+def compute_cand_tree_sha256(repo_root, base_commit: str, exclude_rel_cdir: str = "") -> str:
+    """对工作树相对 base_commit 的文件状态计算确定性 SHA-256（与 ephemeral_engine 同源）。"""
+    base = str(base_commit or "").strip()
+    if not base or base == "NONE" or not repo_root:
+        return "NONE"
+    repo_path = Path(repo_root).resolve()
+    if not repo_path.is_dir():
+        return "NONE"
+    top_ok, top_out = _git_output(repo_path, ["rev-parse", "--show-toplevel"])
+    if not top_ok or not top_out.strip():
+        return "NONE"
+    git_top = Path(top_out.strip()).resolve()
+    changed = _candidate_changed_files_for_tree(
+        repo_path,
+        base,
+        exclude_rel_cdir=exclude_rel_cdir,
+        git_top=git_top,
+    )
+    h = hashlib.sha256()
+    h.update((base + "\n").encode("utf-8"))
+    for rel in changed:
+        tok = _file_sha256_or_absent(repo_path / rel)
+        h.update(f"{rel}\0{tok}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _resolve_truth_repo_root(repo_root, cdir: Path) -> Path:
+    if repo_root is not None:
+        return Path(repo_root).resolve()
+    for parent in (cdir, *cdir.parents):
+        if parent.name == "changes" and parent.parent.name == "openspec" and parent.parent.parent != parent.parent:
+            return parent.parent.parent.resolve()
+    if cdir.is_dir():
+        git_ok, git_top = _git_output(cdir, ["rev-parse", "--show-toplevel"])
+        if git_ok and git_top.strip():
+            return Path(git_top.strip()).resolve()
+    return cdir.parent.resolve()
+
+
+def _read_json_dict(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def compute_truth_envelope(change_dir, plan=None, repo_root=None) -> dict:
+    """计算 6 键真源信封字典，缺省外部制品或非 Git 目录记为 NONE。"""
+    cdir = Path(change_dir).resolve()
+    plan_obj = load_plan(cdir) if plan is None else plan
+    plan_sha = semantic_hash(plan_obj)
+    ack_dig = review_ack_digest(plan_obj)
+
+    repo = _resolve_truth_repo_root(repo_root, cdir)
+    osmp_dir = cdir / ".osmp"
+    lock_path = osmp_dir / "plan.lock.json"
+    probe_path = osmp_dir / "probe.json"
+    ce_path = osmp_dir / "counterexamples.json"
+
+    lock_doc = _read_json_dict(lock_path)
+    probe_doc = _read_json_dict(probe_path)
+
+    base_commit = "NONE"
+    for cand in (lock_doc.get("base_commit"), probe_doc.get("base_commit")):
+        if _is_nonempty_str(cand) and cand.strip() != "NONE":
+            base_commit = cand.strip()
+            break
+    if base_commit == "NONE" and repo.is_dir():
+        head_ok, head_out = _git_output(repo, ["rev-parse", "HEAD"])
+        if head_ok and head_out.strip():
+            base_commit = head_out.strip()
+
+    probe_sha = _sha256_file_hex(probe_path) if probe_path.is_file() else "NONE"
+    ce_sha = _sha256_file_hex(ce_path) if ce_path.is_file() else "NONE"
+
+    rel_cdir = ""
+    try:
+        rel_cdir = cdir.relative_to(repo).as_posix()
+    except ValueError:
+        rel_cdir = ""
+    cand_sha = (
+        compute_cand_tree_sha256(repo, base_commit, exclude_rel_cdir=rel_cdir)
+        if base_commit != "NONE"
+        else "NONE"
+    )
+
+    return {
+        "plan_semantic_sha256": plan_sha,
+        "ack_digest": ack_dig,
+        "base_commit": base_commit,
+        "probe_sha256": probe_sha,
+        "cand_tree_sha256": cand_sha,
+        "counterexamples_sha256": ce_sha,
+    }
+
+
+def _archify_component_type(mod: dict) -> str:
+    text = f"{mod.get('id', '')} {mod.get('path_prefix', '')} {mod.get('role', '')}".lower()
+    if _COMP_DATABASE_RE.search(text):
+        return "database"
+    if _COMP_FRONTEND_RE.search(text):
+        return "frontend"
+    if _COMP_SECURITY_RE.search(text):
+        return "security"
+    if _COMP_BUS_RE.search(text):
+        return "messagebus"
+    return "backend"
+
+
+def _format_module_detail(mod: dict) -> str:
+    parts = [
+        f"id={mod.get('id', '')}",
+        f"op={mod.get('op', 'keep')}",
+        f"path_prefix={mod.get('path_prefix', '')}",
+        f"role={mod.get('role', '')}",
+    ]
+    mod_leaves = [str(x) for x in (mod.get("leaves") or []) if _is_nonempty_str(x)]
+    if mod_leaves:
+        parts.append(f"leaves={','.join(mod_leaves)}")
+    for port in mod.get("ports") or []:
+        if not isinstance(port, dict):
+            continue
+        syms = ",".join(str(s) for s in (port.get("symbols") or []) if _is_nonempty_str(s))
+        p_leaves = ",".join(str(x) for x in (port.get("leaves") or []) if _is_nonempty_str(x))
+        parts.append(
+            f"port[{port.get('name', '')}]: op={port.get('op', 'keep')} "
+            f"breaking={bool(port.get('breaking'))} signature={port.get('signature', '')} "
+            f"symbols={syms} leaves={p_leaves}"
+        )
+    return "\n".join(parts)
+
+
+def _compact_archify_sublabel(mod: dict) -> str:
+    raw_path = _clean_text(mod.get("path_prefix"))
+    if raw_path:
+        if len(raw_path) <= 14:
+            return raw_path
+        base = raw_path.rsplit("/", 1)[-1]
+        if len(base) <= 14:
+            return base
+        stem = base.rsplit(".", 1)[0]
+        if len(stem) <= 14:
+            return stem
+    role = _clean_text(mod.get("role"))
+    if role:
+        return role[:10] if len(role) > 10 else role
+    return ""
+
+
+def _build_archify_component(mod: dict, include_change: bool, snapshot_side: str = "merged") -> dict:
+    raw_id = str(mod.get("id") or "")
+    mod_op = str(mod.get("op") or "keep")
+    ports = [p for p in (mod.get("ports") or []) if isinstance(p, dict)]
+    has_breaking = any(bool(p.get("breaking")) for p in ports)
+    comp: dict = {
+        "id": safe_archify_id(raw_id),
+        "type": _archify_component_type(mod),
+        "label": raw_id or safe_archify_id(raw_id),
+        "detail": _format_module_detail(mod),
+    }
+    sublabel = _compact_archify_sublabel(mod)
+    if sublabel:
+        comp["sublabel"] = sublabel
+    if snapshot_side == "base":
+        if mod_op == "modify":
+            comp["tag"] = "baseline"
+        elif mod_op == "remove":
+            comp["tag"] = "remove"
+    elif snapshot_side == "head":
+        if has_breaking:
+            comp["tag"] = "breaking"
+        elif mod_op == "modify":
+            comp["tag"] = "modified"
+        elif mod_op == "add":
+            comp["tag"] = "add"
+    else:
+        if has_breaking:
+            comp["tag"] = "breaking"
+        elif mod_op != "keep":
+            comp["tag"] = mod_op
+    if include_change:
+        comp["change"] = _OP_TO_ARCHIFY_CHANGE.get(mod_op, "unchanged")
+    return comp
+
+
+def _placeholder_component() -> dict:
+    return {
+        "id": safe_archify_id("empty_topology_placeholder"),
+        "type": "backend",
+        "label": "(no modules)",
+        "detail": "topology snapshot contains zero modules in this state",
+    }
+
+
+def _edge_variant(
+    edge_op: str,
+    src_mod: dict | None,
+    dst_mod: dict | None,
+    is_implicit: bool = False,
+    snapshot_side: str = "merged",
+) -> str:
+    if is_implicit:
+        return "dashed"
+    is_sec = (
+        (dst_mod is not None and _archify_component_type(dst_mod) == "security")
+        or (src_mod is not None and _archify_component_type(src_mod) == "security")
+    )
+    if snapshot_side == "base":
+        if edge_op == "modify":
+            return "dashed" if is_sec else "default"
+        return "security" if is_sec else "default"
+    if snapshot_side == "head":
+        if edge_op in ("add", "modify"):
+            return "security" if is_sec else "emphasis"
+        return "security" if is_sec else "default"
+    if is_sec:
+        return "security"
+    if edge_op in ("add", "modify"):
+        return "emphasis"
+    return "default"
+
+
+def _build_archify_connection(
+    edge: dict,
+    edge_id: str,
+    mod_by_id: dict[str, dict],
+    include_change: bool,
+    snapshot_side: str = "merged",
+) -> dict:
+    src = str(edge.get("from") or "")
+    dst = str(edge.get("to") or "")
+    contract = str(edge.get("contract") or "")
+    eop = str(edge.get("op") or "keep")
+    reason = str(edge.get("reason") or "")
+    leaves = ",".join(str(x) for x in (edge.get("leaves") or []) if _is_nonempty_str(x))
+    conn: dict = {
+        "id": edge_id,
+        "from": safe_archify_id(src),
+        "to": safe_archify_id(dst),
+        "variant": _edge_variant(eop, mod_by_id.get(src), mod_by_id.get(dst), snapshot_side=snapshot_side),
+        "detail": f"{src} -> {dst} | contract={contract} | op={eop} | reason={reason} | leaves={leaves}",
+    }
+    # 完整契约名与说明置入 detail，避免自动布局长边标签与节点重叠
+    if include_change:
+        conn["change"] = _OP_TO_ARCHIFY_CHANGE.get(eop, "unchanged")
+    return conn
+
+
+def _assign_edge_ids(edges: list[dict]) -> list[tuple[str, dict]]:
+    seen: set[str] = set()
+    assigned: list[tuple[str, dict]] = []
+    for idx, edge in enumerate(edges):
+        src = str(edge.get("from") or "")
+        dst = str(edge.get("to") or "")
+        contract = str(edge.get("contract") or "")
+        base_id = safe_archify_id(f"edge_{src}_{dst}_{contract}")
+        if base_id in seen:
+            base_id = safe_archify_id(f"edge_{src}_{dst}_{contract}_{idx}")
+        seen.add(base_id)
+        assigned.append((base_id, edge))
+    return assigned
+
+
+def _map_symbol_to_module(
+    sym_id: str,
+    sym_file: str,
+    modules: list[dict],
+    explicit_sym_map: dict[str, str],
+) -> str | None:
+    if sym_id in explicit_sym_map:
+        return explicit_sym_map[sym_id]
+    if ":" in sym_id:
+        _, sym_name = sym_id.rsplit(":", 1)
+        if sym_name in explicit_sym_map:
+            return explicit_sym_map[sym_name]
+    file_norm = _norm_rel_path(sym_file or (sym_id.split(":", 1)[0] if ":" in sym_id else ""))
+    if not file_norm:
+        return None
+    best_mod: str | None = None
+    best_len = -1
+    for mod in modules:
+        prefix = _norm_rel_path(str(mod.get("path_prefix") or ""))
+        if not prefix:
+            continue
+        if file_norm == prefix or file_norm.startswith(prefix + "/"):
+            if len(prefix) > best_len:
+                best_len = len(prefix)
+                best_mod = str(mod.get("id") or "")
+    return best_mod or None
+
+
+def _derive_implicit_probe_edges(
+    modules: list[dict],
+    declared_edges: list[dict],
+    probe: dict | None,
+) -> list[dict]:
+    if not isinstance(probe, dict):
+        return []
+    graph = probe.get("graph")
+    if not isinstance(graph, dict):
+        return []
+
+    explicit_sym_map: dict[str, str] = {}
+    for mod in modules:
+        mid = str(mod.get("id") or "")
+        if not mid:
+            continue
+        for port in mod.get("ports") or []:
+            if not isinstance(port, dict):
+                continue
+            for sym in port.get("symbols") or []:
+                if _is_nonempty_str(sym):
+                    explicit_sym_map.setdefault(sym.strip(), mid)
+
+    sym_to_file: dict[str, str] = {}
+    for item in graph.get("symbols") or []:
+        if isinstance(item, dict) and _is_nonempty_str(item.get("id")):
+            sym_to_file[item["id"].strip()] = str(item.get("file") or "")
+
+    def resolve_mod(sym_id: str) -> str | None:
+        return _map_symbol_to_module(sym_id, sym_to_file.get(sym_id, ""), modules, explicit_sym_map)
+
+    implicit: list[dict] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
+
+    channel_entries: dict[str, list[tuple[str, str, str]]] = {}
+    for rw in graph.get("state_rw") or []:
+        if not isinstance(rw, dict):
+            continue
+        sym_id = str(rw.get("symbol") or "").strip()
+        channel = str(rw.get("channel") or "").strip()
+        op = str(rw.get("op") or "").strip().lower()
+        if not sym_id or not channel:
+            continue
+        mid = resolve_mod(sym_id)
+        if not mid:
+            continue
+        channel_entries.setdefault(channel, []).append((mid, op, sym_id))
+
+    for channel in sorted(channel_entries):
+        entries = channel_entries[channel]
+        mods_in_channel = sorted({m for m, _, _ in entries})
+        if len(mods_in_channel) < 2:
+            continue
+        writers: dict[str, list[str]] = {}
+        readers: dict[str, list[str]] = {}
+        for mid, op, sym_id in entries:
+            is_write = any(tok in op for tok in _WRITE_OP_TOKENS)
+            target = writers if is_write else readers
+            target.setdefault(mid, [])
+            if sym_id not in target[mid]:
+                target[mid].append(sym_id)
+        pairs: list[tuple[str, str]] = []
+        if writers and readers:
+            for wm in sorted(writers):
+                for rm in sorted(readers):
+                    if wm != rm:
+                        pairs.append((wm, rm))
+        if not pairs:
+            for i, m1 in enumerate(mods_in_channel):
+                for m2 in mods_in_channel[i + 1:]:
+                    pairs.append((m1, m2))
+        for src_m, dst_m in sorted(set(pairs)):
+            key = ("state_rw", src_m, dst_m, channel)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            implicit.append({
+                "id": safe_archify_id(f"probe_state_{src_m}_{dst_m}_{channel}"),
+                "from": src_m,
+                "to": dst_m,
+                "channel": channel,
+                "kind": "state_rw",
+                "writer_symbols": sorted(writers.get(src_m, [])),
+                "reader_symbols": sorted(readers.get(dst_m, [])),
+                "source": "probe",
+            })
+
+    declared_active = {
+        (str(e.get("from") or ""), str(e.get("to") or ""))
+        for e in declared_edges
+        if e.get("op") != "remove"
+    }
+    for raw_edge in graph.get("call_edges") or []:
+        if not isinstance(raw_edge, (list, tuple)) or len(raw_edge) != 2:
+            continue
+        src_sym, dst_sym = str(raw_edge[0] or "").strip(), str(raw_edge[1] or "").strip()
+        src_m = resolve_mod(src_sym)
+        dst_m = resolve_mod(dst_sym)
+        if not src_m or not dst_m or src_m == dst_m:
+            continue
+        if (src_m, dst_m) in declared_active:
+            continue
+        chan = f"call:{src_sym}->{dst_sym}"
+        key = ("call_edge", src_m, dst_m, chan)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        implicit.append({
+            "id": safe_archify_id(f"probe_call_{src_m}_{dst_m}_{chan}"),
+            "from": src_m,
+            "to": dst_m,
+            "channel": chan,
+            "kind": "call_edge",
+            "writer_symbols": [src_sym],
+            "reader_symbols": [dst_sym],
+            "source": "probe",
+        })
+
+    return implicit
+
+
+def _build_implicit_connection(imp: dict) -> dict:
+    src = imp["from"]
+    dst = imp["to"]
+    chan = imp["channel"]
+    kind = imp["kind"]
+    w_syms = ",".join(imp.get("writer_symbols") or [])
+    r_syms = ",".join(imp.get("reader_symbols") or [])
+    return {
+        "id": imp["id"],
+        "from": safe_archify_id(src),
+        "to": safe_archify_id(dst),
+        "variant": "dashed",
+        "change": "added",
+        "detail": (
+            f"probe implicit {kind}: {src} -> {dst} | channel={chan} "
+            f"| writers={w_syms} | readers={r_syms}"
+        ),
+    }
+
+
+def _build_archify_spec(
+    title: str,
+    output_name: str,
+    components: list[dict],
+    connections: list[dict],
+) -> dict:
+    comp_list = list(components) if components else [_placeholder_component()]
+    comp_ids = {c["id"] for c in comp_list}
+    valid_conns = [c for c in connections if c["from"] in comp_ids and c["to"] in comp_ids]
+    spec: dict = {
+        "schema_version": 1,
+        "diagram_type": "architecture",
+        "meta": {
+            "title": title,
+            "output": output_name,
+        },
+        "layout": {
+            "mode": "auto",
+        },
+        "components": comp_list,
+    }
+    if valid_conns:
+        spec["connections"] = valid_conns
+    return spec
+
+
+def _count_ops(items: list[dict]) -> dict[str, int]:
+    buckets = {"added": 0, "modified": 0, "removed": 0, "keep": 0}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        op = str(item.get("op") or "keep")
+        if op == "add":
+            buckets["added"] += 1
+        elif op == "modify":
+            buckets["modified"] += 1
+        elif op == "remove":
+            buckets["removed"] += 1
+        else:
+            buckets["keep"] += 1
+    return buckets
+
+
+def _build_one_hop_subgraphs(
+    change_name: str,
+    modules: list[dict],
+    mod_by_id: dict[str, dict],
+    assigned_edges: list[tuple[str, dict]],
+    implicit_edges: list[dict],
+    state_ownership: list[dict],
+) -> list[dict]:
+    changed_mods: set[str] = set()
+    for mod in modules:
+        mid = str(mod.get("id") or "")
+        if not mid:
+            continue
+        if mod.get("op", "keep") != "keep":
+            changed_mods.add(mid)
+            continue
+        if any(isinstance(p, dict) and (p.get("op", "keep") != "keep" or p.get("breaking")) for p in (mod.get("ports") or [])):
+            changed_mods.add(mid)
+    for st in state_ownership:
+        if isinstance(st, dict) and st.get("op", "keep") != "keep":
+            owner = str(st.get("owner_module") or "")
+            if owner in mod_by_id:
+                changed_mods.add(owner)
+    for _, edge in assigned_edges:
+        if edge.get("op", "keep") != "keep":
+            for end in (str(edge.get("from") or ""), str(edge.get("to") or "")):
+                if end in mod_by_id:
+                    changed_mods.add(end)
+    for imp in implicit_edges:
+        for end in (imp["from"], imp["to"]):
+            if end in mod_by_id:
+                changed_mods.add(end)
+
+    if not changed_mods:
+        return []
+
+    adj: dict[str, set[str]] = {mid: set() for mid in mod_by_id}
+    for _, edge in assigned_edges:
+        src, dst = str(edge.get("from") or ""), str(edge.get("to") or "")
+        if src in adj and dst in adj and src != dst:
+            adj[src].add(dst)
+            adj[dst].add(src)
+    for imp in implicit_edges:
+        src, dst = imp["from"], imp["to"]
+        if src in adj and dst in adj and src != dst:
+            adj[src].add(dst)
+            adj[dst].add(src)
+
+    visited: set[str] = set()
+    components: list[list[str]] = []
+    for seed in sorted(changed_mods):
+        if seed in visited:
+            continue
+        queue = [seed]
+        visited.add(seed)
+        comp: list[str] = []
+        while queue:
+            cur = queue.pop(0)
+            comp.append(cur)
+            for nxt in sorted(adj.get(cur, ())):
+                if nxt in changed_mods and nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        components.append(sorted(comp))
+
+    subgraphs: list[dict] = []
+    for comp_changed in components:
+        changed_set = set(comp_changed)
+        neighbor_set: set[str] = set()
+        for mid in comp_changed:
+            for nxt in adj.get(mid, ()):
+                if nxt not in changed_set:
+                    neighbor_set.add(nxt)
+        neighbors = sorted(neighbor_set)
+        sub_node_ids = sorted(changed_set | neighbor_set)
+        sub_node_set = set(sub_node_ids)
+
+        sub_id = safe_archify_id(f"subgraph_{'_'.join(comp_changed)}")
+        sub_comps = [_build_archify_component(mod_by_id[mid], include_change=True) for mid in sub_node_ids]
+        sub_conns: list[dict] = []
+        for edge_id, edge in assigned_edges:
+            src, dst = str(edge.get("from") or ""), str(edge.get("to") or "")
+            if src in sub_node_set and dst in sub_node_set and (src in changed_set or dst in changed_set):
+                sub_conns.append(_build_archify_connection(edge, edge_id, mod_by_id, include_change=True))
+        sub_implicit: list[str] = []
+        for imp in implicit_edges:
+            src, dst = imp["from"], imp["to"]
+            if src in sub_node_set and dst in sub_node_set and (src in changed_set or dst in changed_set):
+                sub_conns.append(_build_implicit_connection(imp))
+                if imp["channel"] not in sub_implicit:
+                    sub_implicit.append(imp["channel"])
+        sub_implicit.sort()
+        title = f"{change_name} 1-Hop: {', '.join(comp_changed)}"
+        sub_spec = _build_archify_spec(
+            title=title,
+            output_name=f"{sub_id}.architecture.html",
+            components=sub_comps,
+            connections=sub_conns,
+        )
+        subgraphs.append({
+            "id": sub_id,
+            "title": title,
+            "changed_modules": comp_changed,
+            "neighbor_modules": neighbors,
+            "implicit_channels": sub_implicit,
+            "archify_spec": sub_spec,
+        })
+    return subgraphs
+
+
+def build_canonical_review_projection(
+    plan: dict,
+    probe: dict = None,
+    git_diff: dict = None,
+    counterexamples: dict = None,
+) -> dict:
+    """构建面向 Archify 控制台的规范化无损审阅投影字典。"""
+    norm = normalize_plan(plan)
+    change_name = str(norm.get("change") or "")
+    why = str(norm.get("why") or "")
+    plan_sha = semantic_hash(norm)
+    ack_dig = review_ack_digest(norm)
+    units = derive_review_units(norm)
+    checkpoints = derive_review_checkpoints(norm)
+
+    unit_bijection_map: dict[str, dict] = {
+        u["unit_id"]: {
+            "unit_id": u["unit_id"],
+            "panel_id": safe_archify_id(f"panel_{u['unit_id']}"),
+            "kind": u["kind"],
+            "title": u["title"],
+            "high_risk": bool(u.get("high_risk")),
+            "checkpoint_ids": list(u["checkpoint_ids"]),
+            "leaves": list(u["leaves"]),
+        }
+        for u in units
+    }
+
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    modules = [m for m in (arch.get("modules") or []) if isinstance(m, dict) and _is_nonempty_str(m.get("id"))]
+    mod_by_id = {str(m["id"]): m for m in modules}
+    declared_edges = [
+        e for e in (arch.get("edges") or [])
+        if isinstance(e, dict) and _is_nonempty_str(e.get("from")) and _is_nonempty_str(e.get("to"))
+    ]
+    state_ownership = [s for s in (arch.get("state_ownership") or []) if isinstance(s, dict)]
+    assigned_edges = _assign_edge_ids(declared_edges)
+    implicit_edges = _derive_implicit_probe_edges(modules, declared_edges, probe)
+
+    base_mod_ids = {str(m["id"]) for m in modules if m.get("op", "keep") in ("keep", "modify", "remove")}
+    head_mod_ids = {str(m["id"]) for m in modules if m.get("op", "keep") in ("keep", "modify", "add")}
+
+    base_comps = [_build_archify_component(m, include_change=False, snapshot_side="base") for m in modules if str(m["id"]) in base_mod_ids]
+    head_comps = [_build_archify_component(m, include_change=False, snapshot_side="head") for m in modules if str(m["id"]) in head_mod_ids]
+    merged_comps = [_build_archify_component(m, include_change=True, snapshot_side="merged") for m in modules]
+
+    base_conns = [
+        _build_archify_connection(e, eid, mod_by_id, include_change=False, snapshot_side="base")
+        for eid, e in assigned_edges
+        if e.get("op", "keep") in ("keep", "modify", "remove")
+        and str(e["from"]) in base_mod_ids
+        and str(e["to"]) in base_mod_ids
+    ]
+    head_conns = [
+        _build_archify_connection(e, eid, mod_by_id, include_change=False, snapshot_side="head")
+        for eid, e in assigned_edges
+        if e.get("op", "keep") in ("keep", "modify", "add")
+        and str(e["from"]) in head_mod_ids
+        and str(e["to"]) in head_mod_ids
+    ]
+    merged_conns = [
+        _build_archify_connection(e, eid, mod_by_id, include_change=True)
+        for eid, e in assigned_edges
+    ] + [_build_implicit_connection(imp) for imp in implicit_edges]
+
+    base_spec = _build_archify_spec(
+        title=f"{change_name} — Base Architecture",
+        output_name="base.architecture.html",
+        components=base_comps,
+        connections=base_conns,
+    )
+    head_spec = _build_archify_spec(
+        title=f"{change_name} — Head Architecture",
+        output_name="head.architecture.html",
+        components=head_comps,
+        connections=head_conns,
+    )
+    merged_spec = _build_archify_spec(
+        title=f"{change_name} — Merged Architecture",
+        output_name="merged.architecture.html",
+        components=merged_comps,
+        connections=merged_conns,
+    )
+
+    one_hop_subgraphs = _build_one_hop_subgraphs(
+        change_name=change_name,
+        modules=modules,
+        mod_by_id=mod_by_id,
+        assigned_edges=assigned_edges,
+        implicit_edges=implicit_edges,
+        state_ownership=state_ownership,
+    )
+
+    adrs = [a for a in (norm.get("adrs") or []) if isinstance(a, dict)]
+    core_logic = norm.get("core_logic") if isinstance(norm.get("core_logic"), dict) else {}
+    sequences = [s for s in (core_logic.get("sequences") or []) if isinstance(s, dict)]
+    state_machines = [s for s in (core_logic.get("state_machines") or []) if isinstance(s, dict)]
+    domains = [d for d in (norm.get("domains") or []) if isinstance(d, dict)]
+    all_leaves: list[dict] = []
+    for dom in domains:
+        dom_id = str(dom.get("id") or "")
+        for leaf in dom.get("leaves") or []:
+            if isinstance(leaf, dict):
+                all_leaves.append({
+                    "domain_id": dom_id,
+                    "full_id": f"{dom_id}#{leaf.get('id', '')}",
+                    "goal": leaf.get("goal", ""),
+                    "depends_on": list(leaf.get("depends_on") or []),
+                    "touches": list(leaf.get("touches") or []),
+                    "verify": leaf.get("verify", ""),
+                    "symptom_ids": list(leaf.get("symptom_ids") or []),
+                })
+
+    ce_doc = counterexamples if isinstance(counterexamples, dict) else {}
+    hard_blocks = [hb for hb in (ce_doc.get("hard_blocks") or []) if isinstance(hb, dict)]
+    soft_ces = [ce for ce in (ce_doc.get("counterexamples") or []) if isinstance(ce, dict)]
+
+    summary_buckets = {
+        "components": _count_ops(modules),
+        "connections": _count_ops(declared_edges),
+        "state_ownership": _count_ops(state_ownership),
+        "implicit_probe_edges": len(implicit_edges),
+        "adrs": len(adrs),
+        "sequences": len(sequences),
+        "state_machines": len(state_machines),
+        "leaves": len(all_leaves),
+        "stage_b_hard_blocks": len(hard_blocks),
+        "stage_b_soft_counterexamples": len(soft_ces),
+    }
+
+    attention_slices: list[dict] = []
+
+    for idx, hb in enumerate(hard_blocks):
+        hb_id = str(hb.get("id") or f"hb-{idx}")
+        attention_slices.append({
+            "slice_id": safe_archify_id(f"slice_hb_{hb_id}"),
+            "kind": "stage_b_hard_block",
+            "priority": 1,
+            "title": f"Stage-B Hard Block {hb_id}: {hb.get('code', '')}".strip(),
+            "detail": str(hb.get("message") or ""),
+            "item": copy.deepcopy(hb),
+            "leaves": [],
+        })
+
+    for idx, ce in enumerate(soft_ces):
+        ce_id = str(ce.get("id") or f"ce-{idx}")
+        attention_slices.append({
+            "slice_id": safe_archify_id(f"slice_ce_{ce_id}"),
+            "kind": "stage_b_counterexample",
+            "priority": 2,
+            "title": f"Stage-B Counterexample {ce_id}: {ce.get('kind', '')}".strip(),
+            "detail": str(ce.get("summary") or ""),
+            "item": copy.deepcopy(ce),
+            "leaves": [],
+        })
+
+    arch_unit = unit_bijection_map.get("unit:architecture:diff")
+    for sub in one_hop_subgraphs:
+        entry: dict = {
+            "slice_id": safe_archify_id(f"slice_{sub['id']}"),
+            "kind": "architecture_subgraph",
+            "priority": 3,
+            "subgraph_id": sub["id"],
+            "title": sub["title"],
+            "detail": (
+                f"changed={','.join(sub['changed_modules'])} | "
+                f"neighbors={','.join(sub['neighbor_modules'])} | "
+                f"implicit_channels={','.join(sub['implicit_channels'])}"
+            ),
+            "changed_modules": list(sub["changed_modules"]),
+            "neighbor_modules": list(sub["neighbor_modules"]),
+            "implicit_channels": list(sub["implicit_channels"]),
+            "leaves": list(arch_unit["leaves"]) if arch_unit else [],
+        }
+        if arch_unit:
+            entry["unit_id"] = arch_unit["unit_id"]
+            entry["panel_id"] = arch_unit["panel_id"]
+        attention_slices.append(entry)
+
+    if arch_unit and not one_hop_subgraphs:
+        attention_slices.append({
+            "slice_id": safe_archify_id("slice_architecture_delta"),
+            "kind": "architecture_delta",
+            "priority": 3,
+            "unit_id": arch_unit["unit_id"],
+            "panel_id": arch_unit["panel_id"],
+            "title": arch_unit["title"],
+            "detail": f"state_ownership={len(state_ownership)} checkpoints={len(arch_unit['checkpoint_ids'])}",
+            "leaves": list(arch_unit["leaves"]),
+        })
+
+    changed_states = [s for s in state_ownership if s.get("op", "keep") != "keep"]
+    if changed_states:
+        st_entry: dict = {
+            "slice_id": safe_archify_id("slice_state_ownership"),
+            "kind": "state_ownership",
+            "priority": 3,
+            "title": "State Ownership Changes",
+            "detail": "; ".join(
+                f"{s.get('id', '')} ({s.get('op', '')}/{s.get('kind', '')}) "
+                f"owner={s.get('owner_module', '')} carrier={s.get('carrier', '')}"
+                for s in changed_states
+            ),
+            "items": copy.deepcopy(changed_states),
+            "leaves": list(arch_unit["leaves"]) if arch_unit else [],
+        }
+        if arch_unit:
+            st_entry["unit_id"] = arch_unit["unit_id"]
+            st_entry["panel_id"] = arch_unit["panel_id"]
+        attention_slices.append(st_entry)
+
+    for u in units:
+        if u["kind"] == "adr":
+            mapped = unit_bijection_map[u["unit_id"]]
+            attention_slices.append({
+                "slice_id": safe_archify_id(f"slice_{u['unit_id']}"),
+                "kind": "adr",
+                "priority": 4,
+                "unit_id": mapped["unit_id"],
+                "panel_id": mapped["panel_id"],
+                "high_risk": mapped["high_risk"],
+                "title": u["title"],
+                "detail": u["impact_hint"],
+                "leaves": list(mapped["leaves"]),
+            })
+
+    for u in units:
+        if u["kind"] == "sequence":
+            mapped = unit_bijection_map[u["unit_id"]]
+            attention_slices.append({
+                "slice_id": safe_archify_id(f"slice_{u['unit_id']}"),
+                "kind": "sequence",
+                "priority": 5,
+                "unit_id": mapped["unit_id"],
+                "panel_id": mapped["panel_id"],
+                "high_risk": mapped["high_risk"],
+                "title": u["title"],
+                "detail": u["impact_hint"],
+                "leaves": list(mapped["leaves"]),
+            })
+
+    for u in units:
+        if u["kind"] == "state_machine":
+            mapped = unit_bijection_map[u["unit_id"]]
+            attention_slices.append({
+                "slice_id": safe_archify_id(f"slice_{u['unit_id']}"),
+                "kind": "state_machine",
+                "priority": 6,
+                "unit_id": mapped["unit_id"],
+                "panel_id": mapped["panel_id"],
+                "high_risk": mapped["high_risk"],
+                "title": u["title"],
+                "detail": u["impact_hint"],
+                "leaves": list(mapped["leaves"]),
+            })
+
+    if all_leaves or git_diff:
+        attention_slices.append({
+            "slice_id": safe_archify_id("slice_work_orders_and_diff"),
+            "kind": "work_orders_and_diff",
+            "priority": 7,
+            "title": "Work Orders and Diff Reference",
+            "detail": f"domains={len(domains)} leaves={len(all_leaves)}",
+            "leaves_detail": all_leaves,
+            "git_diff": copy.deepcopy(git_diff) if git_diff is not None else {},
+            "leaves": [lf["full_id"] for lf in all_leaves],
+        })
+
+    return {
+        "change": change_name,
+        "why": why,
+        "plan_semantic_sha256": plan_sha,
+        "ack_digest": ack_dig,
+        "units": units,
+        "checkpoints": checkpoints,
+        "unit_bijection_map": unit_bijection_map,
+        "base_architecture_spec": base_spec,
+        "head_architecture_spec": head_spec,
+        "merged_architecture_spec": merged_spec,
+        "one_hop_subgraphs": one_hop_subgraphs,
+        "implicit_edges": implicit_edges,
+        "summary_buckets": summary_buckets,
+        "attention_slices": attention_slices,
+    }
 
 
 def main(argv=None) -> int:
