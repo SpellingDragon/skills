@@ -237,3 +237,19 @@
 #### Scenario: 新增四条规则 checkcov 降级击杀闭合、技能四件套文档接线 Archify 证据控制台及自举端到端验收 [C49]
 - 当 运行 checkcov、antipattern coverage、test_docs_wiring 与端到端直译症状锚
 - 则 scripts/rules.tsv 完整登记 view:archify依赖缺失、view:archify编译失败、osmp:视图真源过期、osmp:存在未决批注 并 100% 击杀降级变异，SKILL.md、apply-orchestration.md、review-checklist.md、scripts/validate.sh 完整接线 archify 一等依赖、osmp feedback 与 6-Hash CAS 真源对齐协议且兼容 C26/C36/C41/C45，本变更自举产物与全仓 selftest 全绿
+
+#### Scenario: design_brief 高层设计简报字数预算、核心算法三要素与反编码噪音静态硬门及历史计划自动去噪投影 [C50]
+- 当 校验包含或省略 design_brief 的 Plan IR 并构建 CanonicalReviewProjection
+- 则 对显式声明的 design_brief 强制校验背景目标、概念架构与核心算法字数上限（违例报 plan:高层简报失格）、核心算法三要素输入前提+核心判据/状态分支+边界与不变量共 3~6 步及叶映射闭合（违例报 plan:核心算法披露缺失）、拦截源码路径后缀/函数参数返回值签名/机器 key=value/domain#leaf 叶号混入（违例报 plan:高层混入编码噪音）并纳入 semantic_hash 与 review_ack_digest；对历史未声明 design_brief 的计划经 strip_coding_noise 自动合成纯净四幕 executive_brief 投影且保持既有语义哈希零漂移
+
+#### Scenario: 四幕高层与核心算法主视口、左右同屏并排引导布局、零编码噪音与唯一默认折叠底层契约附录 [C51]
+- 当 调用 logical_view.render_html 编译显式 design_brief 或历史兼容计划的 LOGICAL_PLAN.html
+- 则 主视口 .board 自上而下固定为四幕（①#answer 变更背景与目标三要点 → ②高层架构全景左 2~5 步人话因果导览右常驻紧凑概念拓扑图 .panel-body.guided → ③核心算法与关键机制左 3~6 步三要素机理卡右常驻流程/分叉图 .panel-body.guided → ④#panel-tradeoffs-impact 关键方案取舍与外部影响单张满宽表），主视口可见文本零 _format_module_detail 键值墙、零 KEEP 模块文字表、零窄栏挤压三列对比表且 1440x900 默认总高度不超过 3200px；端口签名、符号、状态载体、异常三态 DISK/MEM/RETRY、#work-orders-dag 波次泳道与全量真实 Git Diff 100% 零截断收纳于页尾默认关闭的 <details id="osmp-contract-appendix">
+
+#### Scenario: 单轴 100% 同序焦点步进、统一原位批注入口、图节点原生点击恢复与批注草稿编辑删除回退 [C52]
+- 当 审阅者在 LOGICAL_PLAN.html 使用顶栏胶囊、J/K/Space 键盘步进、点击 SVG 图节点或增删改原位批注草稿
+- 则 DOCK.units 与顶栏 [data-jump-unit] 胶囊严格对齐页面 DOM 自上而下单元出现顺序（Act 2 -> Act 3 -> Act 4）零反向跳动，CSS 隐藏冗余 Archify .ask-button 追问入口，移除 [data-node-id] 点击弹窗劫持以恢复图节点原生聚光与源码卡检视，且每条批注草稿提供 [data-edit-note] 编辑与 [data-del-note] × 删除控件，删空草稿后主 CTA 即时从提交返工批注态回退至核签锁定态
+
+#### Scenario: 新增三条简报规则 checkcov 变异击杀闭合、技能文档接线四幕高层+核心算法审阅规范及真实视口端到端验收 [C53]
+- 当 运行 checkcov、antipattern coverage、test_docs_wiring 与端到端直译症状锚 test_executive_brief_direct
+- 则 scripts/rules.tsv 与 references/anti-patterns/registry.tsv 完整登记 plan:高层简报失格、plan:核心算法披露缺失、plan:高层混入编码噪音 并 100% 击杀降级变异，SKILL.md、apply-orchestration.md、review-checklist.md 完整接线 design_brief 高层设计+核心算法三要素披露与 #osmp-contract-appendix 编码收底协议且保持 C26/C36/C41/C45/C49 兼容，真实浏览器或几何门禁验证 1440x900 主视口高度 <= 3200px、左右同屏并排生效且全仓 selftest 全绿

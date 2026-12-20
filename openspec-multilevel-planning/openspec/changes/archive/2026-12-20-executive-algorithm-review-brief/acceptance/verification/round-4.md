@@ -1,0 +1,28 @@
+# round-4
+
+verifier: M''（独立只读终审子代理，≠实施者，≠编排者，只读）
+envelope: acceptance/verification/envelope-4.md sha256=efadae4340a663eb2ad7a351dc37e19cbaa98e200b305a0cc276f57c5ab36cfe
+completion: acceptance/anti-patterns.tsv sha256=45c159dc60df88a52ab870688a49ce90c88381cbd239e364749ca14d55b784e7
+scope: openspec/changes/executive-algorithm-review-brief 变更集（scripts/plan_ir.py, tests/test_plan_ir.py, scripts/logical_view.py, tests/test_logical_view.py, scripts/rules.tsv, references/anti-patterns/registry.tsv, SKILL.md, apply-orchestration.md, review-checklist.md, tests/test_docs_wiring.py, tests/test_executive_brief_direct.py 及自举产物 LOGICAL_PLAN.html）
+inputs: acceptance/verification/envelope-4.md, acceptance/anti-patterns.tsv, plan.json, .osmp/plan.lock.json, acceptance/claims.tsv, acceptance/red/executive-algorithm-review-brief-day1.log, acceptance/mutations/C50.diff..C53.diff, acceptance/derived.tsv, acceptance/closure.tsv, acceptance/ledger.tsv, LOGICAL_PLAN.html
+not-given: acceptance/verification/round-1.md, acceptance/verification/round-2.md, acceptance/verification/round-3.md
+commands:
+- python3 -m unittest tests.test_executive_brief_direct -v && python3 -c "osmp._check_symptom_ast_fence + envelope-4.md/anti-patterns.tsv sha256" → exit 0
+- bash scripts/validate.sh claims openspec/changes/executive-algorithm-review-brief f && bash scripts/validate.sh checkcov scripts/rules.tsv && bash scripts/validate.sh antipattern coverage → exit 0
+- bash scripts/validate.sh comments openspec/changes/executive-algorithm-review-brief --root . && bash scripts/validate.sh review openspec/changes/executive-algorithm-review-brief && bash scripts/validate.sh witness openspec/changes/executive-algorithm-review-brief && bash scripts/validate.sh closure openspec/changes/executive-algorithm-review-brief && python3 -c "osmp._check_forbidden_edges + plan_compile.check_drift + logical_view.check_view_drift + git status allowed_roots" → exit 0
+- headless Google Chrome CDP (1440x900) 渲染与点击交互审计 openspec/changes/executive-algorithm-review-brief/LOGICAL_PLAN.html → exit 0
+- bash scripts/validate.sh selftest && python3 -m unittest tests.test_plan_ir tests.test_logical_view tests.test_docs_wiring tests.test_executive_brief_direct -v → exit 0
+
+## 不变量实测凭据
+
+- a: 独立实跑 `python3 -m unittest tests.test_executive_brief_direct -v` → exit 0（4/4 OK，1.172s），核验首日红日志 `acceptance/red/executive-algorithm-review-brief-day1.log` 为 4/4 FAIL 已红转绿；全文静态检索确认无 mock/Mock/patch/MagicMock/monkeypatch/setattr/sys.modules/Stub/Fake 替身；实调 `osmp._check_symptom_ast_fence` 返回 `SYMPTOM_AST_BAD=0`（4 条锁定用例 AST 哈希与 `.osmp/plan.lock.json` 一致，零篡改）；实算 `envelope-4.md` 与 `anti-patterns.tsv` SHA-256 与冻结指针逐字吻合 → exit 0。
+- b: 独立实跑 `validate.sh claims openspec/changes/executive-algorithm-review-brief f` → exit 0（C50/C51/C52/C53 四条契约正负锚全绿、红日志在档且 4/4 变异击杀 `failed=1`，逐份审阅 `C50.diff`..`C53.diff` 均改动真实生产逻辑）；`validate.sh checkcov scripts/rules.tsv` → exit 0（209/209 条规则含 `plan:高层简报失格`、`plan:核心算法披露缺失`、`plan:高层混入编码噪音` 100% 降级击杀）；`validate.sh antipattern coverage` → exit 0（`全量覆盖闭合 48 项`）；`validate.sh selftest` → exit 0（60/60 全绿，含首项 `PASS selftest:unittest发现式钩子` 全仓 `unittest discover -s tests -p 'test_*.py'` 回归）；核心四套件 `tests.test_plan_ir` / `tests.test_logical_view` / `tests.test_docs_wiring` / `tests.test_executive_brief_direct` → exit 0（60/60 OK，6.308s）。
+- c: 独立实测 `osmp._check_forbidden_edges` 返回 `FORBIDDEN_EDGES_BAD=0`（零违例）；`validate.sh comments ... --root .` → exit 0（且额外对全部 6 个改动/新增 `.py` 源码独立全量检索，引号外 `#` 注释零命中规范约束词，无未登记见证漏洞）；`validate.sh review` → exit 0、`validate.sh witness` → exit 0、`validate.sh closure` → exit 0；`plan_compile.check_drift` → exit 0（`compile:零漂移`）；`logical_view.check_view_drift` → exit 0（view-manifest 与实时 6-Hash 真源及磁盘产物一致）；`git status --short` 全部 12 项改动/新增路径均位于 `f_gates.allowed_roots` 内（`OUT_OF_ROOTS=[]`） → exit 0。
+- d: 无头 Google Chrome（1440×900 视口，CDP 实测）真实渲染自举 `openspec/changes/executive-algorithm-review-brief/LOGICAL_PLAN.html` → exit 0：(1) 初始打开 `scrollHeight=2775px`（不超过 3200px 预算），4/4 处 `.osmp-inspector-drawer` 均处于 `is-collapsed` 且全含单行引导条 `.osmp-inspector-prompt`（`openGridsCount=0`，可见 3 处高 32px，第 4 处位于初始折叠 `lifecycle` 面板内），`#osmp-contract-appendix` 初始关闭（`open=false`）；(2) 点击第二幕概念图节点 `[data-node-id="arch_verdict"]` 原地展开三栏结构化机理抽屉（`.osmp-inspector-grid`, `gridCols=3`, 3 张卡片：变更定位/接口与状态主权/上下游依赖边界），点击 `[data-close-inspector]` 干净收起回提示条（`afterCloseCollapsed=true, afterCloseHasPrompt=true, afterCloseGridCount=0`）；点击第二幕左侧步骤条目原地展开三栏抽屉后点击 `[data-drill-appendix="appendix-mod-plan_ir"]` 自动展开底部 `#osmp-contract-appendix` 并定位高亮对应锚点（`appendixOpenAfterDrill=true, anchorExistsInAppendix=true, anchorHasFlash=true`）；(3) 第三幕点击 `[data-alg-target="panel_unit_state_machine_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE_4144434e64"]` 单舞台切换展开 `lifecycle` 状态生命周期图并折叠原判定分叉图（`display=none`），点击其图节点展开 3 卡机理抽屉；第四幕依次点击 ADR-1/ADR-2/ADR-3 三行精确单槽切换对应 `[data-adr-fig]`（`unit:adr:ADR-1` / `ADR-2` / `ADR-3`，每次 `visibleSlotCount=1`，各为 2 泳道主选与淘汰对照岔路口图 4 节点）并同步展开三栏机理抽屉；(4) 16/16 处 `ol.osmp-progressive-steps > li` 实测 `padding-left=38px`（不小于 34px，圆圈 0..24px 净空 14px），第一幕 3 处 `.reasons li` 实测 `padding-left=30px`（圆圈 6..23px 净空 7px），全页零圆圈遮字；10/10 处 `.ask-button` 与追问面板 `visibleCount=0` 全隐藏；四幕主视口零源码路径、零函数签名、零机器键值、零机械序号，可见 SVG 零省略号残词截断且零文本溢出容器。
+
+## 收敛裁决
+
+frontier: 空
+observations: 1) 页面底部固定决策停靠栏（#osmp-decision-dock，位于四幕主视口与折叠附录之外）内嵌人工签字复制命令含 scripts/validate.sh 路径，而四幕主视口正文（#osmp-contract-appendix 之前）经核验零编码噪音，属预期设计非缺陷；2) 首次并发同跑 validate.sh selftest 与全仓 unittest discover 因 CPU 竞争触发短超时（180s/300s），改为单独串行运行 validate.sh selftest（内含全仓 unittest discover）及核心四套件后全部稳定 exit 0。上述观察均已核实处置，无阻塞遗留。
+convergence: envelope-covered=yes;prior-root-causes=closed;frontier=empty;observations=disposed
+verdict: 放行

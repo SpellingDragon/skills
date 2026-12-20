@@ -1,4 +1,6 @@
 """文档接线（spec gates [C26], [C36], [C41], [C45] & [C49]）：SKILL / apply / review-checklist / validate.sh 接线契约校验。"""
+from __future__ import annotations
+
 import unittest
 from pathlib import Path
 
@@ -202,6 +204,33 @@ def check_archify_evidence_console_docs(skill_text, apply_text, review_text, val
     return missing
 
 
+def check_executive_algorithm_brief_docs(
+    skill_text: str,
+    apply_text: str,
+    review_text: str,
+) -> list[str]:
+    """返回四幕高层设计与核心算法审阅台及折叠附录协议接线缺失项。"""
+    missing: list[str] = []
+    doc_tokens = (
+        "design_brief",
+        "核心算法",
+        "osmp-contract-appendix",
+        "plan:高层简报失格",
+        "plan:核心算法披露缺失",
+        "plan:高层混入编码噪音",
+        "四幕",
+    )
+    for label, text in (
+        ("SKILL.md", skill_text),
+        ("apply-orchestration.md", apply_text),
+        ("review-checklist.md", review_text),
+    ):
+        for token in doc_tokens:
+            if token not in text:
+                missing.append(f"{label} 缺 {token}")
+    return missing
+
+
 def read(path):
     return path.read_text(encoding="utf-8")
 
@@ -351,6 +380,36 @@ class TestDocsWiring(unittest.TestCase):
             partial_validate,
         )
         self.assertIn("scripts/validate.sh 存在未接线 osmp feedback 的 osmp 用法行", missing_partial)
+
+    def test_skill_wires_four_act_executive_algorithm_brief_and_collapsed_appendix(self):
+        self.assertEqual(
+            [],
+            check_executive_algorithm_brief_docs(
+                read(SKILL),
+                read(APPLY),
+                read(REVIEW),
+            ),
+        )
+
+    def test_docs_wiring_rejects_missing_executive_algorithm_brief_protocol(self):
+        missing = check_executive_algorithm_brief_docs(
+            drop_lines(read(SKILL), "design_brief"),
+            drop_lines(read(APPLY), "osmp-contract-appendix"),
+            drop_lines(read(REVIEW), "plan:高层混入编码噪音"),
+        )
+        self.assertIn("SKILL.md 缺 design_brief", missing)
+        self.assertIn("apply-orchestration.md 缺 osmp-contract-appendix", missing)
+        self.assertIn("review-checklist.md 缺 plan:高层混入编码噪音", missing)
+
+        missing_single = check_executive_algorithm_brief_docs(
+            read(SKILL).replace("plan:高层简报失格", "removed_rule_a"),
+            read(APPLY).replace("plan:核心算法披露缺失", "removed_rule_b"),
+            read(REVIEW).replace("核心算法", "removed_core_alg").replace("四幕", "removed_acts"),
+        )
+        self.assertIn("SKILL.md 缺 plan:高层简报失格", missing_single)
+        self.assertIn("apply-orchestration.md 缺 plan:核心算法披露缺失", missing_single)
+        self.assertIn("review-checklist.md 缺 核心算法", missing_single)
+        self.assertIn("review-checklist.md 缺 四幕", missing_single)
 
 
 if __name__ == "__main__":

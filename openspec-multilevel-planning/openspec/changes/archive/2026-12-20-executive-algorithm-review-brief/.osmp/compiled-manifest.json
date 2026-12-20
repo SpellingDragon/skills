@@ -1,0 +1,31 @@
+{
+  "files": {
+    "ORCHESTRATION.md": "118f81a3438f73c1aa9850ca94990224d455a17132fc2c26d54cadac93cdf6c9",
+    "acceptance/claims.tsv": "8a5f52fde364eaf2a2e39aca70da67cb4ec0b68f68dfd22ba98d8633bb2dccb5",
+    "acceptance/closure.tsv": "5a5b332a54b8a770b0dd0556b99d1721ec4caeb2be156ffd9a727cbdcc43b4c7",
+    "acceptance/derived.tsv": "2e52b592d5830106d5a10f7a1e2ee7e46f473f8aea31c62e02979bc3901ce5fa",
+    "changes/01-brief-ir-schema/acceptance/closure.tsv": "5a5b332a54b8a770b0dd0556b99d1721ec4caeb2be156ffd9a727cbdcc43b4c7",
+    "changes/01-brief-ir-schema/acceptance/derived.tsv": "0a2d2b0061c9af7c7d32bef6d9d6161e2b059e468919233e6820db4c86a57621",
+    "changes/01-brief-ir-schema/design.md": "7d0fe7058af94195af3b25942c427b69f02a2b793235ca9f4a53a780616924ab",
+    "changes/01-brief-ir-schema/proposal.md": "b8921f8a33be0d827424f99d382b078db97ca11664ac53dc73a6beb387713c5e",
+    "changes/01-brief-ir-schema/specs/gates/spec.md": "677adab83528488214a15ba75a179c8c9ebd9f3518bc1fad2460e5fa5b394402",
+    "changes/01-brief-ir-schema/tasks.md": "adf4cbb0e220a02ab81ab93dd020b54c4609e9b9d17c58d58c57428d4d8bbaef",
+    "changes/02-four-act-view/acceptance/closure.tsv": "5a5b332a54b8a770b0dd0556b99d1721ec4caeb2be156ffd9a727cbdcc43b4c7",
+    "changes/02-four-act-view/acceptance/derived.tsv": "4a583d5f4a0b03f51026464b6713edf1e60fc10f512b48a5e28cab0516d9ccc3",
+    "changes/02-four-act-view/design.md": "98c6d613181a8589667724155d7e6bd9e4efd49abbb4013cf783aa715c2c9ec0",
+    "changes/02-four-act-view/proposal.md": "8f9db05df0d5af6414ee972abebb6f373d9aa18e7cce44b9790252ae90cb3bbd",
+    "changes/02-four-act-view/specs/gates/spec.md": "426d23a4f6076240bef777eabc371661639f98a0c6fe631174eea5c034ce198f",
+    "changes/02-four-act-view/tasks.md": "69532ec231228800eea8d8c622b9ebaa26746c43b562b655cba0c25861bb11eb",
+    "changes/03-docs-checkcov-e2e/acceptance/closure.tsv": "5a5b332a54b8a770b0dd0556b99d1721ec4caeb2be156ffd9a727cbdcc43b4c7",
+    "changes/03-docs-checkcov-e2e/acceptance/derived.tsv": "0a2d2b0061c9af7c7d32bef6d9d6161e2b059e468919233e6820db4c86a57621",
+    "changes/03-docs-checkcov-e2e/design.md": "382d44a935aa25b0c01b8844569c08996be85ca32b74cd768b9849f2b40096a7",
+    "changes/03-docs-checkcov-e2e/proposal.md": "6bc9adfcd79ae8ff2ae0c822117af9f945a0e51efe5f0a3591b2c2545e543b8f",
+    "changes/03-docs-checkcov-e2e/specs/gates/spec.md": "dca30fea9ec3a35366abdb68bf742c310d9c22704d9fca998ca310bb36ee366f",
+    "changes/03-docs-checkcov-e2e/tasks.md": "cdb8a016caa22e42f850c63da66625584133656a96352b35b53781ef6ca55507",
+    "design.md": "f8f878789d0204ca89bacbd88decb9bfb86df2ab034587293e08e4586bdc184b",
+    "proposal.md": "2f102c59dd93eecb66cb6fc7893489a95581fbf27e3108753424a1e2914d50bf",
+    "specs/orchestration/spec.md": "f62d67e93f7739a231a07b268b7b6e7984fc3a325b5c7f92798d8a9cd02836a8",
+    "tasks.md": "10f69d23bdfd6e98927c507f5803f3f195e198d2720adfe57608bcdc77798962"
+  },
+  "semantic_sha256": "5de82de40179ac7e9f43d34264c48c97e30e480a2becd26468c3a1437a1d3ddf"
+}

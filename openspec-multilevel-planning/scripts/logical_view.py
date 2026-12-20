@@ -68,8 +68,17 @@ _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF]")
 _PANEL_SECTION_RE = re.compile(
     r'(<section\b[^>]*\bid="([a-zA-Z][a-zA-Z0-9_-]*)"[^>]*>)',
 )
-_UNIT_SECTION_RE = re.compile(r'<section\b[^>]*\bdata-unit-id="([^"]+)"')
+_UNIT_CONTAINER_RE = re.compile(r'<(?:section|tr)\b[^>]*\bdata-unit-id="([^"]+)"', re.IGNORECASE)
 _UNIT_CHECKBOX_RE = re.compile(r'<input\b[^>]*\btype="checkbox"[^>]*\bdata-unit-id="([^"]+)"')
+_HIDDEN_BLOCK_RE = re.compile(r"<(script|style|dialog)\b[^>]*>[\s\S]*?</\1>", re.IGNORECASE)
+_ANSWER_SECTION_RE = re.compile(r'(<section\b[^>]*\bid="answer"[^>]*>)')
+_TRADEOFFS_PANEL_ID = "panel-tradeoffs-impact"
+_OP_ZH_LABELS = {
+    "add": "新增",
+    "modify": "调整",
+    "remove": "移除",
+    "keep": "关联模块",
+}
 _NODE_MAJOR_RE = re.compile(r"^v?(\d+)")
 _INLINE_SPECIAL_RE = re.compile(r"([\\`*])|(~~)|(!\[)|(<(?=/??[A-Za-z]|!--))|(\]\()")
 
@@ -1497,52 +1506,763 @@ def _condense_headline(text: str, limit: int = 84) -> tuple[str, bool]:
     return clean[:limit].rstrip("，,；;：: "), True
 
 
+def _clean_brief_plain(text, limit: int | None = None, fallback: str = "") -> str:
+    cleaned = plan_ir.strip_coding_noise(_sanitize_display_text(text))
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return fallback
+    if limit is not None and len(cleaned) > limit:
+        return cleaned[: max(1, limit - 1)].rstrip() + "…"
+    return cleaned
+
+
+def _build_compact_arch_spec(
+    norm: dict,
+    brief: dict,
+    diag_id: str,
+    implicit_edges: list,
+) -> tuple[dict, list[dict]]:
+    """构造第二幕紧凑概念架构图（节点 <= 5）及与之 target 对应的导览步骤。"""
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    all_mods = [m for m in (arch.get("modules") or []) if isinstance(m, dict) and str(m.get("id") or "").strip()]
+    mod_by_id = {str(m["id"]): m for m in all_mods}
+    edges = [e for e in (arch.get("edges") or []) if isinstance(e, dict)]
+
+    ca = brief.get("conceptual_architecture") if isinstance(brief.get("conceptual_architecture"), dict) else {}
+    ca_comps = [c for c in (ca.get("components") or []) if isinstance(c, dict) and str(c.get("id") or "").strip()]
+    ca_by_id = {str(c["id"]): c for c in ca_comps}
+    pruned_keep_count = int(ca.get("pruned_keep_count") or 0)
+
+    selected_ids: list[str] = []
+    for raw_sid in ca.get("selected_module_ids") or []:
+        sid_str = str(raw_sid or "").strip()
+        if sid_str and sid_str in mod_by_id and sid_str not in selected_ids:
+            selected_ids.append(sid_str)
+        if len(selected_ids) >= 5:
+            break
+    if not selected_ids:
+        for c in ca_comps:
+            cid = str(c["id"])
+            if cid not in selected_ids:
+                selected_ids.append(cid)
+            if len(selected_ids) >= 5:
+                break
+    if not selected_ids:
+        for m in all_mods:
+            if m.get("op", "keep") != "keep":
+                mid = str(m["id"])
+                if mid not in selected_ids:
+                    selected_ids.append(mid)
+                if len(selected_ids) >= 5:
+                    break
+    if not selected_ids:
+        for m in all_mods[:3]:
+            selected_ids.append(str(m["id"]))
+
+    if len(selected_ids) < 5 and not ca.get("selected_module_ids"):
+        selected_set = set(selected_ids)
+        neighbor_added = 0
+        for edge in edges:
+            if edge.get("op", "keep") == "keep":
+                continue
+            fr = str(edge.get("from") or "").strip()
+            to = str(edge.get("to") or "").strip()
+            if fr in selected_set or to in selected_set:
+                for cand in (fr, to):
+                    if cand and cand in mod_by_id and cand not in selected_set:
+                        selected_ids.append(cand)
+                        selected_set.add(cand)
+                        neighbor_added += 1
+                        if neighbor_added >= 2 or len(selected_ids) >= 5:
+                            break
+            if neighbor_added >= 2 or len(selected_ids) >= 5:
+                break
+
+    if not selected_ids:
+        selected_ids = ["core"]
+    if pruned_keep_count == 0 and all_mods:
+        sel_set = set(selected_ids)
+        pruned_keep_count = sum(1 for m in all_mods if str(m["id"]) not in sel_set and m.get("op", "keep") == "keep")
+
+    c_reg = _IdRegistry()
+    raw_to_safe: dict[str, str] = {}
+    components: list[dict] = []
+    for raw_id in selected_ids:
+        sid = c_reg.claim(f"arch_{raw_id}")
+        raw_to_safe[raw_id] = sid
+        ca_item = ca_by_id.get(raw_id) or {}
+        mod_item = mod_by_id.get(raw_id) or {}
+        op_val = str(ca_item.get("change") or mod_item.get("op") or "keep")
+        if op_val not in _OP_ZH_LABELS:
+            op_val = "keep"
+        label_src = ca_item.get("name") or mod_item.get("role") or raw_id
+        label = plan_ir._compact_node_phrase(label_src, max_chars=8, is_question=False) or "核心模块"
+        detail_src = ca_item.get("responsibility") or mod_item.get("role") or label
+        detail = _clean_brief_plain(detail_src, limit=80, fallback=label)
+        components.append({
+            "id": sid,
+            "type": _infer_participant_type(f"{raw_id} {label}"),
+            "label": label,
+            "sublabel": _OP_ZH_LABELS[op_val],
+            "detail": detail,
+        })
+
+    connections: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    ordered_edges = sorted(edges, key=lambda e: 0 if e.get("op", "keep") != "keep" else 1)
+    for edge in ordered_edges:
+        fr_raw = str(edge.get("from") or "").strip()
+        to_raw = str(edge.get("to") or "").strip()
+        fr_s = raw_to_safe.get(fr_raw)
+        to_s = raw_to_safe.get(to_raw)
+        if not fr_s or not to_s or fr_s == to_s or (fr_s, to_s) in seen_pairs:
+            continue
+        seen_pairs.add((fr_s, to_s))
+        e_op = str(edge.get("op") or "keep")
+        conn: dict = {"from": fr_s, "to": to_s}
+        e_raw = _sanitize_display_text(edge.get("reason") or edge.get("contract") or "")
+        e_label = plan_ir._compact_node_phrase(e_raw, max_chars=7, is_question=False) if e_raw.strip() else ""
+        if e_label:
+            conn["label"] = e_label
+        if e_op == "remove":
+            conn["variant"] = "dashed"
+        connections.append(conn)
+        if len(connections) >= 8:
+            break
+
+    spec: dict = {
+        "schema_version": 1,
+        "diagram_type": "architecture",
+        "meta": {
+            "title": "高层架构全景",
+            "output": f"{diag_id}.html",
+            "feedback_links": False,
+        },
+        "layout": {"mode": "auto"},
+        "components": components,
+    }
+    if connections:
+        spec["connections"] = connections
+
+    first_node = components[0]["id"]
+    wt_limit = 4 if implicit_edges else 5
+    step_items: list[dict] = []
+    for idx, w in enumerate((ca.get("walkthrough") or [])[:wt_limit]):
+        if not isinstance(w, dict):
+            continue
+        title = _clean_brief_plain(w.get("title"), limit=36, fallback="核心职责演进")
+        expl = _clean_brief_plain(w.get("explanation"), limit=180, fallback=title)
+        focus = raw_to_safe.get(str(w.get("focus_id") or "").strip()) or first_node
+        step_items.append({
+            "text": _escape_inline_md(title),
+            "detail": _escape_inline_md(expl),
+            "target": {"diagram": diag_id, "node": focus},
+        })
+
+    if implicit_edges and len(step_items) < 5:
+        step_items.append({
+            "text": "检出跨模块隐式耦合",
+            "detail": _escape_inline_md(
+                f"探测到 {len(implicit_edges)} 条未声明的跨模块共享状态通道，完整信道名与读写符号已收底至页尾契约附录。"
+            ),
+            "target": {"diagram": diag_id, "node": first_node},
+        })
+
+    comp_idx = 0
+    while len(step_items) < 2:
+        comp = components[min(comp_idx, len(components) - 1)]
+        step_items.append({
+            "text": _escape_inline_md(f"{comp['sublabel']} {comp['label']}"),
+            "detail": _escape_inline_md(comp.get("detail") or comp["label"]),
+            "target": {"diagram": diag_id, "node": comp["id"]},
+        })
+        comp_idx += 1
+
+    if pruned_keep_count > 0 and step_items:
+        all_details = " ".join(s.get("detail", "") for s in step_items)
+        if "保持不变" not in all_details:
+            step_items[-1]["detail"] = _escape_inline_md(
+                f"{step_items[-1]['detail']} 其余 {pruned_keep_count} 个底座模块保持不变。"
+            )
+
+    return spec, step_items, {v: k for k, v in raw_to_safe.items()}
+
+
+def _short_clause(text, limit: int, fallback: str) -> str:
+    cleaned = plan_ir.strip_coding_noise(_sanitize_display_text(text))
+    cleaned = " ".join(cleaned.split()).strip(" 。；;，,、：:")
+    if not cleaned:
+        return fallback
+    return cleaned[:limit].rstrip("的与和及于至") or fallback
+
+
+def _fit_archify_px(text, max_px: float, fallback: str) -> str:
+    """按 Archify 中英文像素估算值安全裁剪节点短标，避免超出 node.width 报渲染错误。"""
+    cleaned = plan_ir.strip_coding_noise(_sanitize_display_text(text))
+    cleaned = " ".join(cleaned.split()).strip(" 。；;，,、：:")
+    if not cleaned:
+        cleaned = fallback
+    acc = 0.0
+    out: list[str] = []
+    for ch in cleaned:
+        w = 13.8 if ord(ch) > 127 else 7.6
+        if acc + w > max_px and out:
+            break
+        out.append(ch)
+        acc += w
+    return "".join(out).rstrip("的与和及于至") or fallback
+
+
+def _build_algorithm_diagram_spec(
+    alg: dict,
+    diag_id: str,
+    title: str,
+    preserve_explicit_text: bool,
+) -> tuple[str, dict, list[dict], dict]:
+    """编译第三幕同源机理真图：sequence -> decision_flow 分叉图；state_machine -> lifecycle 状态图。"""
+    gm = alg.get("graph_model") if isinstance(alg.get("graph_model"), dict) else None
+    raw_steps = [s for s in (alg.get("steps") or []) if isinstance(s, dict)]
+    if not raw_steps:
+        pre = str(alg.get("preconditions") or "").strip() or "接收输入并检查前置边界条件"
+        mechs = [str(m).strip() for m in (alg.get("core_mechanics") or []) if str(m).strip()]
+        inv = str(alg.get("invariants") or "").strip() or "保持核心契约闭合且零状态丢失"
+        raw_steps = plan_ir._build_algorithm_steps(pre, mechs or ["执行核心状态委托与校验机制"], inv)
+
+    def _fmt_step_text(val: str, limit: int, fallback: str) -> str:
+        if preserve_explicit_text:
+            return _sanitize_display_text(val).strip() or fallback
+        return _clean_brief_plain(val, limit=limit, fallback=fallback)
+
+    # 情形 B：state_lifecycle -> Archify v3 lifecycle 状态转移图（<=5 态，mainPath 2..3 态）
+    if gm and gm.get("kind") == "state_lifecycle":
+        states_in = [s for s in (gm.get("states") or []) if isinstance(s, dict) and s.get("id")]
+        trs_in = [t for t in (gm.get("transitions") or []) if isinstance(t, dict) and t.get("from") and t.get("to")]
+        main_path = [str(x) for x in (gm.get("main_path") or []) if str(x)]
+        valid_sids = {str(s["id"]) for s in states_in}
+        main_path = [sid for sid in main_path if sid in valid_sids][:3]
+        if 2 <= len(states_in) <= 5 and trs_in and len(main_path) >= 2:
+            lc_states = [
+                {
+                    "id": str(s["id"]),
+                    "type": str(s.get("type") or "active"),
+                    "label": _short_clause(s.get("label") or s["id"], 9, "受控状态"),
+                }
+                for s in states_in
+            ]
+            lc_transitions = [
+                {
+                    "id": str(t["id"]),
+                    "from": str(t["from"]),
+                    "to": str(t["to"]),
+                    "label": _short_clause(t.get("label") or "状态迁移", 8, "状态迁移"),
+                    "variant": str(t.get("variant") or "default"),
+                    "change": str(t.get("change") or "unchanged"),
+                    "detail": _sanitize_display_text(t.get("detail") or ""),
+                }
+                for t in trs_in
+                if str(t["from"]) in valid_sids and str(t["to"]) in valid_sids and str(t["from"]) != str(t["to"])
+            ]
+            if lc_transitions:
+                lc_spec = {
+                    "schema_version": 3,
+                    "diagram_type": "lifecycle",
+                    "meta": {
+                        "title": _clean_brief_plain(title, limit=24, fallback="状态生命周期"),
+                        "output": f"{diag_id}.html",
+                        "feedback_links": False,
+                    },
+                    "mainPath": main_path,
+                    "states": lc_states,
+                    "transitions": lc_transitions,
+                }
+                gm_targets = [t for t in (gm.get("step_targets") or []) if isinstance(t, dict)]
+                step_items: list[dict] = []
+                for idx, rs in enumerate(raw_steps[:6]):
+                    disp_lbl = _fmt_step_text(str(rs.get("label") or ""), 18, "状态判据校验")
+                    disp_dtl = _fmt_step_text(str(rs.get("detail") or disp_lbl), 220, disp_lbl)
+                    tgt_node = ""
+                    if idx < len(gm_targets):
+                        cand = str(gm_targets[idx].get("node_id") or "")
+                        if cand in valid_sids:
+                            tgt_node = cand
+                    if not tgt_node:
+                        tgt_node = lc_states[min(idx, len(lc_states) - 1)]["id"]
+                    step_items.append({
+                        "text": _escape_inline_md(disp_lbl),
+                        "detail": _escape_inline_md(disp_dtl),
+                        "target": {"diagram": diag_id, "node": tgt_node},
+                    })
+                return "lifecycle", lc_spec, step_items, {
+                    "kind": "lifecycle",
+                    "diag_id": diag_id,
+                    "node_to_raw_state": {str(s["id"]): str(s.get("raw_state") or s["id"]) for s in states_in},
+                }
+
+    # 情形 A（及安全回退）：decision_flow -> 双/三泳道 4 列判定分叉 workflow 图
+    if not gm or gm.get("kind") != "decision_flow":
+        gm = plan_ir._build_decision_flow_graph_model(alg, None, "core_logic")
+
+    entry_in = gm.get("entry") or {}
+    gate_in = gm.get("decision_gate") or {}
+    actions_in = [a for a in (gm.get("new_actions") or []) if isinstance(a, dict)]
+    goal_in = gm.get("invariant_goal") or {}
+    legacy_in = gm.get("blocked_legacy") or {}
+
+    if not actions_in:
+        actions_in = [{"id": "new_act_1", "label": "执行新主路径", "detail": title, "change": "added"}]
+
+    n_reg = _IdRegistry()
+    e_reg = _IdRegistry()
+    entry_id = n_reg.claim(str(entry_in.get("id") or "entry"))
+    gate_id = n_reg.claim(str(gate_in.get("id") or "decision_gate"))
+    act_ids = [n_reg.claim(str(a.get("id") or f"new_act_{i + 1}")) for i, a in enumerate(actions_in[:2])]
+    goal_id = n_reg.claim(str(goal_in.get("id") or "invariant_goal"))
+    legacy_id = n_reg.claim(str(legacy_in.get("id") or "blocked_legacy"))
+
+    lane_new_id = "lane_new"
+    lane_old_id = "lane_old"
+    if len(act_ids) == 2:
+        lane_step_id = "lane_coop"
+        lanes = [
+            {"id": lane_new_id, "label": "新机制主路径"},
+            {"id": lane_step_id, "label": "协同校验动作"},
+            {"id": lane_old_id, "label": "旧路径阻断"},
+        ]
+    else:
+        lane_step_id = lane_new_id
+        lanes = [
+            {"id": lane_new_id, "label": "新机制主路径"},
+            {"id": lane_old_id, "label": "旧路径阻断"},
+        ]
+
+    node_width = 124
+    lbl_px = float(node_width - 12)
+    gate_raw = plan_ir._compact_node_phrase(
+        str(gate_in.get("label") or "分叉判定"),
+        max_chars=8,
+        is_question=True,
+    ).rstrip("？?")
+    gate_core = _fit_archify_px(
+        gate_raw or "分叉判定",
+        float(node_width - 22),
+        "分叉判定",
+    ).rstrip("？?")
+    gate_label = (gate_core or "分叉判定") + "?"
+
+    nodes: list[dict] = [
+        {
+            "id": entry_id,
+            "lane": lane_new_id,
+            "col": 0,
+            "type": "external",
+            "label": _fit_archify_px(
+                plan_ir._compact_node_phrase(entry_in.get("label") or "接收变更输入", max_chars=8),
+                lbl_px,
+                "接收输入",
+            ),
+            "width": node_width,
+            "detail": _clean_brief_plain(entry_in.get("detail") or "", limit=90, fallback="入口前提"),
+        },
+        {
+            "id": gate_id,
+            "lane": lane_new_id,
+            "col": 1,
+            "type": "security",
+            "label": gate_label,
+            "width": node_width,
+            "detail": _clean_brief_plain(gate_in.get("detail") or "", limit=90, fallback="核心判定分叉"),
+        },
+        {
+            "id": act_ids[0],
+            "lane": lane_new_id,
+            "col": 2,
+            "type": "backend",
+            "label": _fit_archify_px(
+                plan_ir._compact_node_phrase(actions_in[0].get("label") or "执行新路径", max_chars=8),
+                lbl_px,
+                "新主路径",
+            ),
+            "width": node_width,
+            "change": "added",
+            "detail": _clean_brief_plain(actions_in[0].get("detail") or "", limit=90, fallback="新机制主动作"),
+        },
+    ]
+    if len(act_ids) == 2:
+        nodes.append({
+            "id": act_ids[1],
+            "lane": lane_step_id,
+            "col": 2,
+            "type": "backend",
+            "label": _fit_archify_px(
+                plan_ir._compact_node_phrase(actions_in[1].get("label") or "协同校验", max_chars=8),
+                lbl_px,
+                "协同校验",
+            ),
+            "width": node_width,
+            "change": "added",
+            "detail": _clean_brief_plain(actions_in[1].get("detail") or "", limit=90, fallback="协同校验动作"),
+        })
+    nodes.append({
+        "id": goal_id,
+        "lane": lane_new_id,
+        "col": 3,
+        "type": "security",
+        "label": _fit_archify_px(
+            plan_ir._compact_node_phrase(goal_in.get("label") or "契约守恒收口", max_chars=8),
+            lbl_px,
+            "守恒收口",
+        ),
+        "width": node_width,
+        "change": "modified",
+        "detail": _clean_brief_plain(goal_in.get("detail") or "", limit=90, fallback="守恒终态"),
+    })
+    nodes.append({
+        "id": legacy_id,
+        "lane": lane_old_id,
+        "col": 2,
+        "type": "backend",
+        "label": _fit_archify_px(
+            plan_ir._compact_node_phrase(legacy_in.get("label") or "阻断旧路径", max_chars=8),
+            lbl_px,
+            "旧路径",
+        ),
+        "sublabel": _fit_archify_px(
+            plan_ir._compact_node_phrase(legacy_in.get("sublabel") or "失步风险", max_chars=7),
+            float(node_width - 18),
+            "失步风险",
+        ),
+        "width": node_width,
+        "change": "removed",
+        "detail": _clean_brief_plain(legacy_in.get("detail") or "", limit=90, fallback="淘汰旧路径"),
+    })
+
+    edges: list[dict] = [
+        {"id": e_reg.claim("edge_entry_gate"), "from": entry_id, "to": gate_id, "variant": "default"},
+        {"id": e_reg.claim("edge_gate_new"), "from": gate_id, "to": act_ids[0], "label": "新路径", "variant": "emphasis"},
+    ]
+    if len(act_ids) == 2:
+        edges.append({"id": e_reg.claim("edge_act_chain"), "from": act_ids[0], "to": act_ids[1], "variant": "emphasis"})
+        edges.append({"id": e_reg.claim("edge_act_goal"), "from": act_ids[1], "to": goal_id, "variant": "emphasis"})
+    else:
+        edges.append({"id": e_reg.claim("edge_act_goal"), "from": act_ids[0], "to": goal_id, "variant": "emphasis"})
+    edges.append({"id": e_reg.claim("edge_gate_old"), "from": gate_id, "to": legacy_id, "label": "旧路径", "variant": "dashed"})
+
+    id_lookup = {
+        "entry": entry_id,
+        "decision_gate": gate_id,
+        "new_act_1": act_ids[0],
+        "invariant_goal": goal_id,
+        "blocked_legacy": legacy_id,
+    }
+    if len(act_ids) == 2:
+        id_lookup["new_act_2"] = act_ids[1]
+
+    step_items = []
+    gm_targets = [t for t in (gm.get("step_targets") or []) if isinstance(t, dict)]
+    total = min(len(raw_steps), 6)
+    for idx, rs in enumerate(raw_steps[:total]):
+        disp_lbl = _fmt_step_text(str(rs.get("label") or ""), 18, "核心判据校验")
+        disp_dtl = _fmt_step_text(str(rs.get("detail") or disp_lbl), 220, disp_lbl)
+        tgt = ""
+        if idx < len(gm_targets):
+            tgt = id_lookup.get(str(gm_targets[idx].get("node_id") or ""), "")
+        if not tgt:
+            if idx == 0:
+                tgt = entry_id
+            elif idx == total - 1:
+                tgt = goal_id
+            elif idx == 1:
+                tgt = act_ids[0]
+            elif idx == 2 and len(act_ids) == 2:
+                tgt = act_ids[1]
+            else:
+                tgt = gate_id
+        step_items.append({
+            "text": _escape_inline_md(disp_lbl),
+            "detail": _escape_inline_md(disp_dtl),
+            "target": {"diagram": diag_id, "node": tgt},
+        })
+
+    spec = {
+        "schema_version": 2,
+        "diagram_type": "workflow",
+        "meta": {
+            "title": _clean_brief_plain(title, limit=24, fallback="核心判定分叉"),
+            "output": f"{diag_id}.html",
+            "feedback_links": False,
+            "legend": {"mode": "hidden"},
+        },
+        "lanes": lanes,
+        "nodes": nodes,
+        "edges": edges,
+    }
+    return "workflow", spec, step_items, {
+        "kind": "decision_flow",
+        "diag_id": diag_id,
+        "node_to_role": {v: k for k, v in id_lookup.items()},
+    }
+
+
+def _build_single_adr_fork_spec(tr: dict, diag_id: str, idx: int = 0) -> tuple[dict, dict]:
+    """为单条 ADR 构造高清 2 泳道 × 3 列岔路口分叉图 spec（node width=132，零残字）。"""
+    adr_id = str(tr.get("adr_id") or f"ADR-{idx + 1}")
+    uid = str(tr.get("unit_id") or f"unit:adr:{adr_id}")
+    l_main = f"la_tr_{idx + 1}"
+    l_rej = f"la_tr_{idx + 1}_rej"
+
+    topic_raw = str(tr.get("topic") or adr_id)
+    chosen_raw = str(tr.get("chosen") or "采纳既定方案")
+    rejected_raw = str(tr.get("rejected") or "未声明否定备选")
+    impact_raw = str(tr.get("impact") or "限定在既定模块边界")
+
+    rej_parts = re.split(r"[（(]", rejected_raw, maxsplit=1)
+    tr_nw = 132
+    tr_lbl_px = float(tr_nw - 14)
+
+    lane_tag = plan_ir._compact_node_phrase(topic_raw, max_chars=7, is_question=False) or "决策主线"
+    q_label_core = plan_ir._compact_node_phrase(topic_raw, max_chars=8, is_question=True).rstrip("？?")
+    q_label = _fit_archify_px(q_label_core or "关键取舍", float(tr_nw - 22), "关键取舍").rstrip("？?") + "?"
+    yes_label = _fit_archify_px(
+        plan_ir._compact_node_phrase(chosen_raw, max_chars=8, is_question=False),
+        tr_lbl_px,
+        "采纳方案",
+    )
+    no_label = _fit_archify_px(
+        plan_ir._compact_node_phrase(rej_parts[0], max_chars=8, is_question=False),
+        tr_lbl_px,
+        "淘汰备选",
+    )
+    no_sub_raw = rej_parts[1].rstrip("）)") if len(rej_parts) > 1 else rejected_raw
+    no_sublabel = _fit_archify_px(
+        plan_ir._compact_node_phrase(no_sub_raw, max_chars=7, is_question=False),
+        float(tr_nw - 18),
+        "代价较高",
+    )
+    imp_label = _fit_archify_px(
+        plan_ir._compact_node_phrase(impact_raw, max_chars=8, is_question=False),
+        tr_lbl_px,
+        "影响边界",
+    )
+
+    n_reg = _IdRegistry()
+    e_reg = _IdRegistry()
+    q_id = n_reg.claim(f"tr_{idx + 1}_q")
+    yes_id = n_reg.claim(f"tr_{idx + 1}_yes")
+    no_id = n_reg.claim(f"tr_{idx + 1}_no")
+    imp_id = n_reg.claim(f"tr_{idx + 1}_imp")
+
+    spec = {
+        "schema_version": 2,
+        "diagram_type": "workflow",
+        "meta": {
+            "title": _clean_brief_plain(plan_ir._extract_clean_complete_sentence(topic_raw, max_len=24).rstrip("。"), limit=24, fallback=adr_id),
+            "output": f"{diag_id}.html",
+            "feedback_links": False,
+            "legend": {"mode": "hidden"},
+        },
+        "lanes": [
+            {"id": l_main, "label": lane_tag},
+            {"id": l_rej, "label": "淘汰对照"},
+        ],
+        "nodes": [
+            {
+                "id": q_id,
+                "lane": l_main,
+                "col": 0,
+                "type": "security",
+                "label": q_label,
+                "width": tr_nw,
+                "detail": _clean_brief_plain(topic_raw, limit=48, fallback=q_label),
+            },
+            {
+                "id": yes_id,
+                "lane": l_main,
+                "col": 1,
+                "type": "backend",
+                "label": yes_label,
+                "width": tr_nw,
+                "change": "added",
+                "detail": _clean_brief_plain(chosen_raw, limit=48, fallback="采纳方案"),
+            },
+            {
+                "id": no_id,
+                "lane": l_rej,
+                "col": 1,
+                "type": "backend",
+                "label": no_label,
+                "sublabel": no_sublabel,
+                "width": tr_nw,
+                "change": "removed",
+                "detail": _clean_brief_plain(rejected_raw, limit=48, fallback="淘汰备选"),
+            },
+            {
+                "id": imp_id,
+                "lane": l_main,
+                "col": 2,
+                "type": "security",
+                "label": imp_label,
+                "width": tr_nw,
+                "change": "modified",
+                "detail": _clean_brief_plain(impact_raw, limit=48, fallback="影响边界"),
+            },
+        ],
+        "edges": [
+            {"id": e_reg.claim(f"te_{idx + 1}_yes"), "from": q_id, "to": yes_id, "label": "采纳", "variant": "emphasis"},
+            {"id": e_reg.claim(f"te_{idx + 1}_no"), "from": q_id, "to": no_id, "label": "放弃", "variant": "dashed"},
+            {"id": e_reg.claim(f"te_{idx + 1}_imp"), "from": yes_id, "to": imp_id, "label": "影响", "variant": "default"},
+        ],
+    }
+    meta = {
+        "unit_id": uid,
+        "adr_id": adr_id,
+        "diag_id": diag_id,
+        "q_id": q_id,
+        "yes_id": yes_id,
+        "no_id": no_id,
+        "imp_id": imp_id,
+    }
+    return spec, meta
+
+
+def _build_tradeoffs_fork_spec(
+    tradeoffs: list[dict],
+    diag_id: str,
+    id_reg: _IdRegistry | None = None,
+) -> tuple[dict, list[dict], dict[str, str], dict[str, dict], list[dict]]:
+    """为每条 ADR 生成专属 2 泳道 × 3 列高清岔路口图：第 1 条入主图，第 2..N 条入 extra_adr_specs。"""
+    ordered = sorted(
+        [t for t in tradeoffs if isinstance(t, dict)],
+        key=lambda item: (0 if item.get("high_risk") else 1),
+    )
+    if not ordered:
+        ordered = [{
+            "adr_id": "ADR-AUTO",
+            "unit_id": "unit:adr:ADR-AUTO",
+            "topic": "延续既有核心契约边界",
+            "chosen": "保持既定架构主权",
+            "rejected": "引入冗余双写路径（风险过高）",
+            "impact": "影响限定在已声明模块内",
+        }]
+
+    step_items: list[dict] = []
+    unit_to_fork_node: dict[str, str] = {}
+    adr_fork_meta: dict[str, dict] = {}
+    extra_adr_specs: list[dict] = []
+    first_spec: dict = {}
+
+    for idx, tr in enumerate(ordered):
+        adr_id = str(tr.get("adr_id") or f"ADR-{idx + 1}")
+        uid = str(tr.get("unit_id") or f"unit:adr:{adr_id}")
+        cur_diag_id = diag_id if idx == 0 else (id_reg.claim(f"diag_adr_fork_{idx + 1}") if id_reg else f"{diag_id}_{idx + 1}")
+        spec, meta = _build_single_adr_fork_spec(tr, cur_diag_id, idx=idx)
+        unit_to_fork_node[uid] = meta["q_id"]
+        adr_fork_meta[uid] = meta
+        if idx == 0:
+            first_spec = spec
+        else:
+            extra_panel_id = id_reg.claim(f"panel_adr_fork_{idx + 1}") if id_reg else f"panel_adr_fork_{idx + 1}"
+            extra_adr_specs.append({
+                "unit_id": uid,
+                "adr_id": adr_id,
+                "panel_id": extra_panel_id,
+                "diag_id": cur_diag_id,
+                "title": spec["meta"]["title"],
+                "spec": spec,
+            })
+
+        topic_raw = str(tr.get("topic") or adr_id)
+        impact_raw = str(tr.get("impact") or "限定在既定模块边界")
+        step_entry: dict = {
+            "text": _escape_inline_md(
+                plan_ir._extract_clean_complete_sentence(topic_raw, max_len=24).rstrip("。") or adr_id
+            ),
+            "detail": _escape_inline_md(
+                plan_ir._extract_clean_complete_sentence(impact_raw, max_len=56) or "承担对应迁移成本。"
+            ),
+        }
+        # 仅首条 ADR 的 diagram 存在于主 explainer_doc 中，避免 Archify 校验报悬空 target。
+        if idx == 0:
+            step_entry["target"] = {"diagram": cur_diag_id, "node": meta["q_id"]}
+        step_items.append(step_entry)
+
+    return first_spec, step_items, unit_to_fork_node, adr_fork_meta, extra_adr_specs
+
+
+def _synthesize_tech_overview_line(norm: dict, brief: dict, goal_sentence: str) -> str:
+    ca = brief.get("conceptual_architecture") if isinstance(brief.get("conceptual_architecture"), dict) else {}
+    raw_ov = _strip_banned_answer_words(_sanitize_display_text(ca.get("overview") or ""))
+    cand_ov = plan_ir._extract_clean_complete_sentence(raw_ov, max_len=68)
+    if cand_ov and cand_ov.rstrip("。") != goal_sentence.rstrip("。"):
+        return cand_ov
+
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    all_mods = [m for m in (arch.get("modules") or []) if isinstance(m, dict)]
+    changed_mods = sum(1 for m in all_mods if m.get("op", "keep") != "keep")
+    algs = [a for a in (brief.get("core_algorithms") or []) if isinstance(a, dict)]
+    alg_names = [
+        plan_ir._compact_node_phrase(str(a.get("title") or ""), max_chars=12, is_question=False)
+        for a in algs
+        if str(a.get("title") or "").strip()
+    ]
+    if changed_mods > 0 and alg_names:
+        return plan_ir._ensure_complete_period(
+            f"调整 {changed_mods} 个核心模块，落地{'与'.join(alg_names[:2])}等 {len(alg_names)} 项核心机制"
+        )
+    if changed_mods > 0:
+        return plan_ir._ensure_complete_period(
+            f"围绕 {changed_mods} 个变更模块收口职责与契约边界，其余底座模块保持不变"
+        )
+    if alg_names:
+        return plan_ir._ensure_complete_period(
+            f"聚焦{'与'.join(alg_names[:2])}等 {len(alg_names)} 项核心机制演进"
+        )
+    return "通过分层投影收敛核心模块与关键算法审阅面，保持底层契约完整。"
+
+
 def _build_answer_section(plan: dict, proj: dict, lock_info: dict, orders: list, stage_b: dict, truth_envelope: dict) -> dict:
-    raw_symptom = _extract_raw_symptom(plan)
-    headline, _ = _condense_headline(raw_symptom, limit=84)
-    summary_text = _strip_banned_answer_words(f"变更目标：{headline}") if headline else f"变更目标：{plan.get('change', '')}"
+    brief = proj.get("executive_brief")
+    if not isinstance(brief, dict):
+        brief = plan_ir.build_executive_brief_projection(plan)
+    bg = brief.get("background_and_goals") if isinstance(brief.get("background_and_goals"), dict) else {}
+    is_explicit = brief.get("source_mode") == "explicit"
 
-    buckets = proj.get("summary_buckets") or {}
-    comp_b = buckets.get("components") or {}
-    edge_b = buckets.get("connections") or {}
-    st_b = buckets.get("state_ownership") or {}
-    imp_n = int(buckets.get("implicit_probe_edges") or 0)
+    goal_raw = _strip_banned_answer_words(_sanitize_display_text(bg.get("goal") or ""))
+    if is_explicit and 0 < len(goal_raw) <= 56 and "…" not in goal_raw:
+        goal = plan_ir._ensure_complete_period(goal_raw)
+    else:
+        goal = plan_ir._extract_clean_complete_sentence(goal_raw, max_len=56)
+    goal = goal or "收敛高层设计与核心算法审阅视图。"
 
-    waves = sorted({int(wo.get("wave") or 1) for wo in orders})
-    total_leaves = int(buckets.get("leaves") or 0)
-    hb_n = len(stage_b.get("hard_blocks") or [])
-    ce_n = len(stage_b.get("counterexamples") or [])
+    pain_raw = _strip_banned_answer_words(_sanitize_display_text(bg.get("pain_point") or ""))
+    pain = plan_ir._extract_clean_complete_sentence(pain_raw, max_len=68) or "审阅焦点与底层账目混排，难以快速抓住高层设计。"
+    if pain.rstrip("。") == goal.rstrip("。"):
+        pain = "审阅页信息过载且底层细节铺开，难以快速把握变更核心。"
+
+    tech_summary = _synthesize_tech_overview_line(plan, brief, goal)
+
+    scope_raw = _strip_banned_answer_words(_sanitize_display_text(bg.get("scope_boundary") or ""))
+    scope_b = (
+        plan_ir._extract_clean_complete_sentence(scope_raw, max_len=72, strip_leading_no=True)
+        or "限定在已声明模块与契约边界内执行。"
+    )
 
     reasons = [
-        (
-            f"爆炸半径分桶：组件 +{comp_b.get('added', 0)}/~{comp_b.get('modified', 0)}/-{comp_b.get('removed', 0)}/保留{comp_b.get('keep', 0)}，"
-            f"契约边 +{edge_b.get('added', 0)}/~{edge_b.get('modified', 0)}/-{edge_b.get('removed', 0)}，"
-            f"状态主权 +{st_b.get('added', 0)}/~{st_b.get('modified', 0)}/-{st_b.get('removed', 0)}，"
-            f"未声明隐式耦合 {imp_n} 条。"
-        ),
-        f"并发排期：共 {len(waves)} 个波次、{len(orders)} 个互斥工单、{total_leaves} 片叶子。",
-        (
-            f"当前锁态：{lock_info.get('status', 'UNSIGNED')}；"
-            f"6-Hash 计划摘要：{str(truth_envelope.get('plan_semantic_sha256') or '')[:12]}"
-            + (f"；Stage-B 检出硬阻断 {hb_n} 项、软反例 {ce_n} 项。" if stage_b.get("present") else "。")
-        ),
+        f"当前痛点：{pain}",
+        f"技术概要：{tech_summary}",
+        f"范围与边界：{scope_b}",
     ]
 
-    f_gates = [g for g in (plan.get("f_gates") or []) if isinstance(g, dict)]
-    if f_gates:
-        fg = f_gates[0]
-        q_txt = _sanitize_display_text(fg.get("question") or "").strip()
-        a_txt = _sanitize_display_text(fg.get("answer") or "").strip()
-        if q_txt or a_txt:
-            reasons.append(f"核心必答：{q_txt} — {a_txt}" if (q_txt and a_txt) else (q_txt or a_txt))
-
-    reasons = [_strip_banned_answer_words(r) for r in reasons[:4] if _strip_banned_answer_words(r)]
-    scope_txt = _strip_banned_answer_words(
-        f"变更：{plan.get('change', '')} · 锁态：{lock_info.get('status', 'UNSIGNED')} · "
-        f"审阅控制台由 Archify 单向编译生成；批注与签字受 6-Hash 真源信封 CAS 校验约束。"
-    )
+    status_key = "STAGE-B" if (stage_b.get("present") and stage_b.get("counterexamples")) else str(lock_info.get("status") or "UNSIGNED")
+    status_zh = {
+        "UNSIGNED": "待签字",
+        "SIGNED": "已签字锁定",
+        "DRIFTED": "锁已漂移",
+        "STAGE-B": "反例待裁决",
+    }.get(status_key, status_key)
+    unit_count = len(plan_ir.derive_review_units(plan))
+    scope_txt = _strip_banned_answer_words(f"高层审阅焦点：{unit_count} 项 | 状态：{status_zh}")
     return {
-        "summary": _escape_inline_md(summary_text),
+        "summary": _escape_inline_md(goal),
         "span": 12,
         "reasons": [_escape_inline_md(r) for r in reasons],
         "scope": _escape_inline_md(scope_txt),
@@ -1558,15 +2278,22 @@ def _build_explainer_doc(
     stage_b: dict,
     truth_envelope: dict,
     active_fb: dict | None,
-) -> tuple[dict, dict[str, str], dict[str, dict]]:
-    """构造规范化 Archify Explainer JSON，同时返回 panel_id -> unit_id 与 panel_id -> ce_dict 映射。"""
+) -> tuple[dict, dict[str, str], dict[str, dict], dict[str, str], list[dict], dict[str, str], dict]:
+    """构造四幕规范化 Archify Explainer JSON，同时返回 panel_to_unit、panel_to_ce、act_tags、act3_meta、tradeoffs_fork_map 与 view_extras。"""
     id_reg = _IdRegistry(_ARCHIFY_RESERVED_IDS)
     panel_to_unit: dict[str, str] = {}
     panel_to_ce: dict[str, dict] = {}
+    act_tags: dict[str, str] = {}
     panels: list[dict] = []
 
     bijection = proj.get("unit_bijection_map") or {}
     norm = plan_ir.normalize_plan(plan)
+    units = plan_ir.derive_review_units(norm)
+    units_by_id = {u["unit_id"]: u for u in units}
+    brief = proj.get("executive_brief")
+    if not isinstance(brief, dict):
+        brief = plan_ir.build_executive_brief_projection(norm)
+    is_explicit_brief = brief.get("source_mode") == "explicit"
 
     def _claim_unit_panel(uid: str, fallback_slug: str) -> str:
         preferred = (bijection.get(uid) or {}).get("panel_id") or plan_ir.safe_archify_id(fallback_slug)
@@ -1660,391 +2387,7 @@ def _build_explainer_doc(
             "blocks": ce_blocks,
         })
 
-    # 3. Stage-A 架构边界、暗耦合与状态主权（精确绑定 unit:architecture:diff）
-    arch_uid = "unit:architecture:diff"
-    arch_pid = _claim_unit_panel(arch_uid, "panel_unit_architecture_diff")
-    arch_blocks: list[dict] = []
-
-    one_hops = proj.get("one_hop_subgraphs") or []
-    chosen_arch_spec = None
-    for sub in one_hops:
-        cand = sub.get("archify_spec") if isinstance(sub, dict) else None
-        if isinstance(cand, dict) and cand.get("components"):
-            chosen_arch_spec = cand
-            break
-    if chosen_arch_spec is None:
-        chosen_arch_spec = proj.get("merged_architecture_spec") or {
-            "schema_version": 1,
-            "diagram_type": "architecture",
-            "meta": {"title": f"{norm.get('change', 'plan')} Architecture", "output": "arch.html"},
-            "components": [{"id": "workspace", "type": "backend", "label": "workspace"}],
-        }
-    arch_diag_id = id_reg.claim("diag_arch_delta")
-    clean_arch_spec = _sanitize_arch_spec_details(chosen_arch_spec, f"{arch_diag_id}.html")
-
-    comp_items = clean_arch_spec.get("components") or []
-    if comp_items:
-        step_items = []
-        for idx, comp in enumerate(comp_items[:12]):
-            cid = comp["id"]
-            label = str(comp.get("label") or cid)
-            chg = str(comp.get("change") or "unchanged")
-            step_items.append({
-                "id": id_reg.claim(f"arch_step_{idx + 1}_{cid}"),
-                "text": _clean_text(f"{label}（{chg}）"),
-                "detail": _clean_text(comp.get("detail") or comp.get("sublabel") or label),
-                "target": {"diagram": arch_diag_id, "node": cid},
-            })
-        arch_blocks.append({
-            "id": id_reg.claim("arch_steps"),
-            "type": "steps",
-            "items": step_items,
-        })
-
-    arch_blocks.append({
-        "id": arch_diag_id,
-        "type": "diagram",
-        "diagramType": "architecture",
-        "spec": clean_arch_spec,
-    })
-
-    implicit_edges = proj.get("implicit_edges") or []
-    if implicit_edges:
-        arch_blocks.append({
-            "id": id_reg.claim("arch_implicit_callout"),
-            "type": "callout",
-            "level": "warning",
-            "title": "未声明隐式共享状态信道",
-            "text": f"Probe 检出 {len(implicit_edges)} 条未声明跨模块暗耦合边或共享状态信道。",
-        })
-        imp_items = []
-        for imp in implicit_edges:
-            writers = ", ".join(imp.get("writer_symbols") or []) or "-"
-            readers = ", ".join(imp.get("reader_symbols") or []) or "-"
-            imp_items.append(
-                _escape_inline_md(
-                    f"信道 {imp.get('channel', '')}（{imp.get('kind', '')}）："
-                    f"{imp.get('from', '')} -> {imp.get('to', '')} | 写符号: {writers} | 读符号: {readers}"
-                )
-            )
-        arch_blocks.append({
-            "id": id_reg.claim("arch_implicit_list"),
-            "type": "list",
-            "ordered": False,
-            "items": imp_items,
-        })
-
-    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
-    mod_entries = []
-    for mod in arch.get("modules") or []:
-        if not isinstance(mod, dict):
-            continue
-        mid = str(mod.get("id") or "")
-        mop = str(mod.get("op") or "keep")
-        _, badge = _OP_BADGE_META.get(mop, ("op-keep", mop.upper()))
-        lines = [
-            f"变更操作: {badge}",
-            f"路径前缀: {_clean_text(mod.get('path_prefix'), '-')}",
-            f"职责: {_clean_text(mod.get('role'), '-')}",
-        ]
-        for port in mod.get("ports") or []:
-            if not isinstance(port, dict):
-                continue
-            p_op = str(port.get("op") or "keep")
-            _, p_badge = _OP_BADGE_META.get(p_op, ("op-keep", p_op.upper()))
-            brk = " [BREAKING]" if port.get("breaking") else ""
-            syms = _clean_text(", ".join(str(s) for s in (port.get("symbols") or []) if s), "-")
-            sig = _escape_inline_md(_sanitize_display_text(port.get("signature") or "-"))
-            lines.append(f"端口 {_clean_text(port.get('name', ''), '')} ({p_badge}{brk}) | 符号: {syms} | 签名: {sig}")
-        mod_entries.append({"key": _clamp_short(f"{mid} [{badge}]", mid or "module"), "value": "\n".join(lines)})
-
-    for edge in arch.get("edges") or []:
-        if not isinstance(edge, dict):
-            continue
-        eop = str(edge.get("op") or "keep")
-        _, badge = _OP_BADGE_META.get(eop, ("op-keep", eop.upper()))
-        mod_entries.append({
-            "key": _clamp_short(f"契约边 {edge.get('from', '')} -> {edge.get('to', '')} [{badge}]", "edge"),
-            "value": (
-                f"契约: {_clean_text(edge.get('contract'), '-')} | "
-                f"说明: {_clean_text(edge.get('reason'), '-')} | "
-                f"关联叶: {_clean_text(', '.join(str(x) for x in (edge.get('leaves') or [])), '-')}"
-            ),
-        })
-
-    if mod_entries:
-        arch_blocks.append({"id": id_reg.claim("arch_modules_facts"), "type": "facts", "entries": mod_entries})
-
-    st_entries = []
-    for st in arch.get("state_ownership") or []:
-        if not isinstance(st, dict):
-            continue
-        sop = str(st.get("op") or "keep")
-        _, badge = _OP_BADGE_META.get(sop, ("op-keep", sop.upper()))
-        kind = str(st.get("kind") or "authority")
-        owner_mod = _clean_text(st.get("owner_module"), "-")
-        carrier = _clean_text(st.get("carrier"), "-")
-        if kind == "projection":
-            desc = (
-                f"类型: projection（派生投影） | 所属模块: {owner_mod} | 载体: {carrier} | "
-                f"派生自: {_clean_text(st.get('derived_from'), '-')} | "
-                f"失效条件: {_clean_text(st.get('invalidated_by'), '-')} | "
-                f"重建方式: {_clean_text(st.get('rebuilt_by'), '-')}"
-            )
-        else:
-            desc = f"类型: authority（权威真源） | 所属模块: {owner_mod} | 载体: {carrier}"
-        st_entries.append({"key": _clamp_short(f"状态 {st.get('id', '')} [{badge}]", "state"), "value": desc})
-    if st_entries:
-        arch_blocks.append({"id": id_reg.claim("arch_state_facts"), "type": "facts", "entries": st_entries})
-
-    panels.append({
-        "id": arch_pid,
-        "title": "架构边界、暗耦合与状态主权",
-        "span": 12,
-        "blocks": arch_blocks,
-    })
-
-    # 4. Stage-A ADR 取舍面板
-    for idx, adr in enumerate(norm.get("adrs") or []):
-        if not isinstance(adr, dict):
-            continue
-        raw_id = str(adr.get("id") or f"adr-{idx}")
-        uid = f"unit:adr:{raw_id}"
-        pid = _claim_unit_panel(uid, f"panel_{uid}")
-        adr_blocks: list[dict] = []
-        if adr.get("high_risk"):
-            adr_blocks.append({
-                "id": id_reg.claim(f"adr_risk_{raw_id}"),
-                "type": "callout",
-                "level": "warning",
-                "title": "高风险架构决策",
-                "text": _clean_text(adr.get("tradeoff") or adr.get("decision") or raw_id),
-            })
-        rows = [
-            {
-                "id": id_reg.claim(f"adr_adopt_{raw_id}"),
-                "label": "采纳方案",
-                "cells": [
-                    {
-                        "text": _clean_text(adr.get("decision"), "-"),
-                        "assessment": "good",
-                        "verdict": "采纳",
-                    },
-                    {
-                        "text": _clean_text(adr.get("tradeoff"), "-"),
-                    },
-                ],
-            }
-        ]
-        for r_idx, alt in enumerate(adr.get("rejected_alternatives") or []):
-            if not isinstance(alt, dict):
-                continue
-            rows.append({
-                "id": id_reg.claim(f"adr_rej_{raw_id}_{r_idx}"),
-                "label": _clamp_short(f"淘汰：{alt.get('option') or alt.get('name') or f'备选{r_idx + 1}'}", "淘汰项"),
-                "cells": [
-                    {
-                        "text": _clean_text(alt.get("option") or alt.get("name"), "-"),
-                        "assessment": "bad",
-                        "verdict": "已淘汰",
-                    },
-                    {
-                        "text": _clean_text(alt.get("reason") or alt.get("why_rejected"), "-"),
-                    },
-                ],
-            })
-        adr_blocks.append({
-            "id": id_reg.claim(f"adr_cmp_{raw_id}"),
-            "type": "comparison",
-            "labelColumn": "选项",
-            "columns": ["方案", "依据 / 权衡"],
-            "rows": rows,
-        })
-        if adr.get("context"):
-            adr_blocks.append({
-                "id": id_reg.claim(f"adr_ctx_{raw_id}"),
-                "type": "prose",
-                "text": _clean_text(f"决策背景：{adr['context']}"),
-            })
-        panels.append({
-            "id": pid,
-            "title": _clamp_short(f"ADR {raw_id}：{adr.get('title', '')}", raw_id),
-            "span": 12,
-            "blocks": adr_blocks,
-        })
-
-    # 5. Stage-A 核心逻辑分叉时序与状态机
-    core_logic = norm.get("core_logic") if isinstance(norm.get("core_logic"), dict) else {}
-    for idx, seq in enumerate(core_logic.get("sequences") or []):
-        if not isinstance(seq, dict):
-            continue
-        raw_id = str(seq.get("id") or f"seq-{idx}")
-        uid = f"unit:sequence:{raw_id}"
-        pid = _claim_unit_panel(uid, f"panel_{uid}")
-        seq_diag_id = id_reg.claim(f"diag_seq_{raw_id}")
-        seq_spec, step_refs = _build_sequence_archify_spec(seq, seq_diag_id)
-        seq_blocks: list[dict] = []
-        if seq_spec and step_refs:
-            seq_blocks.append({
-                "id": id_reg.claim(f"seq_steps_{raw_id}"),
-                "type": "steps",
-                "items": [
-                    {
-                        "id": id_reg.claim(f"seq_step_{raw_id}_{s_idx}"),
-                        "text": _clean_text(ref["label"]),
-                        "detail": _clean_text(ref["detail"]),
-                        "target": {"diagram": seq_diag_id, "node": ref["node"], "edges": [ref["edge"]]},
-                    }
-                    for s_idx, ref in enumerate(step_refs[:12])
-                ],
-            })
-            seq_blocks.append({
-                "id": seq_diag_id,
-                "type": "diagram",
-                "diagramType": "sequence",
-                "spec": seq_spec,
-            })
-
-        fork = seq.get("fork") if isinstance(seq.get("fork"), dict) else {}
-        before_actions = "\n".join(
-            _escape_inline_md(_sanitize_display_text(item.get("action") or ""))
-            for item in (fork.get("branch_before") or [])
-            if isinstance(item, dict) and item.get("action")
-        ) or "-"
-        after_actions = "\n".join(
-            _escape_inline_md(_sanitize_display_text(item.get("action") or ""))
-            for item in (fork.get("branch_after") or [])
-            if isinstance(item, dict) and item.get("action")
-        ) or "-"
-        seq_blocks.append({
-            "id": id_reg.claim(f"seq_fork_cmp_{raw_id}"),
-            "type": "comparison",
-            "labelColumn": "分叉维度",
-            "columns": ["Before（旧路径）", "After（新路径）"],
-            "rows": [
-                {
-                    "id": id_reg.claim(f"seq_row_div_{raw_id}"),
-                    "label": "分叉点",
-                    "cells": [
-                        {"text": _clean_text(fork.get("divergence_point"), "-")},
-                        {"text": _clean_text(fork.get("equivalence"), "behavioral_change")},
-                    ],
-                },
-                {
-                    "id": id_reg.claim(f"seq_row_guard_{raw_id}"),
-                    "label": "守卫条件",
-                    "cells": [
-                        {"text": _clean_text(fork.get("guard_before"), "-"), "assessment": "caution", "verdict": "Before"},
-                        {"text": _clean_text(fork.get("guard_after"), "-"), "assessment": "good", "verdict": "After"},
-                    ],
-                },
-                {
-                    "id": id_reg.claim(f"seq_row_act_{raw_id}"),
-                    "label": "分支动作",
-                    "cells": [
-                        {"text": before_actions, "assessment": "caution", "verdict": "旧行为"},
-                        {"text": after_actions, "assessment": "good", "verdict": "新行为"},
-                    ],
-                },
-            ],
-        })
-        panels.append({
-            "id": pid,
-            "title": _clamp_short(f"时序分叉 {raw_id}：{seq.get('title', '')}", raw_id),
-            "span": 12,
-            "blocks": seq_blocks,
-        })
-
-    for idx, sm in enumerate(core_logic.get("state_machines") or []):
-        if not isinstance(sm, dict):
-            continue
-        raw_id = str(sm.get("id") or f"sm-{idx}")
-        uid = f"unit:state_machine:{raw_id}"
-        pid = _claim_unit_panel(uid, f"panel_{uid}")
-        sm_diag_id = id_reg.claim(f"diag_sm_{raw_id}")
-        sm_spec = _build_lifecycle_archify_spec(sm, sm_diag_id)
-        sm_blocks: list[dict] = []
-        if sm_spec:
-            sm_blocks.append({
-                "id": sm_diag_id,
-                "type": "diagram",
-                "diagramType": "lifecycle",
-                "spec": sm_spec,
-            })
-        invariants = [str(inv).strip() for inv in (sm.get("invariants") or []) if str(inv).strip()]
-        if invariants:
-            sm_blocks.append({
-                "id": id_reg.claim(f"sm_inv_{raw_id}"),
-                "type": "list",
-                "ordered": False,
-                "items": [_clean_text(f"不变量：{inv}") for inv in invariants],
-            })
-        tr_entries = []
-        for t_idx, tr in enumerate(sm.get("transitions") or []):
-            if not isinstance(tr, dict):
-                continue
-            tid = str(tr.get("id") or f"T-{t_idx + 1}")
-            top = str(tr.get("op") or "keep")
-            _, badge = _OP_BADGE_META.get(top, ("op-keep", top.upper()))
-            fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
-            val_lines = [
-                f"转移: {tr.get('from_state', '')} -> {tr.get('to_state', '')} [{badge}]",
-                f"事件: {_clean_text(tr.get('event'), '-')}",
-                f"守卫: {_clean_text(tr.get('guard'), '-')}",
-                f"动作: {_clean_text(tr.get('action'), '-')}",
-                f"DISK: {_clean_text(fp.get('disk'), '-')}",
-                f"MEM: {_clean_text(fp.get('memory'), '-')}",
-                f"RETRY: {_clean_text(fp.get('retry'), '-')}",
-            ]
-            tr_entries.append({"key": _clamp_short(f"{tid} [{badge}]", tid), "value": "\n".join(val_lines)})
-        if tr_entries:
-            sm_blocks.append({"id": id_reg.claim(f"sm_tr_facts_{raw_id}"), "type": "facts", "entries": tr_entries})
-        else:
-            sm_blocks.append({"id": id_reg.claim(f"sm_empty_{raw_id}"), "type": "prose", "text": "未声明状态转移。"})
-        panels.append({
-            "id": pid,
-            "title": _clamp_short(f"状态机 {raw_id}：{sm.get('title', '')}", raw_id),
-            "span": 12,
-            "blocks": sm_blocks,
-        })
-
-    # 6. 并发波次工单泳道（完整无截断列表）
-    wo_pid = id_reg.claim("work_orders_dag", preferred="work-orders-dag")
-    wo_diag_id = id_reg.claim("diag_work_orders")
-    wo_spec = _build_workflow_archify_spec(orders, wo_diag_id)
-    wo_blocks: list[dict] = []
-    if wo_spec:
-        wo_blocks.append({
-            "id": wo_diag_id,
-            "type": "diagram",
-            "diagramType": "workflow",
-            "spec": wo_spec,
-        })
-    if orders:
-        wo_items = []
-        for wo in orders:
-            leaves_txt = ", ".join(str(x) for x in (wo.get("leaves") or [])) or "-"
-            touches_txt = ", ".join(str(x) for x in (wo.get("touches") or [])) or "-"
-            shared_txt = ", ".join(str(x) for x in (wo.get("shared_touches") or []))
-            shared_seg = f" | 共享写面: {shared_txt}" if shared_txt else ""
-            wo_items.append(
-                _escape_inline_md(
-                    f"{wo.get('wo_id', '')}（Wave {wo.get('wave', 1)} · {wo.get('status', 'pending')} · "
-                    f"weight: {wo.get('weight', 1)} · reason: {wo.get('batch_reason', 'atomic')}）"
-                    f" | 叶: {leaves_txt} | 写面: {touches_txt}{shared_seg}"
-                )
-            )
-        wo_blocks.append({"id": id_reg.claim("wo_list"), "type": "list", "ordered": False, "items": wo_items})
-    else:
-        wo_blocks.append({"id": id_reg.claim("wo_empty"), "type": "prose", "text": "当前计划无可执行工单。"})
-    panels.append({
-        "id": wo_pid,
-        "title": f"并发波次工单泳道（{len(orders)} 单）",
-        "span": 12,
-        "blocks": wo_blocks,
-    })
-
-    # 7. 未决 Stage-A 批注历史回显（若存在同哈希 feedback.json）
+    # 3. 未决 Stage-A 批注历史回显（存在同哈希 feedback.json 时置顶警示）
     if active_fb and active_fb.get("items"):
         fb_pid = id_reg.claim("pending_feedback_history", preferred="pending-feedback-history")
         fb_items = []
@@ -2072,42 +2415,204 @@ def _build_explainer_doc(
                 ],
             })
 
-    # 8. 全量真实 git diff 备查面板
-    diff_pid = id_reg.claim("git_diff_reference", preferred="git-diff-reference")
-    diff_blocks: list[dict] = []
-    if git_diff.get("available") and git_diff.get("files"):
-        for f_idx, finfo in enumerate(git_diff["files"]):
-            lines_out = []
-            for hunk in finfo.get("hunks") or []:
-                lines_out.append(hunk.get("header") or "")
-                for ln in hunk.get("lines") or []:
-                    prefix = {"add": "+", "del": "-", "ctx": " "}.get(ln.get("type"), "")
-                    lines_out.append(f"{prefix}{ln.get('text', '')}")
-            full_text = "\n".join(lines_out) or "(empty diff)"
-            title_base = f"{finfo.get('status', 'modified')} {finfo.get('path', '')} (+{finfo.get('additions', 0)}/-{finfo.get('deletions', 0)})"
-            for c_idx, chunk in enumerate(_chunk_text(full_text)):
-                part_suffix = f" [part {c_idx + 1}]" if c_idx > 0 else ""
-                diff_blocks.append({
-                    "id": id_reg.claim(f"diff_snip_{f_idx}_{c_idx}"),
-                    "type": "snippet",
-                    "language": "diff",
-                    "title": _clamp_short(title_base + part_suffix, "diff"),
-                    "text": _sanitize_display_text(chunk),
-                })
+    # 4. 第二幕：高层架构全景（严格 1 steps + 1 紧凑概念 architecture diagram，无 facts/table）
+    arch_uid = "unit:architecture:diff"
+    if arch_uid in units_by_id:
+        arch_pid = _claim_unit_panel(arch_uid, "panel_unit_architecture_diff")
     else:
-        diff_blocks.append({
-            "id": id_reg.claim("diff_empty"),
-            "type": "prose",
-            "text": "当前工作树相对基线无代码差异，或不在 Git 仓库中。",
-        })
+        arch_pid = id_reg.claim("act_2_architecture", preferred="act-2-architecture")
+    act_tags[arch_pid] = "act-2-architecture"
+
+    arch_diag_id = id_reg.claim("diag_arch_brief")
+    implicit_edges = proj.get("implicit_edges") or []
+    compact_arch_spec, arch_step_specs, arch_node_to_mod = _build_compact_arch_spec(
+        norm=norm,
+        brief=brief,
+        diag_id=arch_diag_id,
+        implicit_edges=implicit_edges,
+    )
+    arch_step_items = [
+        {
+            "id": id_reg.claim(f"arch_step_{idx + 1}"),
+            "text": item["text"],
+            "detail": item["detail"],
+            "target": item["target"],
+        }
+        for idx, item in enumerate(arch_step_specs)
+    ]
     panels.append({
-        "id": diff_pid,
-        "title": _clamp_short(
-            f"真实 Git Diff 备查（+{git_diff.get('total_additions', 0)}/-{git_diff.get('total_deletions', 0)}）",
-            "真实 Git Diff 备查",
-        ),
+        "id": arch_pid,
+        "title": "高层架构全景",
         "span": 12,
-        "blocks": diff_blocks,
+        "blocks": [
+            {"id": id_reg.claim("arch_steps"), "type": "steps", "items": arch_step_items},
+            {
+                "id": arch_diag_id,
+                "type": "diagram",
+                "diagramType": "architecture",
+                "spec": compact_arch_spec,
+            },
+        ],
+    })
+
+    # 5. 第三幕：核心算法与关键机制（严格 1 steps + 1 竖向多泳道 workflow 图，无 comparison/三态表）
+    claimed_uids = set(panel_to_unit.values())
+    alg_items: list[tuple[dict, bool]] = []
+    for alg in brief.get("core_algorithms") or []:
+        if isinstance(alg, dict):
+            alg_items.append((alg, is_explicit_brief))
+    supp_map = brief.get("supplementary_mechanisms") if isinstance(brief.get("supplementary_mechanisms"), dict) else {}
+    alg_covered_uids = {str(a.get("unit_id") or "") for a, _ in alg_items}
+    for u in units:
+        if u["kind"] not in ("sequence", "state_machine", "algorithm"):
+            continue
+        uid = u["unit_id"]
+        if uid in alg_covered_uids:
+            continue
+        if uid in supp_map and isinstance(supp_map[uid], dict):
+            alg_items.append((supp_map[uid], False))
+            alg_covered_uids.add(uid)
+        else:
+            alg_items.append((
+                {
+                    "id": u["unit_id"],
+                    "unit_id": uid,
+                    "title": _clean_brief_plain(u.get("title") or uid, limit=48, fallback="核心机制"),
+                    "preconditions": "进入既定审阅机制与前置边界条件",
+                    "core_mechanics": [_clean_brief_plain(u.get("impact_hint") or u.get("title") or "", limit=160, fallback="执行核心机制并校验边界")],
+                    "invariants": "保持状态一致与契约闭合",
+                },
+                False,
+            ))
+            alg_covered_uids.add(uid)
+    for supp_uid, supp_alg in supp_map.items():
+        if supp_uid not in alg_covered_uids and isinstance(supp_alg, dict):
+            alg_items.append((supp_alg, False))
+            alg_covered_uids.add(supp_uid)
+
+    if not alg_items:
+        alg_items.append((
+            {
+                "id": "ALG-CORE-DEFAULT",
+                "unit_id": "",
+                "title": "核心机制与边界不变量",
+                "preconditions": "接收变更输入并核对既定边界条件",
+                "core_mechanics": [_clean_brief_plain((brief.get("background_and_goals") or {}).get("goal") or "收口核心变更目标", limit=160)],
+                "invariants": "变更后外部契约闭合且无未声明副作用",
+            },
+            False,
+        ))
+
+    first_act3_pid = ""
+    act3_meta: list[dict] = []
+    alg_node_meta: dict[str, dict] = {}
+    for a_idx, (alg, preserve_explicit) in enumerate(alg_items):
+        raw_uid = str(alg.get("unit_id") or "")
+        alg_slug = str(alg.get("id") or f"alg_{a_idx + 1}")
+        if raw_uid and raw_uid in units_by_id and raw_uid not in claimed_uids:
+            pid = _claim_unit_panel(raw_uid, f"panel_{raw_uid}")
+            claimed_uids.add(raw_uid)
+        else:
+            pid = id_reg.claim(f"panel_alg_{alg_slug}")
+        if not first_act3_pid:
+            first_act3_pid = pid
+            act_tags[pid] = "act-3-algorithms"
+
+        raw_title = str(alg.get("title") or "核心裁决机制")
+        panel_title = (
+            _clamp_short(_sanitize_display_text(raw_title), "核心裁决机制")
+            if preserve_explicit
+            else _clean_brief_plain(raw_title, limit=48, fallback="核心裁决机制")
+        )
+        diag_id = id_reg.claim(f"diag_alg_{alg_slug}")
+        d_type, d_spec, alg_step_specs, d_node_meta = _build_algorithm_diagram_spec(
+            alg=alg,
+            diag_id=diag_id,
+            title=panel_title,
+            preserve_explicit_text=preserve_explicit,
+        )
+        alg_node_meta[pid] = {
+            "alg": alg,
+            "unit_id": raw_uid,
+            "title": panel_title,
+            "d_type": d_type,
+            "node_meta": d_node_meta,
+            "step_targets": [
+                str((it.get("target") or {}).get("node") or "")
+                for it in alg_step_specs
+            ],
+        }
+        act3_meta.append({
+            "panel_id": pid,
+            "unit_id": raw_uid,
+            "title": panel_title,
+            "diagram_type": d_type,
+            "badge": "[状态生命周期图]" if d_type == "lifecycle" else "[判定分叉图]",
+        })
+        step_items = [
+            {
+                "id": id_reg.claim(f"alg_step_{a_idx + 1}_{s_idx + 1}"),
+                "text": item["text"],
+                "detail": item["detail"],
+                "target": item["target"],
+            }
+            for s_idx, item in enumerate(alg_step_specs)
+        ]
+        panels.append({
+            "id": pid,
+            "title": panel_title,
+            "span": 12,
+            "blocks": [
+                {"id": id_reg.claim(f"alg_steps_{a_idx + 1}"), "type": "steps", "items": step_items},
+                {
+                    "id": diag_id,
+                    "type": "diagram",
+                    "diagramType": d_type,
+                    "spec": d_spec,
+                },
+            ],
+        })
+
+    # 6. 第四幕：关键方案取舍与外部影响（每条 ADR 独立一张高清 2 泳道 × 3 列岔路口图，默认显示第 1 条）
+    tradeoffs_pid = id_reg.claim("panel_tradeoffs_impact", preferred=_TRADEOFFS_PANEL_ID)
+    act_tags[tradeoffs_pid] = "act-4-tradeoffs"
+    tradeoffs_rows_preview = _build_tradeoffs_rows(norm, brief, units)
+    tr_diag_id = id_reg.claim("diag_tradeoffs_fork")
+    tr_spec, tr_step_specs, tradeoffs_fork_map, adr_fork_meta, extra_adr_specs = _build_tradeoffs_fork_spec(
+        tradeoffs_rows_preview,
+        tr_diag_id,
+        id_reg=id_reg,
+    )
+    ordered_adr_rows = sorted(
+        [t for t in tradeoffs_rows_preview if isinstance(t, dict)],
+        key=lambda item: (0 if item.get("high_risk") else 1),
+    )
+    first_adr_uid = str(ordered_adr_rows[0].get("unit_id") or "") if ordered_adr_rows else ""
+    if not first_adr_uid and adr_fork_meta:
+        first_adr_uid = next(iter(adr_fork_meta.keys()))
+    tr_step_items = []
+    for idx, item in enumerate(tr_step_specs):
+        step_obj = {
+            "id": id_reg.claim(f"tr_step_{idx + 1}"),
+            "text": item["text"],
+            "detail": item["detail"],
+        }
+        if "target" in item:
+            step_obj["target"] = item["target"]
+        tr_step_items.append(step_obj)
+    panels.append({
+        "id": tradeoffs_pid,
+        "title": "关键方案取舍与外部影响",
+        "span": 12,
+        "blocks": [
+            {"id": id_reg.claim("tradeoffs_steps"), "type": "steps", "items": tr_step_items},
+            {
+                "id": tr_diag_id,
+                "type": "diagram",
+                "diagramType": "workflow",
+                "spec": tr_spec,
+            },
+        ],
     })
 
     sources = [
@@ -2134,7 +2639,19 @@ def _build_explainer_doc(
         "panels": panels,
         "sources": sources,
     }
-    return doc, panel_to_unit, panel_to_ce
+    view_extras = {
+        "arch_pid": arch_pid,
+        "arch_node_to_mod": arch_node_to_mod,
+        "arch_step_nodes": [str((it.get("target") or {}).get("node") or "") for it in arch_step_specs],
+        "alg_node_meta": alg_node_meta,
+        "tradeoffs_pid": tradeoffs_pid,
+        "first_adr_uid": first_adr_uid,
+        "first_adr_diag_id": tr_diag_id,
+        "ordered_adr_rows": ordered_adr_rows,
+        "adr_fork_meta": adr_fork_meta,
+        "extra_adr_specs": extra_adr_specs,
+    }
+    return doc, panel_to_unit, panel_to_ce, act_tags, act3_meta, tradeoffs_fork_map, view_extras
 
 
 # ---------------------------------------------------------------------------
@@ -2236,7 +2753,258 @@ _DOCK_CSS = """
   }
   details.osmp-full-why > summary { cursor: pointer; font-weight: 600; color: #475569; }
   [data-theme="dark"] details.osmp-full-why > summary { color: #94a3b8; }
-  details.osmp-full-why > p { margin: 6px 0 0; line-height: 1.55; }
+    details.osmp-full-why > p { margin: 6px 0 0; line-height: 1.55; }
+  .ask-button, .js .ask-button.interactive, .ask-floating, [data-follow-up-ui], #explainer-follow-up-dialog, .follow-up-bar, [aria-controls^="explainer-follow-up-"], .follow-up-controls, .ask-dialog { display: none !important; }
+  .table-scroll { width: 100%; overflow-x: auto; }
+  .osmp-tradeoffs-table {
+    width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.5;
+  }
+  .osmp-tradeoffs-table th, .osmp-tradeoffs-table td {
+    padding: 9px 12px; border-bottom: 1px solid #cbd5e1; vertical-align: middle; text-align: left;
+  }
+  [data-theme="dark"] .osmp-tradeoffs-table th,
+  [data-theme="dark"] .osmp-tradeoffs-table td { border-bottom-color: #334155; }
+  .osmp-tradeoffs-table th { font-weight: 700; white-space: nowrap; }
+  .osmp-tradeoffs-table .osmp-unit-notes { margin: 6px 0 0; }
+  .osmp-tradeoffs-strip {
+    margin: 12px var(--panel-pad, 20px) 16px;
+    padding: 8px 12px;
+    border-top: 1px dashed #cbd5e1;
+  }
+  [data-theme="dark"] .osmp-tradeoffs-strip { border-top-color: #334155; }
+  .osmp-adr-indicator {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+    background: #e2e8f0; color: #334155;
+  }
+  tr.osmp-tradeoff-row.is-adr-active .osmp-adr-indicator {
+    background: #2563eb; color: #ffffff;
+  }
+  [data-theme="dark"] .osmp-adr-indicator { background: #334155; color: #e2e8f0; }
+  [data-theme="dark"] tr.osmp-tradeoff-row.is-adr-active .osmp-adr-indicator { background: #2563eb; color: #ffffff; }
+  .osmp-adr-fig-slot[hidden] { display: none !important; }
+  tr.osmp-tradeoff-row { cursor: pointer; transition: background .15s ease; }
+  tr.osmp-tradeoff-row:hover { background: rgba(37, 99, 235, 0.04); }
+  tr.osmp-tradeoff-row.is-adr-active { background: rgba(37, 99, 235, 0.07); }
+  tr.osmp-tradeoff-row.osmp-focused { outline: 2px solid #2563eb; outline-offset: -1px; background: rgba(37, 99, 235, 0.08); }
+  .osmp-alg-switcher {
+    display: flex; flex-wrap: wrap; gap: 8px;
+    margin: 0 var(--panel-pad, 20px) 12px;
+    padding: 8px 0 6px;
+    border-bottom: 1px dashed #cbd5e1;
+  }
+  [data-theme="dark"] .osmp-alg-switcher { border-bottom-color: #334155; }
+  .osmp-alg-tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 8px;
+    border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a;
+    font: 600 12px/1.3 sans-serif; cursor: pointer;
+  }
+  .osmp-alg-tab:hover { border-color: #2563eb; }
+  .osmp-alg-tab.is-active { background: #2563eb; color: #ffffff; border-color: #2563eb; }
+  [data-theme="dark"] .osmp-alg-tab { background: #1e293b; color: #e2e8f0; border-color: #475569; }
+  [data-theme="dark"] .osmp-alg-tab.is-active { background: #2563eb; color: #ffffff; border-color: #2563eb; }
+  .osmp-alg-badge {
+    display: inline-block; padding: 1px 5px; border-radius: 4px;
+    font-size: 10px; font-weight: 700;
+    background: rgba(15, 23, 42, 0.08); color: inherit;
+  }
+  .osmp-alg-tab.is-active .osmp-alg-badge { background: rgba(255, 255, 255, 0.22); }
+  .osmp-alg-check {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 15px; height: 15px; border-radius: 999px;
+    font-size: 10px; font-weight: 800; line-height: 1;
+    background: #16a34a; color: #ffffff;
+  }
+  .osmp-alg-check[hidden] { display: none !important; }
+  section.panel.osmp-alg-folded { display: none !important; }
+  ol.osmp-progressive-steps > li {
+    cursor: pointer;
+    transition: background .15s ease;
+    padding: 6px 10px 14px 38px !important;
+    border-radius: 8px;
+  }
+  ol.osmp-progressive-steps > li::before { top: 7px; }
+  ol.osmp-progressive-steps > li:not(:last-child)::after { top: 35px; }
+  ol.osmp-progressive-steps > li > p { display: none; }
+  ol.osmp-progressive-steps > li.is-step-open {
+    padding: 6px 10px 14px 38px !important;
+    background: rgba(37, 99, 235, 0.06);
+    border-radius: 8px;
+    box-shadow: inset 3px 0 0 var(--accent, #2563eb);
+  }
+  [data-theme="dark"] ol.osmp-progressive-steps > li.is-step-open {
+    background: rgba(59, 130, 246, 0.14);
+  }
+  .osmp-inspector-drawer {
+    margin: 12px var(--panel-pad, 20px) 14px;
+    padding: 12px 14px;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    background: rgba(248, 250, 252, 0.92);
+    font-size: 12.5px;
+    line-height: 1.55;
+    transition: box-shadow .25s ease, border-color .25s ease;
+  }
+  .osmp-inspector-drawer:empty { display: none; }
+  .osmp-inspector-drawer.is-collapsed {
+    margin: 6px var(--panel-pad, 20px) 10px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  .osmp-inspector-drawer.is-flash {
+    border-color: #2563eb;
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+  }
+  [data-theme="dark"] .osmp-inspector-drawer {
+    background: rgba(15, 23, 42, 0.72);
+    border-color: #334155;
+    color: #e2e8f0;
+  }
+  [data-theme="dark"] .osmp-inspector-drawer.is-collapsed {
+    border: 0;
+    background: transparent;
+  }
+  .osmp-inspector-prompt {
+    display: flex; align-items: center; justify-content: center;
+    width: 100%; height: 32px; min-height: 32px; padding: 0 12px;
+    border: 1px dashed #94a3b8; border-radius: 8px;
+    background: rgba(248, 250, 252, 0.72); color: #475569;
+    font: 500 12px/1.2 sans-serif; cursor: pointer;
+    transition: border-color .15s ease, color .15s ease, background .15s ease;
+  }
+  .osmp-inspector-prompt:hover {
+    border-color: #2563eb; color: #1e40af; background: rgba(239, 246, 255, 0.9);
+  }
+  [data-theme="dark"] .osmp-inspector-prompt {
+    border-color: #475569; background: rgba(15, 23, 42, 0.55); color: #cbd5e1;
+  }
+  [data-theme="dark"] .osmp-inspector-prompt:hover {
+    border-color: #60a5fa; color: #bfdbfe; background: rgba(30, 58, 138, 0.25);
+  }
+  .osmp-inspector-close {
+    margin-left: auto;
+    display: inline-flex; align-items: center;
+    padding: 2px 8px; border-radius: 6px;
+    border: 1px solid #cbd5e1; background: #ffffff; color: #475569;
+    font: 600 11px/1.3 sans-serif; cursor: pointer;
+  }
+  .osmp-inspector-close:hover {
+    border-color: #2563eb; color: #1e40af; background: #eff6ff;
+  }
+  [data-theme="dark"] .osmp-inspector-close {
+    border-color: #475569; background: #1e293b; color: #cbd5e1;
+  }
+  [data-theme="dark"] .osmp-inspector-close:hover {
+    border-color: #60a5fa; color: #bfdbfe; background: rgba(30, 58, 138, 0.35);
+  }
+  .osmp-inspector-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    margin-bottom: 10px; padding-bottom: 6px;
+    border-bottom: 1px dashed #cbd5e1;
+  }
+  [data-theme="dark"] .osmp-inspector-head { border-bottom-color: #334155; }
+  .osmp-inspector-badge {
+    display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; background: #dbeafe; color: #1e40af;
+  }
+  [data-theme="dark"] .osmp-inspector-badge { background: rgba(37, 99, 235, 0.3); color: #bfdbfe; }
+  .osmp-inspector-title { font-weight: 700; font-size: 13px; color: #0f172a; }
+  [data-theme="dark"] .osmp-inspector-title { color: #f8fafc; }
+  .osmp-inspector-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+  }
+  @media (max-width: 900px) {
+    .osmp-inspector-grid { grid-template-columns: 1fr; }
+  }
+  .osmp-inspector-card {
+    padding: 9px 11px; border-radius: 8px;
+    border: 1px solid #e2e8f0; background: #ffffff;
+  }
+  [data-theme="dark"] .osmp-inspector-card {
+    border-color: #334155; background: rgba(30, 41, 59, 0.8);
+  }
+  .osmp-inspector-card.kind-adopt { border-color: #86efac; background: rgba(240, 253, 244, 0.85); }
+  .osmp-inspector-card.kind-reject { border-color: #fca5a5; background: rgba(254, 242, 242, 0.85); }
+  .osmp-inspector-card.kind-impact { border-color: #fcd34d; background: rgba(255, 251, 235, 0.85); }
+  [data-theme="dark"] .osmp-inspector-card.kind-adopt { border-color: #166534; background: rgba(20, 83, 45, 0.25); }
+  [data-theme="dark"] .osmp-inspector-card.kind-reject { border-color: #991b1b; background: rgba(127, 29, 29, 0.25); }
+  [data-theme="dark"] .osmp-inspector-card.kind-impact { border-color: #92400e; background: rgba(120, 53, 15, 0.25); }
+  .osmp-inspector-card-title {
+    font-weight: 700; font-size: 11.5px; margin-bottom: 5px; color: #334155;
+  }
+  [data-theme="dark"] .osmp-inspector-card-title { color: #cbd5e1; }
+  .osmp-inspector-card.kind-adopt .osmp-inspector-card-title { color: #166534; }
+  .osmp-inspector-card.kind-reject .osmp-inspector-card-title { color: #991b1b; }
+  .osmp-inspector-card.kind-impact .osmp-inspector-card-title { color: #92400e; }
+  [data-theme="dark"] .osmp-inspector-card.kind-adopt .osmp-inspector-card-title { color: #86efac; }
+  [data-theme="dark"] .osmp-inspector-card.kind-reject .osmp-inspector-card-title { color: #fca5a5; }
+  [data-theme="dark"] .osmp-inspector-card.kind-impact .osmp-inspector-card-title { color: #fde68a; }
+  .osmp-inspector-list { margin: 0; padding-left: 16px; }
+  .osmp-inspector-list li { margin-bottom: 3px; word-break: break-word; }
+  .osmp-inspector-list li:last-child { margin-bottom: 0; }
+  .osmp-inspector-foot {
+    display: flex; justify-content: flex-end; margin-top: 9px;
+  }
+  .osmp-drill-btn {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 4px 10px; border-radius: 6px;
+    border: 1px solid #94a3b8; background: #ffffff; color: #1e40af;
+    font: 600 11.5px/1.3 sans-serif; cursor: pointer;
+  }
+  .osmp-drill-btn:hover { background: #eff6ff; border-color: #2563eb; }
+  [data-theme="dark"] .osmp-drill-btn { background: #1e293b; border-color: #475569; color: #93c5fd; }
+  .osmp-appendix-flash {
+    animation: osmp-flash-pulse 1.5s ease;
+    outline: 2px solid #2563eb !important;
+    outline-offset: 2px;
+  }
+  @keyframes osmp-flash-pulse {
+    0% { background-color: rgba(37, 99, 235, 0.24); }
+    65% { background-color: rgba(37, 99, 235, 0.10); }
+    100% { background-color: transparent; }
+  }
+  details.osmp-contract-appendix {
+    margin: 24px auto 14px; max-width: 1200px; padding: 10px 14px;
+    border: 1px solid #94a3b8; border-radius: 10px;
+    background: rgba(248, 250, 252, 0.85); font-size: 12px; line-height: 1.5;
+  }
+  [data-theme="dark"] details.osmp-contract-appendix {
+    background: rgba(15, 23, 42, 0.78); border-color: #475569; color: #e2e8f0;
+  }
+  details.osmp-contract-appendix > summary { cursor: pointer; font-weight: 700; font-size: 13px; }
+  .osmp-appendix-section { margin-top: 16px; padding-top: 12px; border-top: 1px dashed #cbd5e1; }
+  [data-theme="dark"] .osmp-appendix-section { border-top-color: #334155; }
+  .osmp-appendix-section h3 { margin: 0 0 8px; font-size: 13px; }
+  .osmp-appendix-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 10px; }
+  .osmp-appendix-table th, .osmp-appendix-table td {
+    padding: 6px 8px; border: 1px solid #cbd5e1; vertical-align: top; text-align: left; word-break: break-word;
+  }
+  [data-theme="dark"] .osmp-appendix-table th,
+  [data-theme="dark"] .osmp-appendix-table td { border-color: #334155; }
+  .osmp-diff-file { margin-bottom: 12px; border: 1px solid #cbd5e1; border-radius: 6px; overflow: hidden; }
+  .osmp-diff-header { padding: 5px 10px; background: rgba(148, 163, 184, 0.16); font-weight: 600; font-size: 12px; }
+  .osmp-diff-pre {
+    margin: 0; padding: 8px 10px; overflow-x: auto;
+    font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre;
+  }
+  .osmp-pill {
+    display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 700;
+    background: #e2e8f0; color: #0f172a; margin-right: 4px;
+  }
+  [data-theme="dark"] .osmp-pill { background: #334155; color: #f8fafc; }
+  .osmp-note-chip {
+    display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px;
+    margin: 2px 6px 2px 0; padding: 2px 6px; border-radius: 6px;
+    border: 1px solid #d97706; background: #fef3c7; color: #92400e; font-size: 11px;
+  }
+  [data-theme="dark"] .osmp-note-chip { background: rgba(180, 83, 9, 0.25); color: #fde68a; border-color: #d97706; }
+  .osmp-note-edit, .osmp-note-del {
+    border: 1px solid rgba(146, 64, 14, 0.35); background: transparent; color: inherit;
+    border-radius: 4px; padding: 0 4px; font-size: 11px; cursor: pointer; line-height: 1.4;
+  }
+  .osmp-note-del { font-weight: 700; }
   .op-add { color: #166534; background: #dcfce7; padding: 1px 5px; border-radius: 4px; font-weight: 600; }
   .op-modify { color: #92400e; background: #fef3c7; padding: 1px 5px; border-radius: 4px; font-weight: 600; }
   .op-remove { color: #991b1b; background: #fee2e2; padding: 1px 5px; border-radius: 4px; font-weight: 600; }
@@ -2269,6 +3037,11 @@ _DOCK_JS = r"""
   if (!envEl || !dockEl) return;
   var ENVELOPE = JSON.parse(envEl.textContent || "{}");
   var DOCK = JSON.parse(dockEl.textContent || "{}");
+  var inspEl = document.getElementById("osmp-inspector-data");
+  var INSPECTOR = {};
+  if (inspEl) {
+    try { INSPECTOR = JSON.parse(inspEl.textContent || "{}") || {}; } catch (_e0) { INSPECTOR = {}; }
+  }
   var LIVE = window.__OSMP_LIVE_REVIEW__ || null;
   var STORAGE_KEY = DOCK.storage_namespace || ("osmp:v3:" + (DOCK.change || "plan"));
 
@@ -2380,10 +3153,41 @@ _DOCK_JS = r"""
       btn.classList.toggle("is-approved", !!state.approved[uid]);
       btn.classList.toggle("is-noted", (noteCountByUnit[uid] || 0) > 0);
     });
+    document.querySelectorAll("[data-alg-check-for]").forEach(function (chk) {
+      var uid = chk.getAttribute("data-alg-check-for") || "";
+      chk.hidden = !state.approved[uid];
+    });
     document.querySelectorAll(".osmp-unit-notes").forEach(function (box) {
       var uid = box.getAttribute("data-notes-for");
       var list = state.notes.filter(function (n) { return n.unit_id === uid; });
-      box.textContent = list.length ? ("批注草稿(" + list.length + "): " + list.map(function (x) { return x.body; }).join(" | ")) : "";
+      box.textContent = "";
+      if (!list.length) return;
+      var label = document.createElement("span");
+      label.textContent = "批注草稿(" + list.length + "): ";
+      box.appendChild(label);
+      list.forEach(function (n, i) {
+        if (!n.id) n.id = "FB-legacy-" + uid + "-" + i;
+        var chip = document.createElement("span");
+        chip.className = "osmp-note-chip";
+        var txt = document.createElement("span");
+        txt.className = "osmp-note-text";
+        txt.textContent = String(n.body || "");
+        var editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "osmp-note-edit";
+        editBtn.setAttribute("data-edit-note", n.id);
+        editBtn.textContent = "编辑";
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "osmp-note-del";
+        delBtn.setAttribute("data-del-note", n.id);
+        delBtn.setAttribute("aria-label", "删除批注");
+        delBtn.textContent = "×";
+        chip.appendChild(txt);
+        chip.appendChild(editBtn);
+        chip.appendChild(delBtn);
+        box.appendChild(chip);
+      });
     });
 
     var cta = document.getElementById("osmp-primary-cta");
@@ -2425,28 +3229,348 @@ _DOCK_JS = r"""
     }
   }
 
+  function notifyBoardRelayout() {
+    try { window.dispatchEvent(new Event("resize")); } catch (_e) {}
+    if (window.requestAnimationFrame) {
+      window.requestAnimationFrame(function () {
+        try { window.dispatchEvent(new Event("resize")); } catch (_e) {}
+      });
+    }
+  }
+
+  function renderInspectorCollapsedPrompt(panelId) {
+    if (!panelId) return;
+    var host = document.querySelector('.osmp-inspector-drawer[data-inspector-for="' + panelId + '"]');
+    if (!host) return;
+    host.textContent = "";
+    host.classList.remove("is-flash");
+    host.classList.add("is-collapsed");
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "osmp-inspector-prompt";
+    btn.setAttribute("data-expand-inspector", String(panelId));
+    btn.textContent = "点击任一图节点或左侧条目，渐进展开该处的深度判据、边界对比与底层契约下钻 ▾";
+    host.appendChild(btn);
+    notifyBoardRelayout();
+  }
+
+  function renderInspector(panelId, card, flash) {
+    if (!panelId || !card) return;
+    var host = document.querySelector('.osmp-inspector-drawer[data-inspector-for="' + panelId + '"]');
+    if (!host) return;
+    host.textContent = "";
+    host.classList.remove("is-collapsed");
+
+    var head = document.createElement("div");
+    head.className = "osmp-inspector-head";
+    if (card.badge) {
+      var badge = document.createElement("span");
+      badge.className = "osmp-inspector-badge";
+      badge.textContent = String(card.badge);
+      head.appendChild(badge);
+    }
+    var titleEl = document.createElement("span");
+    titleEl.className = "osmp-inspector-title";
+    titleEl.textContent = String(card.title || "");
+    head.appendChild(titleEl);
+    var closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "osmp-inspector-close";
+    closeBtn.setAttribute("data-close-inspector", String(panelId));
+    closeBtn.textContent = "收起 ▲";
+    head.appendChild(closeBtn);
+    host.appendChild(head);
+
+    var grid = document.createElement("div");
+    grid.className = "osmp-inspector-grid";
+    (card.sections || []).forEach(function (sec) {
+      if (!sec) return;
+      var cardEl = document.createElement("div");
+      cardEl.className = "osmp-inspector-card" + (sec.kind ? (" kind-" + String(sec.kind)) : "");
+      var ct = document.createElement("div");
+      ct.className = "osmp-inspector-card-title";
+      ct.textContent = String(sec.label || "");
+      cardEl.appendChild(ct);
+      var ul = document.createElement("ul");
+      ul.className = "osmp-inspector-list";
+      (sec.items || []).forEach(function (it) {
+        var li = document.createElement("li");
+        li.textContent = String(it || "");
+        ul.appendChild(li);
+      });
+      cardEl.appendChild(ul);
+      grid.appendChild(cardEl);
+    });
+    host.appendChild(grid);
+
+    if (card.drill_anchor) {
+      var foot = document.createElement("div");
+      foot.className = "osmp-inspector-foot";
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "osmp-drill-btn";
+      btn.setAttribute("data-drill-appendix", String(card.drill_anchor));
+      btn.textContent = String(card.drill_label || "下钻查看关联契约明细") + " ↳";
+      foot.appendChild(btn);
+      host.appendChild(foot);
+    }
+
+    if (flash !== false) {
+      host.classList.remove("is-flash");
+      void host.offsetWidth;
+      host.classList.add("is-flash");
+      window.setTimeout(function () { host.classList.remove("is-flash"); }, 650);
+    }
+    notifyBoardRelayout();
+  }
+
+  function updatePanelInspector(panelId, opts) {
+    var entry = INSPECTOR[panelId];
+    if (!entry) return;
+    var cards = entry.cards || {};
+    var key = "";
+    if (opts && opts.key && cards[opts.key]) {
+      key = opts.key;
+    } else if (opts && opts.nodeId && entry.by_node && entry.by_node[opts.nodeId]) {
+      key = entry.by_node[opts.nodeId];
+    } else if (opts && opts.adrUid && entry.by_adr && entry.by_adr[opts.adrUid]) {
+      key = entry.by_adr[opts.adrUid];
+    } else if (opts && typeof opts.stepIdx === "number" && entry.by_step && entry.by_step[opts.stepIdx]) {
+      key = entry.by_step[opts.stepIdx];
+    } else {
+      key = entry.default_key || "";
+    }
+    if (key && cards[key]) {
+      renderInspector(panelId, cards[key], !(opts && opts.silent));
+    }
+  }
+
+  function drillToAppendix(anchorId) {
+    if (!anchorId) return;
+    var appendix = document.getElementById("osmp-contract-appendix");
+    if (appendix) appendix.open = true;
+    var target = document.getElementById(anchorId);
+    if (target) {
+      if (target.scrollIntoView) target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.remove("osmp-appendix-flash");
+      void target.offsetWidth;
+      target.classList.add("osmp-appendix-flash");
+      window.setTimeout(function () { target.classList.remove("osmp-appendix-flash"); }, 1550);
+    } else if (appendix && appendix.scrollIntoView) {
+      appendix.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  function activateAlgPanel(pid) {
+    if (!pid) return;
+    var tabs = document.querySelectorAll("[data-alg-target]");
+    if (!tabs.length) return;
+    var seenPanels = {};
+    tabs.forEach(function (tab) {
+      var targetId = tab.getAttribute("data-alg-target") || "";
+      var isTarget = targetId === pid;
+      tab.classList.toggle("is-active", isTarget);
+      tab.setAttribute("aria-selected", isTarget ? "true" : "false");
+      if (targetId && !seenPanels[targetId]) {
+        seenPanels[targetId] = true;
+        var sec = document.getElementById(targetId);
+        if (sec) sec.classList.toggle("osmp-alg-folded", !isTarget);
+      }
+    });
+    notifyBoardRelayout();
+  }
+
+  function spotlightDiagram(diagId, nodeIds) {
+    if (!diagId) return;
+    var block = document.getElementById(diagId);
+    if (!block) return;
+    var preview = block.querySelector(".diagram-preview") || block;
+    var targets = (nodeIds || []).filter(Boolean);
+    preview.querySelectorAll(".reader-highlight").forEach(function (el) {
+      el.classList.remove("reader-highlight");
+    });
+    if (!targets.length) {
+      preview.classList.remove("focusing");
+      return;
+    }
+    preview.classList.add("focusing");
+    targets.forEach(function (nid) {
+      preview.querySelectorAll('[data-node-id="' + nid + '"]').forEach(function (el) {
+        el.classList.add("reader-highlight");
+      });
+    });
+    preview.querySelectorAll("[data-edge-id]").forEach(function (edgeEl) {
+      var ef = edgeEl.getAttribute("data-from") || edgeEl.getAttribute("data-edge-from") || "";
+      var et = edgeEl.getAttribute("data-to") || edgeEl.getAttribute("data-edge-to") || "";
+      var eid = edgeEl.getAttribute("data-edge-id") || "";
+      var hit = (ef && targets.indexOf(ef) >= 0) || (et && targets.indexOf(et) >= 0);
+      if (!hit && eid && targets.some(function (nid) { return eid.indexOf(nid) >= 0; })) {
+        hit = true;
+      }
+      if (!hit && !ef && !et) {
+        var aria = edgeEl.getAttribute("aria-label") || "";
+        var firstNode = preview.querySelector('[data-node-id="' + targets[0] + '"]');
+        var nLbl = firstNode ? (firstNode.getAttribute("data-node-label") || "") : "";
+        if (nLbl && aria.indexOf(nLbl) >= 0) hit = true;
+      }
+      if (hit) edgeEl.classList.add("reader-highlight");
+    });
+  }
+
+  function activateAdr(uid, opts) {
+    if (!uid) return;
+    var sec = document.getElementById("panel-tradeoffs-impact");
+    if (!sec) return;
+    var slots = sec.querySelectorAll(".osmp-adr-fig-slot[data-adr-fig]");
+    var activeSlot = null;
+    slots.forEach(function (slot) {
+      var match = slot.getAttribute("data-adr-fig") === uid;
+      slot.hidden = !match;
+      if (match) activeSlot = slot;
+    });
+    var rows = sec.querySelectorAll("tr.osmp-tradeoff-row[data-unit-id]");
+    var rowIdx = -1;
+    rows.forEach(function (tr, i) {
+      var match = tr.getAttribute("data-unit-id") === uid;
+      tr.classList.toggle("is-adr-active", match);
+      var ind = tr.querySelector(".osmp-adr-indicator");
+      if (ind) ind.textContent = match ? "正在检视 ▾" : "查看分叉图 ▸";
+      if (match) rowIdx = i;
+    });
+    var trMeta = INSPECTOR[sec.id] || {};
+    var stepIdx = (trMeta.adr_step_idx && typeof trMeta.adr_step_idx[uid] === "number")
+      ? trMeta.adr_step_idx[uid]
+      : rowIdx;
+    var keepCollapsed = !!(opts && opts.keepCollapsed);
+    var list = sec.querySelector("ol.steps");
+    if (list && stepIdx >= 0) {
+      var items = list.querySelectorAll(":scope > li");
+      items.forEach(function (item, idx) {
+        item.classList.toggle("is-step-open", !keepCollapsed && idx === stepIdx);
+      });
+    }
+    var focusNode = (opts && opts.nodeId) || "";
+    if (activeSlot) {
+      var blk = activeSlot.querySelector(".block-diagram");
+      if (blk) {
+        if (!focusNode && trMeta.adr_q_node) focusNode = trMeta.adr_q_node[uid] || "";
+        if (focusNode) spotlightDiagram(blk.id, [focusNode]);
+      }
+    }
+    if (!keepCollapsed) {
+      updatePanelInspector(sec.id, { adrUid: uid, silent: !!(opts && opts.silent) });
+    }
+    notifyBoardRelayout();
+  }
+
+  function openStepInPanel(li, highlight) {
+    if (!li) return;
+    var list = li.closest("ol.steps");
+    var stepIdx = -1;
+    if (list) {
+      var allLis = list.querySelectorAll(":scope > li");
+      allLis.forEach(function (item, i) {
+        var isCur = item === li;
+        item.classList.toggle("is-step-open", isCur);
+        if (isCur) stepIdx = i;
+      });
+    }
+    var hostPanel = li.closest("section.panel");
+    if (hostPanel && hostPanel.id === "panel-tradeoffs-impact" && stepIdx >= 0) {
+      var trEntry = INSPECTOR[hostPanel.id] || {};
+      var stepAdrUid = (trEntry.step_to_adr && trEntry.step_to_adr[stepIdx]) || "";
+      if (stepAdrUid) {
+        activateAdr(stepAdrUid, { silent: false });
+        return;
+      }
+    }
+    var focusIds = [];
+    if (highlight !== false) {
+      var lnk = li.querySelector("[data-diagram-link]");
+      if (lnk) {
+        var diagId = lnk.getAttribute("data-diagram-link") || "";
+        var h = String(lnk.getAttribute("data-diagram-hash") || "");
+        var m = /focus=([^&]+)/.exec(h);
+        focusIds = m ? m[1].split(",").map(function (s) { return s.trim(); }) : [];
+        spotlightDiagram(diagId, focusIds);
+      }
+    }
+    if (hostPanel && hostPanel.id) {
+      updatePanelInspector(hostPanel.id, {
+        nodeId: focusIds.length ? focusIds[0] : "",
+        stepIdx: stepIdx,
+        silent: false
+      });
+    }
+  }
+
+  function focusForkNodeInPanel(hostPanel, forkNodeId) {
+    if (!hostPanel || !forkNodeId) return;
+    var matchedLi = null;
+    hostPanel.querySelectorAll("ol.steps > li").forEach(function (li) {
+      var lnk = li.querySelector("[data-diagram-link]");
+      if (!lnk) return;
+      var h = String(lnk.getAttribute("data-diagram-hash") || "");
+      var m = /focus=([^&]+)/.exec(h);
+      if (m && m[1].split(",").indexOf(forkNodeId) >= 0 && !matchedLi) {
+        matchedLi = li;
+      }
+    });
+    if (matchedLi) {
+      openStepInPanel(matchedLi, true);
+    } else {
+      var block = hostPanel.querySelector(".block-diagram");
+      if (block) spotlightDiagram(block.id, [forkNodeId]);
+    }
+  }
+
   function focusPanelByIndex(idx) {
     var allUnits = unitIds();
     if (!allUnits.length) return;
     state.focusIdx = ((idx % allUnits.length) + allUnits.length) % allUnits.length;
     var uid = allUnits[state.focusIdx];
-    document.querySelectorAll("section.panel.osmp-focused").forEach(function (el) { el.classList.remove("osmp-focused"); });
-    var target = document.querySelector('section.panel[data-unit-id="' + uid + '"]');
+    document.querySelectorAll("section.panel.osmp-focused, tr.osmp-tradeoff-row.osmp-focused").forEach(function (el) { el.classList.remove("osmp-focused"); });
+    var target = document.querySelector('section.panel[data-unit-id="' + uid + '"], tr[data-unit-id="' + uid + '"]');
     if (target) {
+      if (target.matches("section.panel") && target.classList.contains("osmp-alg-folded")) {
+        activateAlgPanel(target.id);
+      }
       target.classList.add("osmp-focused");
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (target.matches("tr.osmp-tradeoff-row[data-unit-id]")) {
+        activateAdr(uid, { nodeId: target.getAttribute("data-fork-node") || "", silent: false });
+      } else if (target.matches("tr[data-fork-node]")) {
+        focusForkNodeInPanel(target.closest("section.panel"), target.getAttribute("data-fork-node"));
+      }
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }
 
-  function openNoteDialog(uid, preQuote) {
+  function nextNoteId() {
+    var maxId = 0;
+    state.notes.forEach(function (n) {
+      var m = /^FB-(\d+)$/.exec(String(n && n.id || ""));
+      if (m) maxId = Math.max(maxId, parseInt(m[1], 10) || 0);
+    });
+    return "FB-" + (maxId + 1);
+  }
+
+  function openNoteDialog(uid, preQuote, editNote) {
     var dlg = document.getElementById("osmp-note-dialog");
     if (!dlg) return;
-    dlg.setAttribute("data-unit-id", uid || (unitIds()[state.focusIdx] || ""));
+    var targetUid = (editNote && editNote.unit_id) || uid || (unitIds()[state.focusIdx] || "");
+    dlg.setAttribute("data-unit-id", targetUid);
+    if (editNote && editNote.id) {
+      dlg.setAttribute("data-editing-id", editNote.id);
+    } else {
+      dlg.removeAttribute("data-editing-id");
+    }
+    var heading = dlg.querySelector("h3");
+    if (heading) heading.textContent = editNote ? "编辑原位批注" : "添加原位批注";
     var sel = "";
     try { sel = String(window.getSelection ? window.getSelection() : "").trim(); } catch (_e) {}
-    dlg.querySelector("#osmp-note-unit-label").textContent = "单元：" + dlg.getAttribute("data-unit-id");
-    dlg.querySelector("#osmp-note-quote").value = preQuote || sel || "";
-    dlg.querySelector("#osmp-note-body").value = "";
+    dlg.querySelector("#osmp-note-unit-label").textContent = "单元：" + targetUid;
+    dlg.querySelector("#osmp-note-quote").value = editNote ? String(editNote.quote || "") : (preQuote || sel || "");
+    dlg.querySelector("#osmp-note-body").value = editNote ? String(editNote.body || "") : "";
     if (dlg.showModal) dlg.showModal();
   }
 
@@ -2585,6 +3709,110 @@ _DOCK_JS = r"""
   document.addEventListener("click", function (ev) {
     var t = ev.target;
     if (!t) return;
+    var expandBtn = t.closest && t.closest("[data-expand-inspector]");
+    if (expandBtn) {
+      var expandPid = expandBtn.getAttribute("data-expand-inspector") || "";
+      var activeRow = expandPid === "panel-tradeoffs-impact"
+        ? document.querySelector("#panel-tradeoffs-impact tr.osmp-tradeoff-row.is-adr-active[data-unit-id]")
+        : null;
+      updatePanelInspector(
+        expandPid,
+        activeRow ? { adrUid: activeRow.getAttribute("data-unit-id") || "", silent: false } : { silent: false }
+      );
+      return;
+    }
+    var closeBtn = t.closest && t.closest("[data-close-inspector]");
+    if (closeBtn) {
+      var closePid = closeBtn.getAttribute("data-close-inspector") || "";
+      var closeSec = closePid ? document.getElementById(closePid) : null;
+      if (closeSec) {
+        closeSec.querySelectorAll("ol.osmp-progressive-steps > li.is-step-open").forEach(function (item) {
+          item.classList.remove("is-step-open");
+        });
+      }
+      renderInspectorCollapsedPrompt(closePid);
+      return;
+    }
+    var drillBtn = t.closest && t.closest("[data-drill-appendix]");
+    if (drillBtn) {
+      drillToAppendix(drillBtn.getAttribute("data-drill-appendix") || "");
+      return;
+    }
+    var algTab = t.closest && t.closest("[data-alg-target]");
+    if (algTab) {
+      var targetPid = algTab.getAttribute("data-alg-target") || "";
+      activateAlgPanel(targetPid);
+      var targetSec = document.getElementById(targetPid);
+      if (targetSec && targetSec.scrollIntoView) targetSec.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    var foldedHeader = t.closest && t.closest("section.panel.osmp-alg-folded > header");
+    if (foldedHeader && !(t.closest && t.closest(".osmp-unit-dock, button, input, label"))) {
+      var foldedSec = foldedHeader.closest("section.panel");
+      if (foldedSec && foldedSec.id) activateAlgPanel(foldedSec.id);
+      return;
+    }
+    var stepLi = t.closest && t.closest("ol.osmp-progressive-steps > li");
+    if (stepLi) {
+      if (t.closest && t.closest("a.diagram-link")) ev.preventDefault();
+      var stepHost = stepLi.closest("section.panel");
+      var stepDrawer = stepHost && stepHost.id
+        ? document.querySelector('.osmp-inspector-drawer[data-inspector-for="' + stepHost.id + '"]')
+        : null;
+      if (stepLi.classList.contains("is-step-open") && stepDrawer && !stepDrawer.classList.contains("is-collapsed")) {
+        stepLi.classList.remove("is-step-open");
+        renderInspectorCollapsedPrompt(stepHost.id);
+        return;
+      }
+      openStepInPanel(stepLi, true);
+      return;
+    }
+    var svgNode = t.closest && t.closest(".block-diagram [data-node-id]");
+    if (svgNode) {
+      var hostBlock = svgNode.closest(".block-diagram");
+      var hostPanel = svgNode.closest("section.panel");
+      var clickedNid = svgNode.getAttribute("data-node-id") || "";
+      if (hostBlock && hostPanel && clickedNid) {
+        var diagId = hostBlock.id;
+        if (hostPanel.id === "panel-tradeoffs-impact") {
+          var adrSlot = hostBlock.closest(".osmp-adr-fig-slot[data-adr-fig]");
+          if (adrSlot) {
+            activateAdr(adrSlot.getAttribute("data-adr-fig") || "", { nodeId: clickedNid, silent: false });
+          } else {
+            spotlightDiagram(diagId, [clickedNid]);
+            updatePanelInspector(hostPanel.id, { nodeId: clickedNid, silent: false });
+          }
+          return;
+        }
+        var matchedLi = null;
+        hostPanel.querySelectorAll("ol.steps > li").forEach(function (li) {
+          var lnk = li.querySelector("[data-diagram-link]");
+          if (!lnk || lnk.getAttribute("data-diagram-link") !== diagId) return;
+          var h = String(lnk.getAttribute("data-diagram-hash") || "");
+          var m = /focus=([^&]+)/.exec(h);
+          if (m && m[1].split(",").indexOf(clickedNid) >= 0 && !matchedLi) {
+            matchedLi = li;
+          }
+        });
+        if (matchedLi) {
+          if (hostPanel.classList.contains("osmp-alg-folded")) activateAlgPanel(hostPanel.id);
+          openStepInPanel(matchedLi, true);
+          if (matchedLi.scrollIntoView) matchedLi.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        } else {
+          spotlightDiagram(diagId, [clickedNid]);
+        }
+        updatePanelInspector(hostPanel.id, { nodeId: clickedNid, silent: false });
+      }
+      return;
+    }
+    var trRow = t.closest && t.closest("tr.osmp-tradeoff-row[data-unit-id]");
+    if (trRow && !(t.closest && t.closest(".osmp-unit-dock, button, input, label"))) {
+      activateAdr(trRow.getAttribute("data-unit-id") || "", {
+        nodeId: trRow.getAttribute("data-fork-node") || "",
+        silent: false
+      });
+      return;
+    }
     var jump = t.closest && t.closest("[data-jump-unit]");
     if (jump) {
       var uid = jump.getAttribute("data-jump-unit");
@@ -2597,12 +3825,19 @@ _DOCK_JS = r"""
       openNoteDialog(noteBtn.getAttribute("data-note-unit"), "");
       return;
     }
-    var nodeEl = t.closest && t.closest("[data-node-id]");
-    if (nodeEl) {
-      var sec = nodeEl.closest("section.panel[data-unit-id]");
-      if (sec) {
-        openNoteDialog(sec.getAttribute("data-unit-id"), "node:" + nodeEl.getAttribute("data-node-id"));
-      }
+    var editBtn = t.closest && t.closest("[data-edit-note]");
+    if (editBtn) {
+      var editId = editBtn.getAttribute("data-edit-note");
+      var foundNote = state.notes.filter(function (n) { return n && n.id === editId; })[0];
+      if (foundNote) openNoteDialog(foundNote.unit_id, foundNote.quote || "", foundNote);
+      return;
+    }
+    var delBtn = t.closest && t.closest("[data-del-note]");
+    if (delBtn) {
+      var delId = delBtn.getAttribute("data-del-note");
+      state.notes = state.notes.filter(function (n) { return !n || n.id !== delId; });
+      saveState();
+      updateUI();
       return;
     }
     if (t.id === "osmp-primary-cta") { handlePrimaryAction(); return; }
@@ -2622,14 +3857,26 @@ _DOCK_JS = r"""
       if (!body) return;
       var unit = dlg.getAttribute("data-unit-id") || (unitIds()[0] || "");
       var quote = String(dlg.querySelector("#osmp-note-quote").value || "").trim();
-      var secEl = document.querySelector('section.panel[data-unit-id="' + unit + '"]');
-      state.notes.push({
-        id: "FB-" + (state.notes.length + 1),
-        unit_id: unit,
-        panel_id: secEl ? secEl.id : "",
-        quote: quote,
-        body: body
-      });
+      var editingId = dlg.getAttribute("data-editing-id") || "";
+      if (editingId) {
+        state.notes.forEach(function (n) {
+          if (n && n.id === editingId) {
+            n.quote = quote;
+            n.body = body;
+          }
+        });
+        dlg.removeAttribute("data-editing-id");
+      } else {
+        var unitEl = document.querySelector('section.panel[data-unit-id="' + unit + '"], tr[data-unit-id="' + unit + '"]');
+        var hostPanel = unitEl ? (unitEl.matches("section.panel") ? unitEl : unitEl.closest("section.panel")) : null;
+        state.notes.push({
+          id: nextNoteId(),
+          unit_id: unit,
+          panel_id: hostPanel ? hostPanel.id : "",
+          quote: quote,
+          body: body
+        });
+      }
       saveState();
       if (dlg.close) dlg.close();
       updateUI();
@@ -2637,7 +3884,10 @@ _DOCK_JS = r"""
     }
     if (t.id === "osmp-note-cancel") {
       var dlg2 = document.getElementById("osmp-note-dialog");
-      if (dlg2 && dlg2.close) dlg2.close();
+      if (dlg2) {
+        dlg2.removeAttribute("data-editing-id");
+        if (dlg2.close) dlg2.close();
+      }
       return;
     }
     if (t.id === "osmp-toggle-offline") {
@@ -2698,6 +3948,14 @@ _DOCK_JS = r"""
   if (DOCK.feedback_cmd_prefix && LIVE && !LIVE.feedbackUrl) {
     LIVE.feedbackUrl = "/api/feedback";
   }
+  document.querySelectorAll(".osmp-inspector-drawer[data-inspector-for]").forEach(function (el) {
+    var pid = el.getAttribute("data-inspector-for") || "";
+    if (pid) renderInspectorCollapsedPrompt(pid);
+  });
+  var firstAdrSlot = document.querySelector("#panel-tradeoffs-impact .osmp-adr-fig-slot[data-adr-fig]");
+  if (firstAdrSlot) {
+    activateAdr(firstAdrSlot.getAttribute("data-adr-fig") || "", { silent: true, keepCollapsed: true });
+  }
   updateUI();
   pollLiveStatus();
 })();
@@ -2729,24 +3987,483 @@ def _render_stage_b_controls_html(ce: dict) -> str:
     )
 
 
-def _render_unit_details_html(unit: dict) -> str:
-    cps = unit.get("checkpoints") or []
-    items_html = []
-    for cp in cps:
-        if not isinstance(cp, dict):
+def _build_tradeoffs_rows(norm: dict, brief: dict, units: list[dict]) -> list[dict]:
+    rows: list[dict] = []
+    seen_uids: set[str] = set()
+    for idx, item in enumerate(brief.get("tradeoffs") or []):
+        if not isinstance(item, dict):
             continue
-        leaves = ", ".join(str(x) for x in (cp.get("leaves") or [])) or "-"
-        items_html.append(
-            f"<li><strong>{_esc_disp(cp.get('title', cp.get('id', '')))}</strong>："
-            f"{_esc_disp(cp.get('detail', ''))} <span>（叶：{_esc(leaves)}）</span></li>"
+        adr_id = str(item.get("adr_id") or f"ADR-{idx + 1}")
+        uid = str(item.get("unit_id") or f"unit:adr:{adr_id}")
+        rows.append({
+            "adr_id": adr_id,
+            "unit_id": uid,
+            "high_risk": bool(item.get("high_risk")),
+            "topic": str(item.get("topic") or adr_id),
+            "chosen": str(item.get("chosen") or "-"),
+            "rejected": str(item.get("rejected") or "-"),
+            "impact": str(item.get("impact") or "-"),
+        })
+        seen_uids.add(uid)
+
+    adrs_by_id = {
+        str(a.get("id") or ""): a
+        for a in (norm.get("adrs") or [])
+        if isinstance(a, dict) and str(a.get("id") or "")
+    }
+    for u in units:
+        if u["kind"] != "adr" or u["unit_id"] in seen_uids:
+            continue
+        adr_id = u["unit_id"].split(":", 2)[-1]
+        adr = adrs_by_id.get(adr_id) or {}
+        rej_parts = []
+        for alt in adr.get("rejected_alternatives") or []:
+            if not isinstance(alt, dict):
+                continue
+            opt = str(alt.get("option") or alt.get("name") or "").strip()
+            rsn = str(alt.get("reason") or alt.get("why_rejected") or "").strip()
+            if opt and rsn:
+                rej_parts.append(f"{opt}（{rsn}）")
+            elif opt or rsn:
+                rej_parts.append(opt or rsn)
+        rows.append({
+            "adr_id": adr_id,
+            "unit_id": u["unit_id"],
+            "high_risk": bool(adr.get("high_risk")),
+            "topic": str(adr.get("title") or u.get("title") or adr_id),
+            "chosen": str(adr.get("decision") or "-"),
+            "rejected": "；".join(rej_parts) or "未声明否定备选",
+            "impact": str(adr.get("tradeoff") or u.get("impact_hint") or "-"),
+        })
+        seen_uids.add(u["unit_id"])
+    return rows
+
+
+def _render_tradeoffs_panel_body(
+    rows: list[dict],
+    expected_unit_ids: set[str],
+    fork_map: dict[str, str] | None = None,
+    first_adr_uid: str = "",
+) -> str:
+    body_rows: list[str] = []
+    bound_uids: set[str] = set()
+    fmap = fork_map or {}
+    ordered_rows = sorted(
+        [r for r in rows if isinstance(r, dict)],
+        key=lambda item: (0 if item.get("high_risk") else 1),
+    )
+    active_uid = first_adr_uid or (str(ordered_rows[0].get("unit_id") or "") if ordered_rows else "")
+    for idx, row in enumerate(ordered_rows):
+        uid = str(row.get("unit_id") or "")
+        is_review_unit = bool(uid and uid in expected_unit_ids and uid not in bound_uids)
+        if is_review_unit:
+            bound_uids.add(uid)
+        safe_id = plan_ir.safe_archify_id(uid or row.get("adr_id") or "tradeoff")
+        is_active = bool(uid and uid == active_uid) or (not active_uid and idx == 0)
+        row_cls = "osmp-tradeoff-row is-adr-active" if is_active else "osmp-tradeoff-row"
+        tr_attr = f' data-unit-id="{_esc(uid)}"' if is_review_unit else ""
+        fork_nid = fmap.get(uid, "")
+        if fork_nid:
+            tr_attr += f' data-fork-node="{_esc(fork_nid)}"'
+        risk_badge = '<span class="op-remove">高风险</span> ' if row.get("high_risk") else ""
+        raw_topic = plan_ir.strip_coding_noise(_sanitize_display_text(row.get("topic") or row.get("adr_id") or "-"))
+        topic = _esc_disp(raw_topic.strip() or str(row.get("adr_id") or "-"))
+        ind_text = "正在检视 ▾" if is_active else "查看分叉图 ▸"
+        if is_review_unit:
+            euid = _esc(uid)
+            action_cell = (
+                f'<div class="osmp-unit-dock">'
+                f'<label class="osmp-unit-toggle"><input type="checkbox" data-unit-id="{euid}"><span>已确认</span></label>'
+                f'<button type="button" class="osmp-note-btn" data-note-unit="{euid}">[C 批注]</button>'
+                f'</div>'
+                f'<div class="osmp-unit-notes" data-notes-for="{euid}"></div>'
+            )
+        else:
+            action_cell = '<span>参考项</span>'
+        body_rows.append(
+            f'<tr id="row-{safe_id}" class="{row_cls}"{tr_attr}>'
+            f'<td>{risk_badge}{topic}</td>'
+            f'<td><span class="osmp-adr-indicator">{ind_text}</span></td>'
+            f'<td>{action_cell}</td>'
+            f'</tr>'
         )
-    if not items_html:
-        return ""
+    if not body_rows:
+        body_rows.append(
+            '<tr class="osmp-tradeoff-row"><td colspan="3">当前计划未声明额外方案取舍项。</td></tr>'
+        )
     return (
-        f'<details class="osmp-unit-details">'
-        f'<summary>原始检查点明细（{len(items_html)} 项，支持 Cmd+F 搜索）</summary>'
-        f'<ul>{"".join(items_html)}</ul>'
-        f'</details>'
+        '<div class="osmp-tradeoffs-strip">'
+        '<div class="table-scroll">'
+        '<table class="osmp-tradeoffs-table">'
+        '<thead><tr>'
+        '<th>决策议题</th><th>分叉图切换</th><th>拍板确认</th>'
+        '</tr></thead>'
+        f'<tbody>{"".join(body_rows)}</tbody>'
+        '</table>'
+        '</div>'
+        '</div>'
+    )
+
+
+def _render_wo_inline_svg(orders: list) -> str:
+    if not orders:
+        return ""
+    by_wave: dict[int, list[dict]] = {}
+    for wo in orders:
+        by_wave.setdefault(int(wo.get("wave") or 1), []).append(wo)
+    waves = sorted(by_wave)
+    max_cols = max(len(by_wave[w]) for w in waves)
+    box_w, box_h, gap_x, gap_y = 176, 46, 20, 26
+    pad_l, pad_t = 82, 18
+    svg_w = pad_l + max_cols * box_w + max(0, max_cols - 1) * gap_x + 24
+    svg_h = pad_t + len(waves) * box_h + max(0, len(waves) - 1) * gap_y + 18
+
+    coords: dict[str, tuple[float, float]] = {}
+    rects: list[str] = []
+    labels: list[str] = []
+    for r_idx, w in enumerate(waves):
+        y = pad_t + r_idx * (box_h + gap_y)
+        labels.append(
+            f'<text x="12" y="{y + box_h / 2 + 4:.1f}" font-size="11" font-weight="700" fill="#334155">Wave {w}</text>'
+        )
+        for c_idx, wo in enumerate(by_wave[w]):
+            x = pad_l + c_idx * (box_w + gap_x)
+            wo_id = str(wo.get("wo_id") or f"WO-{w}-{c_idx + 1}")
+            coords[wo_id] = (x + box_w / 2, y + box_h / 2)
+            st = str(wo.get("status") or "pending")
+            fill = "#dcfce7" if st == "done" else ("#fae8ff" if st == "partial" else "#eff6ff")
+            stroke = "#16a34a" if st == "done" else ("#a21caf" if st == "partial" else "#2563eb")
+            short_lbl = _esc(_short_wo_label(wo_id))
+            sub_lbl = _esc(f"{st} / w={wo.get('weight', 1)}")
+            rects.append(
+                f'<rect x="{x}" y="{y}" width="{box_w}" height="{box_h}" rx="7" fill="{fill}" stroke="{stroke}" stroke-width="1.2"/>'
+                f'<text x="{x + 10}" y="{y + 19}" font-size="11" font-weight="600" fill="#0f172a">{short_lbl}</text>'
+                f'<text x="{x + 10}" y="{y + 35}" font-size="10" fill="#475569">{sub_lbl}</text>'
+            )
+
+    lines_svg: list[str] = []
+    for wo in orders:
+        dst = str(wo.get("wo_id") or "")
+        if dst not in coords:
+            continue
+        dx, dy = coords[dst]
+        for dep in wo.get("depends_on_wos") or []:
+            src = str(dep)
+            if src not in coords or src == dst:
+                continue
+            sx, sy = coords[src]
+            lines_svg.append(
+                f'<line x1="{sx:.1f}" y1="{sy + box_h / 2:.1f}" x2="{dx:.1f}" y2="{dy - box_h / 2:.1f}" '
+                f'stroke="#64748b" stroke-width="1.2" marker-end="url(#osmp-wo-arrow)"/>'
+            )
+
+    return (
+        f'<div class="table-scroll" style="margin-bottom:10px;">'
+        f'<svg viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" role="img" aria-label="波次工单拓扑">'
+        f'<defs><marker id="osmp-wo-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+        f'<path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/></marker></defs>'
+        f'{"".join(lines_svg)}{"".join(rects)}{"".join(labels)}'
+        f'</svg></div>'
+    )
+
+
+def _render_contract_appendix_html(
+    norm: dict,
+    proj: dict,
+    units: list[dict],
+    orders: list,
+    git_diff: dict,
+) -> str:
+    """渲染页尾默认折叠（无 open 属性）的底层契约、波次工单与全量 Git Diff 附录。"""
+    parts: list[str] = []
+
+    # 1. 完整变更意图原文与审阅单元原始检查点及承载叶映射
+    raw_symptom = _extract_raw_symptom(norm) or str(norm.get("why") or "")
+    unit_rows: list[str] = []
+    for u in units:
+        cps = u.get("checkpoints") or []
+        cp_list: list[str] = []
+        for cp in cps:
+            if not isinstance(cp, dict):
+                continue
+            leaves_txt = ", ".join(str(x) for x in (cp.get("leaves") or [])) or "-"
+            cp_list.append(
+                f"<li><strong>{_esc_disp(cp.get('title', cp.get('id', '')))}</strong>："
+                f"{_esc_disp(cp.get('detail', ''))} <span>（叶：{_esc_disp(leaves_txt)}）</span></li>"
+            )
+        u_leaves = ", ".join(str(x) for x in (u.get("leaves") or [])) or "-"
+        cp_html = f"<ul>{''.join(cp_list)}</ul>" if cp_list else "-"
+        adr_row_id = ""
+        if u.get("kind") == "adr":
+            raw_aid = str(u.get("unit_id") or "").split(":", 2)[-1]
+            if raw_aid:
+                adr_row_id = f' id="appendix-adr-{_esc(plan_ir.safe_archify_id(raw_aid))}"'
+        unit_rows.append(
+            f"<tr{adr_row_id}>"
+            f"<td><code>{_esc_disp(u.get('unit_id', ''))}</code></td>"
+            f"<td>{_esc_disp(u.get('title', ''))}</td>"
+            f"<td>{_esc_disp(u_leaves)}</td>"
+            f"<td>{cp_html}</td>"
+            f"</tr>"
+        )
+    parts.append(
+        '<section class="osmp-appendix-section">'
+        '<h3>1. 完整变更意图原文与审阅单元检查点映射</h3>'
+        f'<p>{_esc_disp(raw_symptom or "-")}</p>'
+        '<div class="table-scroll"><table class="osmp-appendix-table">'
+        '<thead><tr><th>单元标识</th><th>标题</th><th>承载叶</th><th>原始检查点</th></tr></thead>'
+        f'<tbody>{"".join(unit_rows)}</tbody></table></div>'
+        '</section>'
+    )
+
+    # 2. 架构全量模块、零截断端口签名、契约边与未声明隐式信道
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    mod_rows: list[str] = []
+    for mod in arch.get("modules") or []:
+        if not isinstance(mod, dict):
+            continue
+        mid = str(mod.get("id") or "")
+        mop = str(mod.get("op") or "keep")
+        op_cls, badge = _OP_BADGE_META.get(mop, ("op-keep", mop.upper()))
+        port_items: list[str] = []
+        for port in mod.get("ports") or []:
+            if not isinstance(port, dict):
+                continue
+            p_op = str(port.get("op") or "keep")
+            p_cls, p_badge = _OP_BADGE_META.get(p_op, ("op-keep", p_op.upper()))
+            brk = ' <span class="op-remove">BREAKING</span>' if port.get("breaking") else ""
+            syms = ", ".join(str(s) for s in (port.get("symbols") or []) if s) or "-"
+            sig = _esc_disp(port.get("signature") or "-")
+            port_items.append(
+                f'<li><span class="{p_cls}">{_esc(p_badge)}</span> '
+                f'<strong>{_esc_disp(port.get("name", ""))}</strong>{brk} '
+                f'| 符号: <code>{_esc_disp(syms)}</code> '
+                f'| 签名: <code>{sig}</code></li>'
+            )
+        ports_html = f"<ul>{''.join(port_items)}</ul>" if port_items else "-"
+        mod_row_id = f' id="appendix-mod-{_esc(plan_ir.safe_archify_id(mid))}"' if mid else ""
+        mod_rows.append(
+            f'<tr{mod_row_id}>'
+            f'<td><span class="{op_cls}">{_esc(badge)}</span> <strong>{_esc_disp(mid)}</strong></td>'
+            f'<td><code>{_esc_disp(mod.get("path_prefix") or "-")}</code></td>'
+            f'<td>{_esc_disp(mod.get("role") or "-")}</td>'
+            f'<td>{ports_html}</td>'
+            f'</tr>'
+        )
+    edge_rows: list[str] = []
+    for edge in arch.get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        eop = str(edge.get("op") or "keep")
+        e_cls, e_badge = _OP_BADGE_META.get(eop, ("op-keep", eop.upper()))
+        e_leaves = ", ".join(str(x) for x in (edge.get("leaves") or [])) or "-"
+        edge_rows.append(
+            f'<tr>'
+            f'<td><span class="{e_cls}">{_esc(e_badge)}</span> {_esc_disp(edge.get("from", ""))} -&gt; {_esc_disp(edge.get("to", ""))}</td>'
+            f'<td>{_esc_disp(edge.get("contract") or "-")}</td>'
+            f'<td>{_esc_disp(edge.get("reason") or "-")}</td>'
+            f'<td>{_esc_disp(e_leaves)}</td>'
+            f'</tr>'
+        )
+    imp_html = ""
+    implicit_edges = proj.get("implicit_edges") or []
+    if implicit_edges:
+        imp_rows: list[str] = []
+        for imp in implicit_edges:
+            if not isinstance(imp, dict):
+                continue
+            writers = ", ".join(str(s) for s in (imp.get("writer_symbols") or [])) or "-"
+            readers = ", ".join(str(s) for s in (imp.get("reader_symbols") or [])) or "-"
+            imp_rows.append(
+                f'<tr>'
+                f'<td><code>{_esc_disp(imp.get("channel", ""))}</code></td>'
+                f'<td>{_esc_disp(imp.get("kind", ""))}</td>'
+                f'<td>{_esc_disp(imp.get("from", ""))} -&gt; {_esc_disp(imp.get("to", ""))}</td>'
+                f'<td>写: <code>{_esc_disp(writers)}</code><br/>读: <code>{_esc_disp(readers)}</code></td>'
+                f'</tr>'
+            )
+        imp_html = (
+            '<h4>Probe 未声明隐式共享状态信道</h4>'
+            '<div class="table-scroll"><table class="osmp-appendix-table">'
+            '<thead><tr><th>信道名</th><th>类型</th><th>模块流向</th><th>读写符号</th></tr></thead>'
+            f'<tbody>{"".join(imp_rows)}</tbody></table></div>'
+        )
+    parts.append(
+        '<section class="osmp-appendix-section">'
+        '<h3>2. 架构全量模块、零截断端口签名、契约边与隐式信道</h3>'
+        '<div class="table-scroll"><table class="osmp-appendix-table">'
+        '<thead><tr><th>模块</th><th>路径前缀</th><th>职责</th><th>端口签名与符号</th></tr></thead>'
+        f'<tbody>{"".join(mod_rows)}</tbody></table></div>'
+        '<div class="table-scroll"><table class="osmp-appendix-table">'
+        '<thead><tr><th>契约边</th><th>契约</th><th>说明</th><th>承载叶</th></tr></thead>'
+        f'<tbody>{"".join(edge_rows)}</tbody></table></div>'
+        f'{imp_html}'
+        '</section>'
+    )
+
+    # 3. 状态主权完整表
+    st_rows: list[str] = []
+    for st in arch.get("state_ownership") or []:
+        if not isinstance(st, dict):
+            continue
+        sop = str(st.get("op") or "keep")
+        s_cls, s_badge = _OP_BADGE_META.get(sop, ("op-keep", sop.upper()))
+        kind = str(st.get("kind") or "authority")
+        st_rows.append(
+            f'<tr>'
+            f'<td><span class="{s_cls}">{_esc(s_badge)}</span> <strong>{_esc_disp(st.get("id", ""))}</strong></td>'
+            f'<td><code>{_esc_disp(kind)}</code></td>'
+            f'<td>{_esc_disp(st.get("owner_module") or "-")}</td>'
+            f'<td><code>{_esc_disp(st.get("carrier") or "-")}</code></td>'
+            f'<td>派生自: {_esc_disp(st.get("derived_from") or "-")}<br/>'
+            f'失效条件: {_esc_disp(st.get("invalidated_by") or "-")}<br/>'
+            f'重建方式: {_esc_disp(st.get("rebuilt_by") or "-")}</td>'
+            f'</tr>'
+        )
+    parts.append(
+        '<section class="osmp-appendix-section">'
+        '<h3>3. 状态主权完整表</h3>'
+        '<div class="table-scroll"><table class="osmp-appendix-table">'
+        '<thead><tr><th>状态标识</th><th>类型</th><th>所属模块</th><th>载体</th><th>派生与重建契约</th></tr></thead>'
+        f'<tbody>{"".join(st_rows) or "<tr><td colspan=5>未声明状态主权项。</td></tr>"}</tbody></table></div>'
+        '</section>'
+    )
+
+    # 4. 核心逻辑分叉前后对照表与状态机异常后置三态矩阵
+    core_logic = norm.get("core_logic") if isinstance(norm.get("core_logic"), dict) else {}
+    seq_html_parts: list[str] = []
+    for seq in core_logic.get("sequences") or []:
+        if not isinstance(seq, dict):
+            continue
+        fork = seq.get("fork") if isinstance(seq.get("fork"), dict) else {}
+        before_actions = "；".join(
+            str(it.get("action") or "")
+            for it in (fork.get("branch_before") or [])
+            if isinstance(it, dict) and str(it.get("action") or "").strip()
+        ) or "-"
+        after_actions = "；".join(
+            str(it.get("action") or "")
+            for it in (fork.get("branch_after") or [])
+            if isinstance(it, dict) and str(it.get("action") or "").strip()
+        ) or "-"
+        seq_anchor = f'appendix-logic-{_esc(plan_ir.safe_archify_id(str(seq.get("id") or "")))}'
+        seq_html_parts.append(
+            f'<div id="{seq_anchor}" class="osmp-appendix-block">'
+            f'<h4>时序分叉 {_esc_disp(seq.get("id", ""))}：{_esc_disp(seq.get("title", ""))}</h4>'
+            '<div class="table-scroll"><table class="osmp-appendix-table">'
+            '<thead><tr><th>维度</th><th>Before（旧路径）</th><th>After（新路径）</th></tr></thead>'
+            '<tbody>'
+            f'<tr><td>分叉点 / 等价性</td><td>{_esc_disp(fork.get("divergence_point") or "-")}</td><td>{_esc_disp(fork.get("equivalence") or "behavioral_change")}</td></tr>'
+            f'<tr><td>守卫条件</td><td>{_esc_disp(fork.get("guard_before") or "-")}</td><td>{_esc_disp(fork.get("guard_after") or "-")}</td></tr>'
+            f'<tr><td>分支动作</td><td>{_esc_disp(before_actions)}</td><td>{_esc_disp(after_actions)}</td></tr>'
+            '</tbody></table></div>'
+            '</div>'
+        )
+    sm_html_parts: list[str] = []
+    for sm in core_logic.get("state_machines") or []:
+        if not isinstance(sm, dict):
+            continue
+        invs = [str(inv).strip() for inv in (sm.get("invariants") or []) if str(inv).strip()]
+        inv_html = (
+            f'<ul>{"".join(f"<li>不变量：{_esc_disp(inv)}</li>" for inv in invs)}</ul>'
+            if invs
+            else ""
+        )
+        tr_rows: list[str] = []
+        for t_idx, tr in enumerate(sm.get("transitions") or []):
+            if not isinstance(tr, dict):
+                continue
+            tid = str(tr.get("id") or f"T-{t_idx + 1}")
+            top = str(tr.get("op") or "keep")
+            t_cls, t_badge = _OP_BADGE_META.get(top, ("op-keep", top.upper()))
+            fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
+            tr_rows.append(
+                f'<tr>'
+                f'<td><span class="{t_cls}">{_esc(t_badge)}</span> <strong>{_esc_disp(tid)}</strong><br/>'
+                f'{_esc_disp(tr.get("from_state", ""))} -&gt; {_esc_disp(tr.get("to_state", ""))}</td>'
+                f'<td>事件: {_esc_disp(tr.get("event") or "-")}<br/>守卫: {_esc_disp(tr.get("guard") or "-")}<br/>动作: {_esc_disp(tr.get("action") or "-")}</td>'
+                f'<td>'
+                f'<div><span class="osmp-pill">DISK</span>{_esc_disp(fp.get("disk") or "-")}</div>'
+                f'<div><span class="osmp-pill">MEM</span>{_esc_disp(fp.get("memory") or "-")}</div>'
+                f'<div><span class="osmp-pill">RETRY</span>{_esc_disp(fp.get("retry") or "-")}</div>'
+                f'</td>'
+                f'</tr>'
+            )
+        sm_anchor = f'appendix-logic-{_esc(plan_ir.safe_archify_id(str(sm.get("id") or "")))}'
+        sm_html_parts.append(
+            f'<div id="{sm_anchor}" class="osmp-appendix-block">'
+            f'<h4>状态机 {_esc_disp(sm.get("id", ""))}：{_esc_disp(sm.get("title", ""))}</h4>'
+            f'{inv_html}'
+            '<div class="table-scroll"><table class="osmp-appendix-table">'
+            '<thead><tr><th>转移</th><th>事件 / 守卫 / 动作</th><th>异常恢复后置三态</th></tr></thead>'
+            f'<tbody>{"".join(tr_rows) or "<tr><td colspan=3>未声明状态转移。</td></tr>"}</tbody></table></div>'
+            '</div>'
+        )
+    parts.append(
+        '<section class="osmp-appendix-section">'
+        '<h3>4. 核心逻辑分叉对照与状态机异常后置三态矩阵</h3>'
+        f'{"".join(seq_html_parts)}{"".join(sm_html_parts)}'
+        '</section>'
+    )
+
+    # 5. 并发波次工单泳道
+    wo_rows: list[str] = []
+    for wo in orders:
+        leaves_txt = ", ".join(str(x) for x in (wo.get("leaves") or [])) or "-"
+        touches_txt = ", ".join(str(x) for x in (wo.get("touches") or [])) or "-"
+        shared_txt = ", ".join(str(x) for x in (wo.get("shared_touches") or []))
+        shared_cell = f"<br/>共享写面: <code>{_esc_disp(shared_txt)}</code>" if shared_txt else ""
+        wo_rows.append(
+            f'<tr>'
+            f'<td><strong>{_esc_disp(wo.get("wo_id", ""))}</strong></td>'
+            f'<td>Wave {_esc_disp(wo.get("wave", 1))}</td>'
+            f'<td>{_esc_disp(wo.get("status", "pending"))} / w={_esc_disp(wo.get("weight", 1))} / {_esc_disp(wo.get("batch_reason", "atomic"))}</td>'
+            f'<td><code>{_esc_disp(leaves_txt)}</code></td>'
+            f'<td><code>{_esc_disp(touches_txt)}</code>{shared_cell}</td>'
+            f'</tr>'
+        )
+    parts.append(
+        '<section id="work-orders-dag" class="osmp-appendix-section">'
+        f'<h3>5. 并发波次工单泳道（{len(orders)} 单）</h3>'
+        f'{_render_wo_inline_svg(orders)}'
+        '<div class="table-scroll"><table class="osmp-appendix-table">'
+        '<thead><tr><th>工单</th><th>波次</th><th>状态 / 权重 / 原因</th><th>叶号</th><th>写面</th></tr></thead>'
+        f'<tbody>{"".join(wo_rows) or "<tr><td colspan=5>当前计划无可执行工单。</td></tr>"}</tbody></table></div>'
+        '</section>'
+    )
+
+    # 6. 全量真实 Git Diff 代码切片（100% 零截断）
+    diff_blocks_html: list[str] = []
+    if git_diff.get("available") and git_diff.get("files"):
+        for finfo in git_diff["files"]:
+            lines_out: list[str] = []
+            for hunk in finfo.get("hunks") or []:
+                lines_out.append(str(hunk.get("header") or ""))
+                for ln in hunk.get("lines") or []:
+                    prefix = {"add": "+", "del": "-", "ctx": " "}.get(ln.get("type"), "")
+                    lines_out.append(f"{prefix}{ln.get('text', '')}")
+            full_text = "\n".join(lines_out) or "(empty diff)"
+            title_base = f"{finfo.get('status', 'modified')} {finfo.get('path', '')} (+{finfo.get('additions', 0)}/-{finfo.get('deletions', 0)})"
+            diff_blocks_html.append(
+                f'<div class="osmp-diff-file">'
+                f'<div class="osmp-diff-header">{_esc_disp(title_base)}</div>'
+                f'<pre class="osmp-diff-pre"><code>{_esc_disp(full_text)}</code></pre>'
+                f'</div>'
+            )
+    else:
+        diff_blocks_html.append("<p>当前工作树相对基线无代码差异，或不在 Git 仓库中。</p>")
+    parts.append(
+        '<section id="git-diff-reference" class="osmp-appendix-section">'
+        f'<h3>6. 真实 Git Diff 备查（+{_esc_disp(git_diff.get("total_additions", 0))}/-{_esc_disp(git_diff.get("total_deletions", 0))}）</h3>'
+        f'{"".join(diff_blocks_html)}'
+        '</section>'
+    )
+
+    return (
+        '<details id="osmp-contract-appendix" class="osmp-contract-appendix">'
+        '<summary>底层实现契约、波次工单与代码变更附录（默认折叠，支持展开或搜索检视）</summary>'
+        f'{"".join(parts)}'
+        '</details>'
     )
 
 
@@ -2764,31 +4481,533 @@ def _find_matching_section_end(doc: str, section_start: int) -> int:
     return -1
 
 
+def _find_panel_body_span(doc: str, section_start: int, section_end: int) -> tuple[int, int] | None:
+    open_re = re.compile(r'<div\b[^>]*\bclass="[^"]*\bpanel-body\b[^"]*"[^>]*>', re.IGNORECASE)
+    m = open_re.search(doc, section_start, section_end)
+    if not m:
+        return None
+    div_re = re.compile(r"<(/?)div\b[^>]*>", re.IGNORECASE)
+    depth = 1
+    for dm in div_re.finditer(doc, m.end(), section_end):
+        if dm.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                return m.start(), dm.end()
+        else:
+            depth += 1
+    return None
+
+
+def _append_html_class(open_tag: str, cls_name: str) -> str:
+    cls_m = re.search(r'\bclass="([^"]*)"', open_tag)
+    if cls_m:
+        existing = cls_m.group(1)
+        if cls_name in existing.split():
+            return open_tag
+        return open_tag[: cls_m.start(1)] + f"{existing} {cls_name}" + open_tag[cls_m.end(1) :]
+    return open_tag[:-1] + f' class="{cls_name}">'
+
+
+_DIV_TOKEN_RE = re.compile(r"<(/?)div\b[^>]*>", re.IGNORECASE)
+
+
+def _find_matching_div_end(doc: str, div_start: int) -> int:
+    depth = 0
+    for m in _DIV_TOKEN_RE.finditer(doc, div_start):
+        if m.group(1):
+            depth -= 1
+            if depth == 0:
+                return m.end()
+        else:
+            depth += 1
+    return -1
+
+
+def _build_alg_switcher_html(act3_meta: list[dict], active_pid: str = "") -> str:
+    if len(act3_meta) < 2:
+        return ""
+    buttons: list[str] = []
+    chosen_active = active_pid or str(act3_meta[0].get("panel_id") or "")
+    for item in act3_meta:
+        pid = str(item.get("panel_id") or "")
+        uid = str(item.get("unit_id") or "")
+        epid = _esc(pid)
+        title = _esc_disp(
+            plan_ir._compact_node_phrase(item.get("title") or "核心裁决机制", max_chars=14, is_question=False)
+            or "核心裁决机制"
+        )
+        badge = _esc(str(item.get("badge") or "[判定分叉图]"))
+        is_active = pid == chosen_active
+        cls = "osmp-alg-tab is-active" if is_active else "osmp-alg-tab"
+        aria = "true" if is_active else "false"
+        chk_html = f'<span class="osmp-alg-check" data-alg-check-for="{_esc(uid)}" hidden>✓</span>' if uid else ""
+        buttons.append(
+            f'<button type="button" role="tab" class="{cls}" aria-selected="{aria}" '
+            f'data-alg-target="{epid}">'
+            f'<span>{title}</span><span class="osmp-alg-badge">{badge}</span>{chk_html}'
+            f'</button>'
+        )
+    return f'<div class="osmp-alg-switcher" role="tablist" aria-label="核心机制切换">{"".join(buttons)}</div>'
+
+
+def _clean_inspector_text(val, fallback: str = "") -> str:
+    s = plan_ir.strip_coding_noise(_sanitize_display_text(val))
+    s = " ".join(s.split()).strip()
+    return s or fallback
+
+
+def _build_inspector_data(
+    norm: dict,
+    proj: dict,
+    brief: dict,
+    units: list[dict],
+    view_extras: dict,
+) -> dict:
+    """从唯一真源 plan.json 程序化构建第二、三、四幕结构化三栏机理穿透字典。"""
+    inspector: dict[str, dict] = {}
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    mod_by_id = {
+        str(m["id"]): m
+        for m in (arch.get("modules") or [])
+        if isinstance(m, dict) and str(m.get("id") or "").strip()
+    }
+    edges = [e for e in (arch.get("edges") or []) if isinstance(e, dict)]
+    ownerships = [s for s in (arch.get("state_ownership") or []) if isinstance(s, dict)]
+
+    # --- 第二幕：架构模块节点穿透卡 ---
+    arch_pid = str(view_extras.get("arch_pid") or "")
+    arch_node_to_mod = view_extras.get("arch_node_to_mod") or {}
+    arch_step_nodes = list(view_extras.get("arch_step_nodes") or [])
+    if arch_pid and arch_node_to_mod:
+        cards: dict[str, dict] = {}
+        by_node: dict[str, str] = {}
+        for safe_nid, raw_mid in arch_node_to_mod.items():
+            mod = mod_by_id.get(raw_mid) or {}
+            op_val = str(mod.get("op") or "keep")
+            op_label = _OP_ZH_LABELS.get(op_val, "关联参照")
+            role_txt = _clean_inspector_text(mod.get("role"), f"承担 {raw_mid} 核心职责")
+
+            owned_lines: list[str] = []
+            for st in ownerships:
+                if str(st.get("owner_module") or "") != raw_mid:
+                    continue
+                kind_zh = "派生投影" if str(st.get("kind")) == "projection" else "唯一真源"
+                st_desc = _clean_inspector_text(st.get("id"), "核心状态")
+                inv_by = _clean_inspector_text(st.get("invalidated_by"))
+                reb_by = _clean_inspector_text(st.get("rebuilt_by"))
+                extra_bits = []
+                if inv_by:
+                    extra_bits.append(f"失效：{inv_by}")
+                if reb_by:
+                    extra_bits.append(f"重建：{reb_by}")
+                suffix = f"（{'；'.join(extra_bits)}）" if extra_bits else ""
+                owned_lines.append(f"[{kind_zh}] {st_desc}{suffix}")
+            changed_ports = [
+                p for p in (mod.get("ports") or [])
+                if isinstance(p, dict) and p.get("op", "keep") != "keep"
+            ]
+            for port in changed_ports[:4]:
+                p_op_zh = _OP_ZH_LABELS.get(str(port.get("op") or "modify"), "调整")
+                p_name = _clean_inspector_text(port.get("name"), "关键接口")
+                brk = "（破坏性变更）" if port.get("breaking") else ""
+                owned_lines.append(f"接口{p_op_zh}：{p_name}{brk}")
+            if not owned_lines:
+                owned_lines.append("当前模块未新增或变更权威状态主权，主要承担既有职责边界。")
+
+            dep_lines: list[str] = []
+            for edge in edges:
+                fr = str(edge.get("from") or "")
+                to = str(edge.get("to") or "")
+                if fr != raw_mid and to != raw_mid:
+                    continue
+                peer = to if fr == raw_mid else fr
+                direction = "下游调用" if fr == raw_mid else "上游依赖"
+                reason = _clean_inspector_text(edge.get("reason") or edge.get("contract"), "既定协作契约")
+                dep_lines.append(f"{direction} {peer}：{reason}")
+            if not dep_lines:
+                dep_lines.append("当前子图内无新增跨模块显式契约边。")
+
+            card_key = f"mod:{raw_mid}"
+            cards[card_key] = {
+                "act": "act-2",
+                "badge": op_label,
+                "title": f"{raw_mid} · {_clean_inspector_text(mod.get('role'), raw_mid)[:32]}",
+                "drill_anchor": f"appendix-mod-{plan_ir.safe_archify_id(raw_mid)}",
+                "drill_label": "下钻查看底层端口契约",
+                "sections": [
+                    {"label": "变更定位", "kind": "neutral", "items": [f"操作类型：{op_label}", role_txt]},
+                    {"label": "接口与状态主权", "kind": "guard", "items": owned_lines},
+                    {"label": "上下游依赖边界", "kind": "impact", "items": dep_lines[:5]},
+                ],
+            }
+            by_node[safe_nid] = card_key
+
+        by_step = [by_node.get(nid, "") for nid in arch_step_nodes]
+        default_key = next((k for k in by_step if k), next(iter(cards.keys()), ""))
+        inspector[arch_pid] = {
+            "default_key": default_key,
+            "cards": cards,
+            "by_node": by_node,
+            "by_step": by_step,
+        }
+
+    # --- 第三幕：核心算法 / 状态机节点穿透卡 ---
+    core_logic = norm.get("core_logic") if isinstance(norm.get("core_logic"), dict) else {}
+    seq_by_id = {
+        str(s["id"]): s
+        for s in (core_logic.get("sequences") or [])
+        if isinstance(s, dict) and str(s.get("id") or "").strip()
+    }
+    sm_by_id = {
+        str(s["id"]): s
+        for s in (core_logic.get("state_machines") or [])
+        if isinstance(s, dict) and str(s.get("id") or "").strip()
+    }
+    eq_zh_map = {
+        "behavioral_change": "行为演进变更（非纯等价重构）",
+        "strict_equivalent": "严格等价重构",
+        "backward_compatible": "向后兼容演进",
+    }
+
+    for pid, meta in (view_extras.get("alg_node_meta") or {}).items():
+        alg = meta.get("alg") if isinstance(meta.get("alg"), dict) else {}
+        d_type = str(meta.get("d_type") or "workflow")
+        node_meta = meta.get("node_meta") if isinstance(meta.get("node_meta"), dict) else {}
+        dref = str(alg.get("diagram_ref") or alg.get("id") or "")
+        step_targets = list(meta.get("step_targets") or [])
+        cards = {}
+        by_node = {}
+
+        if dref in seq_by_id:
+            seq = seq_by_id[dref]
+            fork = seq.get("fork") if isinstance(seq.get("fork"), dict) else {}
+            prefix_items = [
+                _clean_inspector_text(p.get("action"))
+                for p in (seq.get("shared_prefix") or [])
+                if isinstance(p, dict) and _clean_inspector_text(p.get("action"))
+            ] or [_clean_inspector_text(alg.get("preconditions"), "接收计划输入并核验前置边界条件")]
+            branch_before = [
+                _clean_inspector_text(b.get("action")) + (f"（{_clean_inspector_text(b.get('note'))}）" if _clean_inspector_text(b.get("note")) else "")
+                for b in (fork.get("branch_before") or [])
+                if isinstance(b, dict) and _clean_inspector_text(b.get("action"))
+            ]
+            branch_after = [
+                _clean_inspector_text(b.get("action")) + (f"（{_clean_inspector_text(b.get('note'))}）" if _clean_inspector_text(b.get("note")) else "")
+                for b in (fork.get("branch_after") or [])
+                if isinstance(b, dict) and _clean_inspector_text(b.get("action"))
+            ]
+            guard_before = _clean_inspector_text(fork.get("guard_before"))
+            guard_after = _clean_inspector_text(fork.get("guard_after"))
+            compare_items: list[str] = []
+            if guard_before or branch_before:
+                compare_items.append(f"[旧路径痛点] {guard_before or '；'.join(branch_before)}")
+            if branch_before and guard_before:
+                compare_items.append(f"[旧路径动作] {'；'.join(branch_before)}")
+            if guard_after or branch_after:
+                compare_items.append(f"[新机制判据] {guard_after or '按新分层规则执行'}")
+            for ba in branch_after:
+                compare_items.append(f"[新机制动作] {ba}")
+            if not compare_items:
+                compare_items = [_clean_inspector_text(m) for m in (alg.get("core_mechanics") or []) if _clean_inspector_text(m)]
+
+            suffix_items = [
+                _clean_inspector_text(s.get("action"))
+                for s in (seq.get("shared_suffix") or [])
+                if isinstance(s, dict) and _clean_inspector_text(s.get("action"))
+            ]
+            inv_items: list[str] = []
+            merge_pt = _clean_inspector_text(fork.get("merge_point"))
+            if merge_pt:
+                inv_items.append(f"收敛目标：{merge_pt}")
+            if suffix_items:
+                inv_items.append(f"统一收口：{'；'.join(suffix_items)}")
+            alg_inv = _clean_inspector_text(alg.get("invariants"))
+            if alg_inv and alg_inv not in "；".join(inv_items):
+                inv_items.append(f"守恒不变量：{alg_inv}")
+            eq_raw = str(fork.get("equivalence") or "").strip()
+            if eq_raw:
+                inv_items.append(f"语义等价性：{eq_zh_map.get(eq_raw, _clean_inspector_text(eq_raw))}")
+            if not inv_items:
+                inv_items.append("失败时不改写既有产物，保持边界闭合与零副作用。")
+
+            drill_anchor = f"appendix-logic-{plan_ir.safe_archify_id(dref)}"
+            role_titles = {
+                "entry": ("入口前提", "输入与触发前提"),
+                "decision_gate": ("核心分叉", _clean_inspector_text(fork.get("divergence_point"), "关键分叉判据")),
+                "new_act_1": ("新主路径", _clean_inspector_text(branch_after[0] if branch_after else alg.get("title"), "新机制主动作")),
+                "new_act_2": ("协同动作", _clean_inspector_text(branch_after[1] if len(branch_after) > 1 else alg.get("title"), "协同校验动作")),
+                "invariant_goal": ("守恒收口", merge_pt or "契约守恒收口"),
+                "blocked_legacy": ("已淘汰旧路径", _clean_inspector_text(branch_before[0] if branch_before else "阻断旧路径违例")),
+            }
+            node_to_role = node_meta.get("node_to_role") or {}
+            for nid, role_key in node_to_role.items():
+                badge, n_title = role_titles.get(role_key, ("核心节点", _clean_inspector_text(alg.get("title"), "核心机制")))
+                ck = f"seq:{nid}"
+                cards[ck] = {
+                    "act": "act-3",
+                    "badge": badge,
+                    "title": n_title,
+                    "drill_anchor": drill_anchor,
+                    "drill_label": "下钻查看底层三态与分叉原表",
+                    "sections": [
+                        {"label": "输入与触发条件", "kind": "neutral", "items": prefix_items},
+                        {"label": "核心判据与分支对比", "kind": "reject" if role_key == "blocked_legacy" else "adopt", "items": compare_items},
+                        {"label": "失败兜底与守恒不变量", "kind": "impact", "items": inv_items},
+                    ],
+                }
+                by_node[nid] = ck
+        elif dref in sm_by_id:
+            sm = sm_by_id[dref]
+            all_trs = [t for t in (sm.get("transitions") or []) if isinstance(t, dict)]
+            active_trs = [t for t in all_trs if t.get("op") != "keep"] or all_trs
+            sm_invs = [_clean_inspector_text(x) for x in (sm.get("invariants") or []) if _clean_inspector_text(x)]
+            drill_anchor = f"appendix-logic-{plan_ir.safe_archify_id(dref)}"
+            node_to_raw_state = node_meta.get("node_to_raw_state") or {}
+            for nid, raw_st in node_to_raw_state.items():
+                rel_trs = [
+                    t for t in active_trs
+                    if str(t.get("from_state") or "") == raw_st or str(t.get("to_state") or "") == raw_st
+                ] or active_trs[:2]
+                in_items: list[str] = []
+                guard_items: list[str] = []
+                fb_items: list[str] = []
+                for tr in rel_trs[:3]:
+                    ev = _clean_inspector_text(tr.get("event"), "关键事件")
+                    fr_s = _clean_inspector_text(tr.get("from_state"), "")
+                    to_s = _clean_inspector_text(tr.get("to_state"), "")
+                    in_items.append(f"触发：{ev}（{fr_s} -> {to_s}）")
+                    gd = _clean_inspector_text(tr.get("guard"))
+                    ac = _clean_inspector_text(tr.get("action"))
+                    if gd:
+                        guard_items.append(f"[转移守卫] {gd}")
+                    if ac:
+                        guard_items.append(f"[执行动作] {ac}")
+                    fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
+                    if _clean_inspector_text(fp.get("disk")):
+                        fb_items.append(f"磁盘：{ _clean_inspector_text(fp.get('disk')) }")
+                    if _clean_inspector_text(fp.get("memory")):
+                        fb_items.append(f"内存：{ _clean_inspector_text(fp.get('memory')) }")
+                    if _clean_inspector_text(fp.get("retry")):
+                        fb_items.append(f"重试：{ _clean_inspector_text(fp.get('retry')) }")
+                for inv in sm_invs:
+                    fb_items.append(f"守恒不变量：{inv}")
+                ck = f"sm:{nid}"
+                st_human = plan_ir._humanize_state_label(raw_st, active_trs, limit=16) if hasattr(plan_ir, "_humanize_state_label") else raw_st
+                cards[ck] = {
+                    "act": "act-3",
+                    "badge": "状态节点" if d_type == "lifecycle" else "状态转移",
+                    "title": f"{st_human} · {_clean_inspector_text(sm.get('title'), '状态机生命周期')}",
+                    "drill_anchor": drill_anchor,
+                    "drill_label": "下钻查看底层三态与分叉原表",
+                    "sections": [
+                        {"label": "输入与触发条件", "kind": "neutral", "items": in_items or ["进入受控状态生命周期"]},
+                        {"label": "守卫条件与执行动作", "kind": "adopt", "items": guard_items or ["核验守卫后原子完成状态转移"]},
+                        {"label": "失败兜底与守恒不变量", "kind": "impact", "items": fb_items or ["异常路径零脏残留并支持幂等重试"]},
+                    ],
+                }
+                by_node[nid] = ck
+        else:
+            pre_txt = _clean_inspector_text(alg.get("preconditions"), "接收变更输入并核验前置边界条件")
+            mechs_txt = [_clean_inspector_text(m) for m in (alg.get("core_mechanics") or []) if _clean_inspector_text(m)] or ["执行核心裁决机制"]
+            inv_txt = _clean_inspector_text(alg.get("invariants"), "保持边界闭合与零副作用")
+            default_ck = f"alg:{pid}"
+            cards[default_ck] = {
+                "act": "act-3",
+                "badge": "核心算法",
+                "title": _clean_inspector_text(alg.get("title"), "核心机制"),
+                "drill_anchor": "osmp-contract-appendix",
+                "drill_label": "下钻查看底层三态与分叉原表",
+                "sections": [
+                    {"label": "输入与触发条件", "kind": "neutral", "items": [pre_txt]},
+                    {"label": "核心判据与分支动作", "kind": "adopt", "items": mechs_txt},
+                    {"label": "失败兜底与守恒不变量", "kind": "impact", "items": [inv_txt]},
+                ],
+            }
+            for nid in (node_meta.get("node_to_role") or {}).keys():
+                by_node[nid] = default_ck
+
+        by_step = [by_node.get(nid, "") for nid in step_targets]
+        default_key = next((k for k in by_step if k), next(iter(cards.keys()), ""))
+        if cards:
+            inspector[pid] = {
+                "default_key": default_key,
+                "cards": cards,
+                "by_node": by_node,
+                "by_step": by_step,
+            }
+
+    # --- 第四幕：ADR 完整零截断三栏对比卡 ---
+    tradeoffs_pid = str(view_extras.get("tradeoffs_pid") or _TRADEOFFS_PANEL_ID)
+    ordered_adr_rows = list(view_extras.get("ordered_adr_rows") or [])
+    adr_fork_meta = view_extras.get("adr_fork_meta") or {}
+    adrs_by_id = {
+        str(a.get("id") or ""): a
+        for a in (norm.get("adrs") or [])
+        if isinstance(a, dict) and str(a.get("id") or "").strip()
+    }
+    tr_cards: dict[str, dict] = {}
+    tr_by_adr: dict[str, str] = {}
+    tr_by_node: dict[str, str] = {}
+    tr_step_to_adr: list[str] = []
+    tr_adr_step_idx: dict[str, int] = {}
+    tr_adr_q_node: dict[str, str] = {}
+    for idx, row in enumerate(ordered_adr_rows):
+        adr_id = str(row.get("adr_id") or f"ADR-{idx + 1}")
+        uid = str(row.get("unit_id") or f"unit:adr:{adr_id}")
+        adr_obj = adrs_by_id.get(adr_id) or {}
+        chosen_full = _clean_inspector_text(adr_obj.get("decision") or row.get("chosen"), "采纳既定方案设计")
+        rej_items: list[str] = []
+        for alt in adr_obj.get("rejected_alternatives") or []:
+            if not isinstance(alt, dict):
+                continue
+            opt = _clean_inspector_text(alt.get("option") or alt.get("name"))
+            rsn = _clean_inspector_text(alt.get("reason") or alt.get("why_rejected"))
+            if opt and rsn:
+                rej_items.append(f"{opt} —— 短板：{rsn}")
+            elif opt or rsn:
+                rej_items.append(opt or rsn)
+        if not rej_items:
+            rej_items.append(_clean_inspector_text(row.get("rejected"), "未声明显式淘汰备选"))
+        impact_full = _clean_inspector_text(adr_obj.get("tradeoff") or row.get("impact"), "限定在既定模块与契约边界内。")
+        topic_full = _clean_inspector_text(adr_obj.get("title") or row.get("topic"), adr_id)
+        risk_lbl = "高风险决策" if (row.get("high_risk") or adr_obj.get("high_risk")) else "关键决策"
+        ck = f"adr:{adr_id}"
+        tr_cards[ck] = {
+            "act": "act-4",
+            "badge": f"{risk_lbl} · {adr_id}",
+            "title": topic_full,
+            "drill_anchor": f"appendix-adr-{plan_ir.safe_archify_id(adr_id)}",
+            "drill_label": "下钻查看关联契约明细",
+            "sections": [
+                {"label": "采纳方案设计", "kind": "adopt", "items": [chosen_full]},
+                {"label": "淘汰方案与致命短板", "kind": "reject", "items": rej_items},
+                {"label": "外部影响与权衡边界", "kind": "impact", "items": [impact_full]},
+            ],
+        }
+        tr_by_adr[uid] = ck
+        tr_step_to_adr.append(uid)
+        tr_adr_step_idx[uid] = idx
+        fmeta = adr_fork_meta.get(uid) or {}
+        for nk in ("q_id", "yes_id", "no_id", "imp_id"):
+            nid = str(fmeta.get(nk) or "")
+            if nid:
+                tr_by_node[nid] = ck
+        if fmeta.get("q_id"):
+            tr_adr_q_node[uid] = str(fmeta["q_id"])
+
+    if tr_cards:
+        first_uid = str(view_extras.get("first_adr_uid") or tr_step_to_adr[0])
+        inspector[tradeoffs_pid] = {
+            "default_key": tr_by_adr.get(first_uid, next(iter(tr_cards.keys()))),
+            "cards": tr_cards,
+            "by_adr": tr_by_adr,
+            "by_node": tr_by_node,
+            "step_to_adr": tr_step_to_adr,
+            "adr_step_idx": tr_adr_step_idx,
+            "adr_q_node": tr_adr_q_node,
+        }
+
+    return inspector
+
+
+def _extract_diagram_block_html(raw_html: str, diag_id: str) -> str:
+    m = re.search(rf'<div\b[^>]*\bid="{re.escape(diag_id)}"[^>]*>', raw_html)
+    if not m:
+        return ""
+    end = _find_matching_div_end(raw_html, m.start())
+    if end < 0:
+        return ""
+    return raw_html[m.start():end]
+
+
+def _inject_adr_fork_figures(
+    html_text: str,
+    tradeoffs_pid: str,
+    first_adr_uid: str,
+    first_adr_diag_id: str,
+    extra_adr_blocks: list[tuple[str, str]],
+) -> str:
+    """将第 1 条与第 2..N 条 ADR 独立高清岔路口大图统一包装为 .osmp-adr-fig-slot 切换槽。"""
+    if not first_adr_uid or not first_adr_diag_id:
+        return html_text
+    sec_m = re.search(rf'<section\b[^>]*\bid="{re.escape(tradeoffs_pid)}"[^>]*>', html_text)
+    if not sec_m:
+        return html_text
+    sec_end = _find_matching_section_end(html_text, sec_m.start())
+    if sec_end < 0:
+        return html_text
+    diag_m = re.search(
+        rf'<div\b[^>]*\bid="{re.escape(first_adr_diag_id)}"[^>]*>',
+        html_text[sec_m.start():sec_end],
+    )
+    if not diag_m:
+        return html_text
+    abs_start = sec_m.start() + diag_m.start()
+    abs_end = _find_matching_div_end(html_text, abs_start)
+    if abs_end < 0:
+        return html_text
+    first_block = html_text[abs_start:abs_end]
+    slots = [f'<div class="osmp-adr-fig-slot" data-adr-fig="{_esc(first_adr_uid)}">{first_block}</div>']
+    for uid, blk_html in extra_adr_blocks:
+        if blk_html:
+            slots.append(f'<div class="osmp-adr-fig-slot" data-adr-fig="{_esc(uid)}" hidden>{blk_html}</div>')
+    return html_text[:abs_start] + "".join(slots) + html_text[abs_end:]
+
+
 def _inject_panel_enhancements(
     raw_html: str,
     panel_to_unit: dict[str, str],
     panel_to_ce: dict[str, dict],
     units_by_id: dict[str, dict],
+    act_tags: dict[str, str] | None = None,
+    tradeoffs_body_html: str = "",
+    act3_meta: list[dict] | None = None,
+    inspector_panel_ids: set[str] | None = None,
 ) -> str:
-    """在 Archify 渲染的 <section id="..."> 上注入 data-unit-id、原位批准开关、检查点折叠与 Stage-B 裁决框。"""
+    """在 Archify 渲染的 <section id="..."> 上注入四幕标记、全面板单舞台切换卡、渐进导航、穿透抽屉、第四幕选择器与 Stage-B 裁决框。"""
     edits: list[tuple[int, int, str]] = []
+    act_map = act_tags or {}
+    meta_list = [m for m in (act3_meta or []) if isinstance(m, dict) and m.get("panel_id")]
+    folded_act3_pids = {str(m["panel_id"]) for m in meta_list[1:]} if len(meta_list) >= 2 else set()
+    act3_all_pids = {str(m["panel_id"]) for m in meta_list}
+    insp_pids = inspector_panel_ids or set()
+    ol_steps_re = re.compile(r'<ol\b[^>]*\bclass="[^"]*\bsteps\b[^"]*"[^>]*>', re.IGNORECASE)
+
+    ans_m = _ANSWER_SECTION_RE.search(raw_html)
+    if ans_m and "data-osmp-act=" not in ans_m.group(1):
+        edits.append((ans_m.start(1), ans_m.end(1), ans_m.group(1)[:-1] + ' data-osmp-act="act-1-background">'))
 
     for m in _PANEL_SECTION_RE.finditer(raw_html):
         open_tag = m.group(1)
         pid = m.group(2)
         uid = panel_to_unit.get(pid)
         ce = panel_to_ce.get(pid)
-        if not uid and not ce:
+        act_name = act_map.get(pid)
+        is_act2 = act_name == "act-2-architecture"
+        is_tradeoffs = act_name == "act-4-tradeoffs" or pid == _TRADEOFFS_PANEL_ID
+        is_act3 = pid in act3_all_pids or act_name == "act-3-algorithms"
+        if not uid and not ce and not act_name and not is_tradeoffs and not is_act3:
             continue
 
         sec_end = _find_matching_section_end(raw_html, m.start())
         if sec_end < 0:
             continue
 
-        if uid:
-            new_open = open_tag[:-1] + f' data-unit-id="{_esc(uid)}">'
-            edits.append((m.start(), m.end(), new_open))
+        new_open_tag = open_tag
+        if pid in folded_act3_pids:
+            new_open_tag = _append_html_class(new_open_tag, "osmp-alg-folded")
+        extra_attrs = ""
+        if act_name and "data-osmp-act=" not in new_open_tag:
+            extra_attrs += f' data-osmp-act="{_esc(act_name)}"'
+        if uid and "data-unit-id=" not in new_open_tag:
+            extra_attrs += f' data-unit-id="{_esc(uid)}"'
+        if extra_attrs:
+            new_open_tag = new_open_tag[:-1] + extra_attrs + ">"
+        if new_open_tag != open_tag:
+            edits.append((m.start(), m.end(), new_open_tag))
 
+        header_close = raw_html.find("</header>", m.end(), sec_end)
+        if uid:
             dock_ctrl = (
                 f'<div class="osmp-unit-dock">'
                 f'<label class="osmp-unit-toggle">'
@@ -2797,16 +5016,46 @@ def _inject_panel_enhancements(
                 f'<button type="button" class="osmp-note-btn" data-note-unit="{_esc(uid)}">[C 批注]</button>'
                 f'</div>'
             )
-            header_close = raw_html.find("</header>", m.end(), sec_end)
             if header_close >= 0:
                 edits.append((header_close, header_close, dock_ctrl))
             else:
                 edits.append((m.end(), m.end(), dock_ctrl))
 
-            unit_obj = units_by_id.get(uid) or {}
-            details_html = _render_unit_details_html(unit_obj)
             notes_slot = f'<div class="osmp-unit-notes" data-notes-for="{_esc(uid)}"></div>'
-            edits.append((sec_end, sec_end, notes_slot + details_html))
+            edits.append((sec_end, sec_end, notes_slot))
+
+        # 每个第三幕机制面板头部都渲染同一组切换栏，原地切换如同丝滑单舞台 Tab。
+        if pid in act3_all_pids and len(meta_list) >= 2:
+            switcher_html = _build_alg_switcher_html(meta_list, active_pid=pid)
+            if header_close >= 0:
+                ins_pos = header_close + len("</header>")
+                edits.append((ins_pos, ins_pos, switcher_html))
+            else:
+                edits.append((m.end(), m.end(), switcher_html))
+
+        if is_act2 or is_act3 or is_tradeoffs:
+            ol_m = ol_steps_re.search(raw_html, m.end(), sec_end)
+            if ol_m:
+                edits.append((ol_m.start(), ol_m.end(), _append_html_class(ol_m.group(0), "osmp-progressive-steps")))
+
+        drawer_html = (
+            f'<div class="osmp-inspector-drawer is-collapsed" data-inspector-for="{_esc(pid)}">'
+            f'<button type="button" class="osmp-inspector-prompt" data-expand-inspector="{_esc(pid)}">'
+            f'点击任一图节点或左侧条目，渐进展开该处的深度判据、边界对比与底层契约下钻 ▾'
+            f'</button></div>'
+            if pid in insp_pids
+            else ""
+        )
+        if is_tradeoffs:
+            combined_tail = drawer_html + (tradeoffs_body_html or "")
+            if combined_tail:
+                body_span = _find_panel_body_span(raw_html, m.end(), sec_end)
+                ins_at = body_span[1] if body_span else sec_end
+                edits.append((ins_at, ins_at, combined_tail))
+        elif drawer_html:
+            body_span = _find_panel_body_span(raw_html, m.end(), sec_end)
+            ins_at = body_span[1] if body_span else sec_end
+            edits.append((ins_at, ins_at, drawer_html))
 
         if ce:
             controls_html = _render_stage_b_controls_html(ce)
@@ -2849,32 +5098,98 @@ def _inject_decision_dock(
     panel_to_ce: dict[str, dict],
     stage_b: dict,
     active_fb: dict | None,
+    proj: dict | None = None,
+    orders: list | None = None,
+    git_diff: dict | None = None,
+    act_tags: dict[str, str] | None = None,
+    act3_meta: list[dict] | None = None,
+    tradeoffs_fork_map: dict[str, str] | None = None,
+    inspector_data: dict | None = None,
+    first_adr_uid: str = "",
+    first_adr_diag_id: str = "",
+    tradeoffs_pid: str = "",
+    extra_adr_blocks: list[tuple[str, str]] | None = None,
 ) -> tuple[str, set[str]]:
+    norm = plan_ir.normalize_plan(plan)
+    proj_obj = proj if isinstance(proj, dict) else plan_ir.build_canonical_review_projection(norm)
+    brief = proj_obj.get("executive_brief")
+    if not isinstance(brief, dict):
+        brief = plan_ir.build_executive_brief_projection(norm)
+    orders_list = list(orders or [])
+    diff_obj = git_diff if isinstance(git_diff, dict) else {}
+
     units_by_id = {u["unit_id"]: u for u in units}
-    enhanced = _inject_panel_enhancements(raw_explainer_html, panel_to_unit, panel_to_ce, units_by_id)
-    found_unit_ids = set(_UNIT_SECTION_RE.findall(enhanced)) & set(_UNIT_CHECKBOX_RE.findall(enhanced))
+    expected_unit_ids = set(units_by_id.keys())
+    tradeoffs_rows = _build_tradeoffs_rows(norm, brief, units)
+    tradeoffs_body_html = _render_tradeoffs_panel_body(
+        tradeoffs_rows,
+        expected_unit_ids,
+        fork_map=tradeoffs_fork_map,
+        first_adr_uid=first_adr_uid,
+    )
+    insp_obj = inspector_data if isinstance(inspector_data, dict) else {}
+
+    enhanced = _inject_panel_enhancements(
+        raw_explainer_html,
+        panel_to_unit,
+        panel_to_ce,
+        units_by_id,
+        act_tags=act_tags,
+        tradeoffs_body_html=tradeoffs_body_html,
+        act3_meta=act3_meta,
+        inspector_panel_ids=set(insp_obj.keys()),
+    )
+    if first_adr_uid and first_adr_diag_id:
+        enhanced = _inject_adr_fork_figures(
+            enhanced,
+            tradeoffs_pid or _TRADEOFFS_PANEL_ID,
+            first_adr_uid,
+            first_adr_diag_id,
+            list(extra_adr_blocks or []),
+        )
+
+    appendix_html = _render_contract_appendix_html(
+        norm=norm,
+        proj=proj_obj,
+        units=units,
+        orders=orders_list,
+        git_diff=diff_obj,
+    )
+
+    # 先对主视口 HTML（剔除隐藏块）扫描真实自上而下 DOM 单元顺序，保证 dock_order == chip_order == dom_order。
+    primary_no_hidden = _HIDDEN_BLOCK_RE.sub(" ", enhanced)
+    seen_order: list[str] = []
+    for uid in _UNIT_CONTAINER_RE.findall(primary_no_hidden):
+        if uid in units_by_id and uid not in seen_order:
+            seen_order.append(uid)
+    ordered_units = [units_by_id[uid] for uid in seen_order]
+    for u in units:
+        if u["unit_id"] not in seen_order:
+            ordered_units.append(u)
+
+    found_unit_ids = set(_UNIT_CONTAINER_RE.findall(primary_no_hidden)) & set(_UNIT_CHECKBOX_RE.findall(primary_no_hidden))
 
     status_label = "STAGE-B" if (stage_b.get("present") and stage_b.get("counterexamples")) else lock_info["status"]
     ce_sha = str(truth_envelope.get("counterexamples_sha256") or "NONE")
     storage_ns = f"osmp:v3:{plan.get('change', '')}:{lock_info['current_sha256']}:{ce_sha}"
 
     counts_by_kind: dict[str, int] = {}
-    for u in units:
+    for u in ordered_units:
         k = str(u.get("kind") or "")
         counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
 
     jump_chips = "".join(
         f'<button type="button" class="osmp-jump-chip" data-jump-unit="{_esc(u["unit_id"])}" '
         f'title="{_esc_disp(u.get("title", u["unit_id"]))}">{_esc(_short_jump_label(u, counts_by_kind))}</button>'
-        for u in units
+        for u in ordered_units
     )
 
     masked_sign_cmd = cli_cmds["sign_cmd"].split("--ack ")[0] + "--ack '<勾选全部审阅焦点后解锁>'"
     sign_cmd_prefix = cli_cmds["sign_cmd"].split("--ack ")[0] + "--ack "
     is_ssr_signed = status_label == "SIGNED"
-    ssr_progress = f"已签字锁定 ({len(units)}/{len(units)})" if is_ssr_signed else f"0/{len(units)} 已确认"
+    ssr_progress = f"已签字锁定 ({len(ordered_units)}/{len(ordered_units)})" if is_ssr_signed else f"0/{len(ordered_units)} 已确认"
     ssr_cta_cls = "osmp-primary-cta is-signed" if is_ssr_signed else "osmp-primary-cta"
-    ssr_cta_label = "已签字锁定" if is_ssr_signed else f"待确认 {len(units)} 项"
+    ssr_cta_label = "已签字锁定" if is_ssr_signed else f"待确认 {len(ordered_units)} 项"
     top_bar = (
         f'<div id="osmp-decision-bar" role="region" aria-label="OSMP Decision Dock">'
         f'<span id="osmp-status-pill" class="osmp-status-pill osmp-status-{_esc(status_label)}">{_esc(status_label)}</span>'
@@ -2902,21 +5217,6 @@ def _inject_decision_dock(
         f'</details>'
     )
 
-    raw_symptom = _extract_raw_symptom(plan)
-    _, was_condensed = _condense_headline(raw_symptom, limit=84)
-    if was_condensed and raw_symptom:
-        full_why_html = (
-            f'<details id="osmp-full-why" class="osmp-full-why">'
-            f'<summary>展开完整变更意图全文（{len(raw_symptom)} 字）</summary>'
-            f'<p>{_esc_disp(raw_symptom)}</p>'
-            f'</details>'
-        )
-        ans_m = re.search(r'(<section\b[^>]*\bid="answer"[^>]*>.*?)(</section>)', enhanced, re.S)
-        if ans_m:
-            enhanced = enhanced[: ans_m.start(2)] + full_why_html + enhanced[ans_m.start(2) :]
-        else:
-            offline_tools = full_why_html + "\n" + offline_tools
-
     dock_data = {
         "change": plan.get("change", ""),
         "status": lock_info["status"],
@@ -2933,7 +5233,7 @@ def _inject_decision_dock(
         "feedback_cmd_prefix": cli_cmds["feedback_cmd_prefix"],
         "units": [
             {"unit_id": u["unit_id"], "kind": u["kind"], "title": _sanitize_display_text(u.get("title", ""))}
-            for u in units
+            for u in ordered_units
         ],
         "stage_b": {
             "present": bool(stage_b.get("present")),
@@ -2974,6 +5274,7 @@ def _inject_decision_dock(
     data_scripts = (
         f'<script type="application/json" id="osmp-truth-envelope">{_safe_json_for_script(truth_envelope)}</script>\n'
         f'<script type="application/json" id="osmp-dock-data">{_safe_json_for_script(dock_data)}</script>\n'
+        f'<script type="application/json" id="osmp-inspector-data">{_safe_json_for_script(insp_obj)}</script>\n'
         f'{delta_dialog}\n{note_dialog}\n{_DOCK_JS}'
     )
 
@@ -2992,9 +5293,9 @@ def _inject_decision_dock(
         enhanced = top_bar + "\n" + enhanced
 
     if "</main>" in enhanced:
-        enhanced = enhanced.replace("</main>", f"</main>\n{offline_tools}", 1)
+        enhanced = enhanced.replace("</main>", f"{appendix_html}\n</main>\n{offline_tools}", 1)
     else:
-        data_scripts = f"{offline_tools}\n{data_scripts}"
+        data_scripts = f"{appendix_html}\n{offline_tools}\n{data_scripts}"
 
     if "</body>" in enhanced:
         enhanced = enhanced.replace("</body>", f"\n{data_scripts}\n</body>", 1)
@@ -3060,7 +5361,7 @@ def render_html(change_dir, output_path=None) -> tuple:
     units = plan_ir.derive_review_units(plan)
     expected_unit_ids = {u["unit_id"] for u in units}
 
-    explainer_doc, panel_to_unit, panel_to_ce = _build_explainer_doc(
+    explainer_doc, panel_to_unit, panel_to_ce, act_tags, act3_meta, tradeoffs_fork_map, view_extras = _build_explainer_doc(
         plan=plan,
         proj=proj,
         lock_info=lock_info,
@@ -3070,6 +5371,10 @@ def render_html(change_dir, output_path=None) -> tuple:
         truth_envelope=truth_envelope,
         active_fb=active_fb,
     )
+    norm_for_insp = plan_ir.normalize_plan(plan)
+    brief_for_insp = proj.get("executive_brief") if isinstance(proj.get("executive_brief"), dict) else plan_ir.build_executive_brief_projection(norm_for_insp)
+    inspector_data = _build_inspector_data(norm_for_insp, proj, brief_for_insp, units, view_extras)
+    extra_adr_specs = list(view_extras.get("extra_adr_specs") or [])
     base_spec = _sanitize_arch_spec_details(proj["base_architecture_spec"], "base.architecture.html")
     head_spec = _sanitize_arch_spec_details(proj["head_architecture_spec"], "head.architecture.html")
     merged_spec = _sanitize_arch_spec_details(proj["merged_architecture_spec"], "merged.architecture.html")
@@ -3156,6 +5461,72 @@ def render_html(change_dir, output_path=None) -> tuple:
         raw_explainer_html = raw_explainer_html_path.read_text(encoding="utf-8")
         raw_delta_html = raw_delta_html_path.read_text(encoding="utf-8")
 
+        extra_adr_blocks: list[tuple[str, str]] = []
+        if extra_adr_specs:
+            adr_doc = {
+                "schema_version": 1,
+                "diagram_type": "explainer",
+                "meta": {
+                    "id": plan_ir.safe_archify_id(f"adr_forks_{norm_for_insp.get('change', 'plan')}"),
+                    "title": "ADR 岔路口分叉图集",
+                    "locale": "zh-CN",
+                    "style": "clean",
+                    "feedback_links": False,
+                },
+                "answer": {
+                    "summary": "每条决策独立的双泳道三列岔路口高清分叉图集。",
+                    "span": 12,
+                },
+                "panels": [
+                    {
+                        "id": str(item["panel_id"]),
+                        "title": str(item["title"] or item["adr_id"]),
+                        "span": 12,
+                        "blocks": [
+                            {
+                                "id": str(item["diag_id"]),
+                                "type": "diagram",
+                                "diagramType": "workflow",
+                                "spec": item["spec"],
+                            }
+                        ],
+                    }
+                    for item in extra_adr_specs
+                ],
+                "sources": [
+                    {"id": "src_plan_adr", "title": f"plan.json ({norm_for_insp.get('change', '')})", "path": "plan.json"}
+                ],
+            }
+            adr_json_path = stage / "adr_forks.explainer.json"
+            adr_html_path = stage / "raw.adr_forks.html"
+            adr_text = json.dumps(adr_doc, ensure_ascii=False, indent=2)
+            adr_json_path.write_text(adr_text, encoding="utf-8")
+            adr_ok, adr_err = _run_archify_cached(
+                cli_cmd=cli_cmd,
+                version_salt=version_salt,
+                kind="adr-forks",
+                canonical_key_text=adr_text,
+                sub_args=[
+                    "finalize",
+                    "explainer",
+                    str(adr_json_path),
+                    str(adr_html_path),
+                    "--no-update-notice",
+                    "--writing",
+                    "off",
+                    "--json",
+                ],
+                out_file=adr_html_path,
+            )
+            if not adr_ok:
+                rc = fail(lines, f"view:archify编译失败 adr_forks: {adr_err}", "view:archify编译失败")
+                return rc, lines, ""
+            raw_adr_html = adr_html_path.read_text(encoding="utf-8")
+            for item in extra_adr_specs:
+                blk = _extract_diagram_block_html(raw_adr_html, str(item["diag_id"]))
+                if blk:
+                    extra_adr_blocks.append((str(item["unit_id"]), blk))
+
         final_html, found_unit_ids = _inject_decision_dock(
             raw_explainer_html=raw_explainer_html,
             delta_html=raw_delta_html,
@@ -3168,6 +5539,17 @@ def render_html(change_dir, output_path=None) -> tuple:
             panel_to_ce=panel_to_ce,
             stage_b=stage_b,
             active_fb=active_fb,
+            proj=proj,
+            orders=orders,
+            git_diff=git_diff,
+            act_tags=act_tags,
+            act3_meta=act3_meta,
+            tradeoffs_fork_map=tradeoffs_fork_map,
+            inspector_data=inspector_data,
+            first_adr_uid=str(view_extras.get("first_adr_uid") or ""),
+            first_adr_diag_id=str(view_extras.get("first_adr_diag_id") or ""),
+            tradeoffs_pid=str(view_extras.get("tradeoffs_pid") or ""),
+            extra_adr_blocks=extra_adr_blocks,
         )
 
         if found_unit_ids != expected_unit_ids:

@@ -1,0 +1,11 @@
+--- a/scripts/logical_view.py
++++ b/scripts/logical_view.py
+@@ -4460,7 +4460,7 @@
+     )
+ 
+     return (
+-        '<details id="osmp-contract-appendix" class="osmp-contract-appendix">'
++        '<details id="osmp-contract-appendix" class="osmp-contract-appendix" open>'
+         '<summary>底层实现契约、波次工单与代码变更附录（默认折叠，支持展开或搜索检视）</summary>'
+         f'{"".join(parts)}'
+         '</details>'

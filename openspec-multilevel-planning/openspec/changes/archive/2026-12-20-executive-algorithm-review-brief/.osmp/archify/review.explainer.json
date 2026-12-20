@@ -1,0 +1,572 @@
+{
+  "schema_version": 1,
+  "diagram_type": "explainer",
+  "meta": {
+    "id": "review_executive-algorithm-review-brief",
+    "title": "OSMP 审阅控制台：executive-algorithm-review-brief",
+    "locale": "zh-CN",
+    "style": "clean",
+    "feedback_links": false
+  },
+  "answer": {
+    "summary": "将逻辑计划审阅从底层中间表示倾倒重构为高层设计与核心算法审阅台。",
+    "span": 12,
+    "reasons": [
+      "当前痛点：还是有很多字，很多的技术细节名词，全部铺开非常难审阅。",
+      "技术概要：调整 2 个核心模块，落地高层设计简报静态去噪与高层简报静态门控等 2 项核心机制。",
+      "范围与边界：规划校验层对高层设计简报强制执行字数预算、核心算法三要素及反编码噪音静态拦截，并为旧版计划提供自动去噪投影。"
+    ],
+    "scope": "高层审阅焦点：6 项 | 状态：已签字锁定"
+  },
+  "panels": [
+    {
+      "id": "panel_unit_architecture_diff_7337450ae0",
+      "title": "高层架构全景",
+      "span": 12,
+      "blocks": [
+        {
+          "id": "arch_steps",
+          "type": "steps",
+          "items": [
+            {
+              "id": "arch_step_1",
+              "text": "调整计划真源校验",
+              "detail": "该节点调整职责：计划真源校验、高层简报反编码噪音门控与核心算法机理规范化投影底座。",
+              "target": {
+                "diagram": "diag_arch_brief",
+                "node": "arch_plan_ir"
+              }
+            },
+            {
+              "id": "arch_step_2",
+              "text": "调整四幕高层与核心算法审阅台",
+              "detail": "该节点调整职责：四幕高层与核心算法审阅台、左右同屏引导画布、默认折叠契约附录及闭环批注编译器。 其余 7 个底座模块保持不变。",
+              "target": {
+                "diagram": "diag_arch_brief",
+                "node": "arch_logical_view"
+              }
+            }
+          ]
+        },
+        {
+          "id": "diag_arch_brief",
+          "type": "diagram",
+          "diagramType": "architecture",
+          "spec": {
+            "schema_version": 1,
+            "diagram_type": "architecture",
+            "meta": {
+              "title": "高层架构全景",
+              "output": "diag_arch_brief.html",
+              "feedback_links": false
+            },
+            "layout": {
+              "mode": "auto"
+            },
+            "components": [
+              {
+                "id": "arch_verdict",
+                "type": "backend",
+                "label": "统一判决出口",
+                "sublabel": "关联模块",
+                "detail": "统一判决出口与降级变异钩子"
+              },
+              {
+                "id": "arch_plan_ir",
+                "type": "backend",
+                "label": "计划真源校验",
+                "sublabel": "调整",
+                "detail": "计划真源校验、高层简报反编码噪音门控与核心算法机理规范化投影底座"
+              },
+              {
+                "id": "arch_logical_view",
+                "type": "frontend",
+                "label": "算法审阅台",
+                "sublabel": "调整",
+                "detail": "四幕高层与核心算法审阅台、左右同屏引导画布、默认折叠契约附录及闭环批注编译器"
+              }
+            ],
+            "connections": [
+              {
+                "from": "arch_plan_ir",
+                "to": "arch_verdict",
+                "label": "算法披露缺失"
+              },
+              {
+                "from": "arch_logical_view",
+                "to": "arch_plan_ir",
+                "label": "紧凑概念拓扑"
+              },
+              {
+                "from": "arch_logical_view",
+                "to": "arch_verdict",
+                "label": "输出视图编译"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "panel_unit_sequence_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION_6550cb7447",
+      "title": "高层设计简报静态去噪、四幕左右同屏并排投影与底层编码契约折叠收底分叉机制",
+      "span": 12,
+      "blocks": [
+        {
+          "id": "alg_steps_1",
+          "type": "steps",
+          "items": [
+            {
+              "id": "alg_step_1_1",
+              "text": "前提：提交计划契约",
+              "detail": "提交计划契约与高层设计简报",
+              "target": {
+                "diagram": "diag_alg_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION",
+                "node": "entry"
+              }
+            },
+            {
+              "id": "alg_step_1_2",
+              "text": "表达分层门控",
+              "detail": "围绕关键分叉点「规划期表达分层门控与网页主视口信息披露粒度」隔离新旧路径",
+              "target": {
+                "diagram": "diag_alg_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION",
+                "node": "new_act_1"
+              }
+            },
+            {
+              "id": "alg_step_1_3",
+              "text": "源头校验高层简报字数预算",
+              "detail": "由「旧版将给机器门禁校验的路径、函数签名、保留模块属性表、工单叶号与两百余屏代码差异全部平铺至主视口，且导览栏混入宽表导致左右并排崩塌与焦点反向乱跳」切换为「源头校验高层简报字数预算、核心算法三要素与零编码噪音（旧计划自动去噪合成），主视口仅渲染同序四幕并保证图表左右同屏常驻，全部底层契约与代码差异收进唯一默认折叠附录」",
+              "target": {
+                "diagram": "diag_alg_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION",
+                "node": "new_act_2"
+              }
+            },
+            {
+              "id": "alg_step_1_4",
+              "text": "静态去噪并导出紧凑拓扑",
+              "detail": "静态去噪并导出紧凑拓扑与算法三要素",
+              "target": {
+                "diagram": "diag_alg_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION",
+                "node": "decision_gate"
+              }
+            },
+            {
+              "id": "alg_step_1_5",
+              "text": "编译四幕左右并排画布",
+              "detail": "编译四幕左右并排画布与折叠契约附录",
+              "target": {
+                "diagram": "diag_alg_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION",
+                "node": "decision_gate"
+              }
+            },
+            {
+              "id": "alg_step_1_6",
+              "text": "守恒：核签落锁",
+              "detail": "核签落锁或写入无状态返工批注；行为有预期变更",
+              "target": {
+                "diagram": "diag_alg_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION",
+                "node": "invariant_goal"
+              }
+            }
+          ]
+        },
+        {
+          "id": "diag_alg_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION",
+          "type": "diagram",
+          "diagramType": "workflow",
+          "spec": {
+            "schema_version": 2,
+            "diagram_type": "workflow",
+            "meta": {
+              "title": "高层设计简报静态去噪、四幕左右同屏并排投影与底…",
+              "output": "diag_alg_SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION.html",
+              "feedback_links": false,
+              "legend": {
+                "mode": "hidden"
+              }
+            },
+            "lanes": [
+              {
+                "id": "lane_new",
+                "label": "新机制主路径"
+              },
+              {
+                "id": "lane_coop",
+                "label": "协同校验动作"
+              },
+              {
+                "id": "lane_old",
+                "label": "旧路径阻断"
+              }
+            ],
+            "nodes": [
+              {
+                "id": "entry",
+                "lane": "lane_new",
+                "col": 0,
+                "type": "external",
+                "label": "提交计划契约",
+                "width": 124,
+                "detail": "提交计划契约与高层设计简报"
+              },
+              {
+                "id": "decision_gate",
+                "lane": "lane_new",
+                "col": 1,
+                "type": "security",
+                "label": "表达分层门控?",
+                "width": 124,
+                "detail": "规划期表达分层门控与网页主视口信息披露粒度"
+              },
+              {
+                "id": "new_act_1",
+                "lane": "lane_new",
+                "col": 2,
+                "type": "backend",
+                "label": "导出紧凑拓扑",
+                "width": 124,
+                "change": "added",
+                "detail": "历史旧计划自动经编码噪音剥离器合成为四幕简报投影"
+              },
+              {
+                "id": "new_act_2",
+                "lane": "lane_coop",
+                "col": 2,
+                "type": "backend",
+                "label": "编译四幕并排画布",
+                "width": 124,
+                "change": "added",
+                "detail": "顶栏胶囊与键盘步进严格对齐四幕自上而下阅读流"
+              },
+              {
+                "id": "invariant_goal",
+                "lane": "lane_new",
+                "col": 3,
+                "type": "security",
+                "label": "低负荷拍板签字",
+                "width": 124,
+                "change": "modified",
+                "detail": "核签落锁或写入无状态返工批注；行为有预期变更"
+              },
+              {
+                "id": "blocked_legacy",
+                "lane": "lane_old",
+                "col": 2,
+                "type": "backend",
+                "label": "平铺键值大表",
+                "sublabel": "整页长达百屏",
+                "width": 124,
+                "change": "removed",
+                "detail": "整页长达两百余屏，架构图滚出视口导致步进聚光失明"
+              }
+            ],
+            "edges": [
+              {
+                "id": "edge_entry_gate",
+                "from": "entry",
+                "to": "decision_gate",
+                "variant": "default"
+              },
+              {
+                "id": "edge_gate_new",
+                "from": "decision_gate",
+                "to": "new_act_1",
+                "label": "新路径",
+                "variant": "emphasis"
+              },
+              {
+                "id": "edge_act_chain",
+                "from": "new_act_1",
+                "to": "new_act_2",
+                "variant": "emphasis"
+              },
+              {
+                "id": "edge_act_goal",
+                "from": "new_act_2",
+                "to": "invariant_goal",
+                "variant": "emphasis"
+              },
+              {
+                "id": "edge_gate_old",
+                "from": "decision_gate",
+                "to": "blocked_legacy",
+                "label": "旧路径",
+                "variant": "dashed"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "panel_unit_state_machine_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE_4144434e64",
+      "title": "高层简报静态门控与原位批注草稿增删回退状态机",
+      "span": 12,
+      "blocks": [
+        {
+          "id": "alg_steps_2",
+          "type": "steps",
+          "items": [
+            {
+              "id": "alg_step_2_1",
+              "text": "前提：处于「简报校验态」",
+              "detail": "处于「简报校验态」并收到「执行规划静态校验与四幕视图编译」且满足「高层简报各块字数未超限 ∧ 核心算法完整披露输入前提/核心判据/正确性不变量三要素 ∧ 零路径签名键值叶号噪音 ∧ 四幕单元双射闭合」",
+              "target": {
+                "diagram": "diag_alg_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE",
+                "node": "st_BRIEF_VALIDATING"
+              }
+            },
+            {
+              "id": "alg_step_2_2",
+              "text": "执行规划静态校验",
+              "detail": "由 简报校验态 经「执行规划静态校验与四幕视图编译」迁至 四幕待签态：原子产出四幕同屏并排审阅台与默认折叠的底层契约附录；失败时磁盘任一简报预算、算法三要素或反编码噪音校验失败时拒绝改写既有审阅网页与编译清单，内存返回精确规则号（plan:高层简报失格 / plan:核心算法披露缺失 / plan:高层混入编码噪音）与四要素处方诊断，重试剔除混入高层字段的编码符号并补齐核心算法三要素后重跑即幂等通过",
+              "target": {
+                "diagram": "diag_alg_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE",
+                "node": "st_FOUR_ACT_READY_TO_SIGN"
+              }
+            },
+            {
+              "id": "alg_step_2_3",
+              "text": "单一批注按钮",
+              "detail": "由 四幕待签态 经「通过单一批注按钮、快捷键或划词新增批注草稿」迁至 批注草稿态：在对应四幕单元或取舍行内展示带编辑与删除按钮的批注草稿胶囊，主按钮切换为琥珀色提交返工批注态；失败时磁盘草稿仅存于按真源哈希隔离的本地存储，未点击提交前零磁盘副作用，内存空白草稿不入列，既有勾选进度与其余草稿保持无损，重试可随时点击编辑修正措辞或继续补充多条草稿",
+              "target": {
+                "diagram": "diag_alg_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE",
+                "node": "st_DRAFT_CRITIQUE_ACTIVE"
+              }
+            },
+            {
+              "id": "alg_step_2_4",
+              "text": "点击单条批注草稿右侧删除",
+              "detail": "由 批注草稿态 经「点击单条批注草稿右侧删除按钮清空最后一条草稿」迁至 四幕待签态：即时更新本地存储与单元高亮计数，底栏主按钮自动回退为核签锁定计划态；失败时磁盘不触碰磁盘锁文件或批注文件，内存仅移除目标草稿项，保留已勾选的四幕确认状态，重试删除操作幂等，重新勾选全部单元即可直接提交签字",
+              "target": {
+                "diagram": "diag_alg_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE",
+                "node": "st_FOUR_ACT_READY_TO_SIGN"
+              }
+            },
+            {
+              "id": "alg_step_2_5",
+              "text": "守恒：可见区域始终保持…",
+              "detail": "主视口可见区域始终保持零编码路径、零函数参数签名与零机器键值墙；本地批注草稿删空后必无条件回退至可核签态，且磁盘锁与批注文件在点击提交前保持零副作用",
+              "target": {
+                "diagram": "diag_alg_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE",
+                "node": "st_DRAFT_CRITIQUE_ACTIVE"
+              }
+            }
+          ]
+        },
+        {
+          "id": "diag_alg_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE",
+          "type": "diagram",
+          "diagramType": "lifecycle",
+          "spec": {
+            "schema_version": 3,
+            "diagram_type": "lifecycle",
+            "meta": {
+              "title": "高层简报静态门控与原位批注草稿增删回退状态机",
+              "output": "diag_alg_SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE.html",
+              "feedback_links": false
+            },
+            "mainPath": [
+              "st_BRIEF_VALIDATING",
+              "st_FOUR_ACT_READY_TO_SIGN",
+              "st_DRAFT_CRITIQUE_ACTIVE"
+            ],
+            "states": [
+              {
+                "id": "st_BRIEF_VALIDATING",
+                "type": "start",
+                "label": "简报校验态"
+              },
+              {
+                "id": "st_FOUR_ACT_READY_TO_SIGN",
+                "type": "waiting",
+                "label": "四幕待签态"
+              },
+              {
+                "id": "st_DRAFT_CRITIQUE_ACTIVE",
+                "type": "active",
+                "label": "批注草稿态"
+              },
+              {
+                "id": "st_failure_intercept",
+                "type": "failure",
+                "label": "异常拦截态"
+              }
+            ],
+            "transitions": [
+              {
+                "id": "tr_T-BRIEF-STATIC-GATE",
+                "from": "st_BRIEF_VALIDATING",
+                "to": "st_FOUR_ACT_READY_TO_SIGN",
+                "label": "执行规划静态校验",
+                "variant": "emphasis",
+                "change": "added",
+                "detail": "事件: 执行规划静态校验与四幕视图编译\n动作: 原子产出四幕同屏并排审阅台与默认折叠的底层契约附录\n含失败后置三态保护（明细见页尾契约附录）"
+              },
+              {
+                "id": "tr_T-DRAFT-NOTE-ADD",
+                "from": "st_FOUR_ACT_READY_TO_SIGN",
+                "to": "st_DRAFT_CRITIQUE_ACTIVE",
+                "label": "单一批注按钮",
+                "variant": "emphasis",
+                "change": "added",
+                "detail": "事件: 通过单一批注按钮、快捷键或划词新增批注草稿\n动作: 在对应四幕单元或取舍行内展示带编辑与删除按钮的批注草稿胶囊，主按钮切换…\n含失败后置三态保护（明细见页尾契约附录）"
+              },
+              {
+                "id": "tr_T-DRAFT-NOTE-DELETE-REVERT",
+                "from": "st_DRAFT_CRITIQUE_ACTIVE",
+                "to": "st_FOUR_ACT_READY_TO_SIGN",
+                "label": "点击单条批注…",
+                "variant": "emphasis",
+                "change": "added",
+                "detail": "事件: 点击单条批注草稿右侧删除按钮清空最后一条草稿\n动作: 即时更新本地存储与单元高亮计数，底栏主按钮自动回退为核签锁定计划态\n含失败后置三态保护（明细见页尾契约附录）"
+              },
+              {
+                "id": "tr_failure_intercept",
+                "from": "st_BRIEF_VALIDATING",
+                "to": "st_failure_intercept",
+                "label": "异常拦截",
+                "variant": "dashed",
+                "change": "added",
+                "detail": "失败后置守卫阻断并回滚"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "panel-tradeoffs-impact",
+      "title": "关键方案取舍与外部影响",
+      "span": 12,
+      "blocks": [
+        {
+          "id": "tradeoffs_steps",
+          "type": "steps",
+          "items": [
+            {
+              "id": "tr_step_1",
+              "text": "规划源头物理分层",
+              "detail": "智能体编写新计划时需额外提炼简明高层简报与核心算法三要素，但彻底阻断编译器中间表示直接倾倒至人类审阅主视口。",
+              "target": {
+                "diagram": "diag_tradeoffs_fork",
+                "node": "tr_1_q"
+              }
+            },
+            {
+              "id": "tr_step_2",
+              "text": "核心算法三要素机理卡 + 常驻流程分叉图左右同",
+              "detail": "异常三态明细矩阵与原始分叉对照表退居底部折叠附录按需查阅，主视口专注传达核心机制因果与关键分支。"
+            },
+            {
+              "id": "tr_step_3",
+              "text": "主视口收敛为单轴同序四幕 + 唯一默认折叠底层",
+              "detail": "查看具体函数签名、工单排期或代码差异需多点击一次展开页尾附录或使用页面搜索自动定位。"
+            }
+          ]
+        },
+        {
+          "id": "diag_tradeoffs_fork",
+          "type": "diagram",
+          "diagramType": "workflow",
+          "spec": {
+            "schema_version": 2,
+            "diagram_type": "workflow",
+            "meta": {
+              "title": "规划源头物理分层",
+              "output": "diag_tradeoffs_fork.html",
+              "feedback_links": false,
+              "legend": {
+                "mode": "hidden"
+              }
+            },
+            "lanes": [
+              {
+                "id": "la_tr_1",
+                "label": "物理分层"
+              },
+              {
+                "id": "la_tr_1_rej",
+                "label": "淘汰对照"
+              }
+            ],
+            "nodes": [
+              {
+                "id": "tr_1_q",
+                "lane": "la_tr_1",
+                "col": 0,
+                "type": "security",
+                "label": "物理分层?",
+                "width": 132,
+                "detail": "规划源头物理分层：高层设计简报与机器围栏契约分离，辅以静态反编码噪音硬门与旧计划自动净化投影"
+              },
+              {
+                "id": "tr_1_yes",
+                "lane": "la_tr_1",
+                "col": 1,
+                "type": "backend",
+                "label": "增设高层设计简报",
+                "width": 132,
+                "change": "added",
+                "detail": "在计划契约中增设高层设计简报结构（覆盖背景目标、概念架构导览、核心算法机理卡与关键取舍），由校…"
+              },
+              {
+                "id": "tr_1_no",
+                "lane": "la_tr_1_rej",
+                "col": 1,
+                "type": "backend",
+                "label": "不调源头结构",
+                "sublabel": "机器校验契约时",
+                "width": 132,
+                "change": "removed",
+                "detail": "不调整计划源头结构，仅在网页渲染阶段对既有长字段做正则截断（源头未区分人类审阅语言与机器校验契…"
+              },
+              {
+                "id": "tr_1_imp",
+                "lane": "la_tr_1",
+                "col": 2,
+                "type": "security",
+                "label": "算法三要素",
+                "width": 132,
+                "change": "modified",
+                "detail": "智能体编写新计划时需额外提炼简明高层简报与核心算法三要素，但彻底阻断编译器中间表示直接倾倒至人…"
+              }
+            ],
+            "edges": [
+              {
+                "id": "te_1_yes",
+                "from": "tr_1_q",
+                "to": "tr_1_yes",
+                "label": "采纳",
+                "variant": "emphasis"
+              },
+              {
+                "id": "te_1_no",
+                "from": "tr_1_q",
+                "to": "tr_1_no",
+                "label": "放弃",
+                "variant": "dashed"
+              },
+              {
+                "id": "te_1_imp",
+                "from": "tr_1_yes",
+                "to": "tr_1_imp",
+                "label": "影响",
+                "variant": "default"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "id": "src_plan_json",
+      "title": "plan.json (executive-algorithm-review-brief)",
+      "path": "plan.json"
+    }
+  ]
+}

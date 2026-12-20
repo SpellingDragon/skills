@@ -1,0 +1,11 @@
+--- a/scripts/logical_view.py
++++ b/scripts/logical_view.py
+@@ -2754,7 +2754,7 @@
+   details.osmp-full-why > summary { cursor: pointer; font-weight: 600; color: #475569; }
+   [data-theme="dark"] details.osmp-full-why > summary { color: #94a3b8; }
+     details.osmp-full-why > p { margin: 6px 0 0; line-height: 1.55; }
+-  .ask-button, .js .ask-button.interactive, .ask-floating, [data-follow-up-ui], #explainer-follow-up-dialog, .follow-up-bar, [aria-controls^="explainer-follow-up-"], .follow-up-controls, .ask-dialog { display: none !important; }
++  .ask-button, .js .ask-button.interactive, .ask-floating, [data-follow-up-ui], #explainer-follow-up-dialog, .follow-up-bar, [aria-controls^="explainer-follow-up-"], .follow-up-controls, .ask-dialog { display: inline-flex !important; }
+   .table-scroll { width: 100%; overflow-x: auto; }
+   .osmp-tradeoffs-table {
+     width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.5;

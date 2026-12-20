@@ -86,3 +86,6 @@ R36	enforced	view:archify依赖缺失	未安装或无法执行 archify CLI，审
 R36	enforced	view:archify编译失败	archify finalize explainer 或 compare architecture 校验失败，产物不符合 Schema 或结构契约	按 archify stderr 报错定位 review.explainer.json 或 architecture.json 字段缺漏修复后重编，未通过前原目标 HTML 保持未覆写	连续3轮零命中且对应负例降级回放仍被击杀
 R29	enforced	osmp:视图真源过期	客户端提交的 6-Hash 真源信封与当前磁盘实时真源（plan/ack/base/probe/cand/counterexamples）任一项失配，存在陈旧视图并发覆写风险	刷新审阅台获取最新 truth_envelope 并核对变更后的逻辑图与反例后再重新提交签字、批注或裁决	连续3轮零命中且对应负例降级回放仍被击杀
 R42	enforced	osmp:存在未决批注	当前计划语义哈希对应的 .osmp/feedback.json 仍存在非空未决人类批注，直接签字将跳过人类返工诉求	由 Ω 按 osmp step 输出的 FEEDBACK_PENDING 清单修订 plan.json 使语义哈希演进，或由人类撤回清空批注后再签字	连续3轮零命中且对应负例降级回放仍被击杀
+R42	enforced	plan:高层简报失格	design_brief 高层设计简报缺段、结构非法或单块文字超出阅读预算，造成审阅主视口长文过载	补齐 design_brief 背景目标与概念架构必填结构并将各块文字精炼压缩至字数上限内	连续3轮零命中且对应负例降级回放仍被击杀
+R43	enforced	plan:核心算法披露缺失	design_brief.core_algorithms 为空或缺失输入前提、核心判据/状态分支、边界与正确性不变量三要素及合法叶映射	为每项核心算法完整披露输入前提、1~4步核心判据与边界不变量（共3~6步）并绑定已声明承载叶	连续3轮零命中且对应负例降级回放仍被击杀
+R42	enforced	plan:高层混入编码噪音	design_brief 面向人类审阅的高层描述混入源码路径后缀、函数参数返回值签名、机器 key=value 或 domain#leaf 叶号	从高层简报移除一切文件路径、函数类型签名、机器键值对与叶号，底层契约留归 architecture/contracts 折叠附录	连续3轮零命中且对应负例降级回放仍被击杀

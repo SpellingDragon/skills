@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "archify_version": "v3.4.0",
+  "truth_envelope": {
+    "plan_semantic_sha256": "5de82de40179ac7e9f43d34264c48c97e30e480a2becd26468c3a1437a1d3ddf",
+    "ack_digest": "ca27b4dc89af52a9c3207c7661dca0337b48dd07b34fa1e8d90a1b239da9225b",
+    "base_commit": "2319aa80554bbec555564374c092a51e22a344dd",
+    "probe_sha256": "NONE",
+    "cand_tree_sha256": "85b586b114375e57c0a9b0b09edc9df4240c730cc6b3869cd6de763b10d58cc2",
+    "counterexamples_sha256": "NONE"
+  },
+  "logical_plan_html_sha256": "702da80ebebce966310038f8666cc10647a28f9ed0401803d8f8db8dd5593b9b",
+  "architecture_delta_html_sha256": "8410593c82aa3c94581cb87f71bd97e218c4fc3b4f19bbd0f25e9fb31612c20e",
+  "unit_ids": [
+    "unit:adr:ADR-1",
+    "unit:adr:ADR-2",
+    "unit:adr:ADR-3",
+    "unit:architecture:diff",
+    "unit:sequence:SEQ-FOUR-ACT-EXECUTIVE-ALGORITHM-PROJECTION",
+    "unit:state_machine:SM-BRIEF-GATE-AND-CRITIQUE-DRAFT-LIFECYCLE"
+  ]
+}

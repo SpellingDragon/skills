@@ -1,0 +1,11 @@
+--- a/scripts/plan_ir.py
++++ b/scripts/plan_ir.py
+@@ -4385,7 +4385,7 @@
+                 supplementary_mechanisms[uid] = _purify_state_machine_mechanism(sm, uid, sm_idx=sm_idx)
+ 
+         return {
+-            "source_mode": "explicit",
++            "source_mode": "purified_legacy",
+             "background_and_goals": background_and_goals,
+             "conceptual_architecture": conceptual_architecture,
+             "core_algorithms": core_algorithms,

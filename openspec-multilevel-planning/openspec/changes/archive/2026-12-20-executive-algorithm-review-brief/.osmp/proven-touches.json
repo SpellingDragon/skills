@@ -1,0 +1,12 @@
+{
+  "SKILL.md": "8a9f49a6ba921453c7f0bda7e9e58c6e1f8212d7e109f25f6e25c5dcca2ea6b5",
+  "apply-orchestration.md": "b21749724bcfc5bbca4ac26d2b0f4a8ba0793ef31565d398da230fada39192cc",
+  "references/anti-patterns/registry.tsv": "525ea984af9b1f5684e934c149b772983f0f0bb9c01f2723efb8f2cdefa13889",
+  "review-checklist.md": "378c497dbdbf09aff1b33ecee9b80897a00eff7048bb67147b85cda131cf4bbc",
+  "scripts/logical_view.py": "668ba6dc5564a6ac1753124f1e10af45280961151e716cf458521a5cc722fa07",
+  "scripts/plan_ir.py": "568914d5049935f78f80f8f751b1e34f9edb229833e4721f0095ad8fb6d23f27",
+  "scripts/rules.tsv": "d3fc299971b26d19ac6b6bdbd6f7f6eb705e7f2c564cea595662ad78c79b8c8b",
+  "tests/test_docs_wiring.py": "6dada7451df98e47496747dace666664561eda435314ea4fc0b1f296203cf03e",
+  "tests/test_logical_view.py": "80279990c5b4439b400ead21b0e18a569e617862a6f857881bbcbd3e3e16cf7c",
+  "tests/test_plan_ir.py": "087d9dc74f40ae6c2b7f2f35b4a3e62971e839c181b09ed155b2608411f93b66"
+}

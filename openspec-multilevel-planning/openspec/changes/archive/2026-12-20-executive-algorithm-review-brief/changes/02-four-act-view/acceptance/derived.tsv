@@ -1,0 +1,2 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+logical_plan_html	plan_source + sign_lock + feedback_receipt + execution_ledger	resolve_archify_cli	resolve_archify_cli	scripts/logical_view.py

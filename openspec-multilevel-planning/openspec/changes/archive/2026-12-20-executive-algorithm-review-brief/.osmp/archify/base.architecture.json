@@ -1,0 +1,249 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "executive-algorithm-review-brief — Base Architecture",
+    "output": "base.architecture.html",
+    "feedback_links": false
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "verdict",
+      "type": "security",
+      "label": "verdict",
+      "detail": "统一判决出口与降级变异钩子（保留）；端口：verdict_exit（保留）",
+      "sublabel": "verdict.py"
+    },
+    {
+      "id": "leaf",
+      "type": "backend",
+      "label": "leaf",
+      "detail": "叶任务运行器核验与执行台账底座（保留）；端口：ledger_reader（保留）",
+      "sublabel": "leaf.py"
+    },
+    {
+      "id": "witness",
+      "type": "backend",
+      "label": "witness",
+      "detail": "承诺见证三分类校验门（保留）；端口：witness_gate（保留）",
+      "sublabel": "witness.py"
+    },
+    {
+      "id": "comments",
+      "type": "backend",
+      "label": "comments",
+      "detail": "约束性注释见证登记门（保留）；端口：comments_gate（保留）",
+      "sublabel": "comments.py"
+    },
+    {
+      "id": "plan_ir",
+      "type": "backend",
+      "label": "plan_ir",
+      "detail": "计划真源校验、高层简报反编码噪音门控与核心算法机理规范化投影底座（调整）；端口：plan_ir_projection_and_envelope_api（调整）",
+      "sublabel": "plan_ir.py",
+      "tag": "baseline"
+    },
+    {
+      "id": "plan_compile",
+      "type": "backend",
+      "label": "plan_compile",
+      "detail": "物理层 OpenSpec 四件套与防漂移清单编译器（保留）；端口：plan_compiler_api（保留）",
+      "sublabel": "plan_compile"
+    },
+    {
+      "id": "logical_view",
+      "type": "frontend",
+      "label": "logical_view",
+      "detail": "四幕高层与核心算法审阅台、左右同屏引导画布、默认折叠契约附录及闭环批注编译器（调整）；端口：archify_console_compiler_api（调整）",
+      "sublabel": "logical_view",
+      "tag": "baseline"
+    },
+    {
+      "id": "ephemeral_engine",
+      "type": "backend",
+      "label": "ephemeral_engine",
+      "detail": "无历史双树即焚对抗与反例裁决引擎（保留）；端口：ephemeral_v3_feedback_and_ruling_api（保留）",
+      "sublabel": "无历史双树即焚对抗与"
+    },
+    {
+      "id": "antipattern",
+      "type": "security",
+      "label": "antipattern",
+      "detail": "反模式处方注册表覆盖校验与四要素诊断富化器（保留）；端口：antipattern_diagnose（保留）",
+      "sublabel": "antipattern.py"
+    },
+    {
+      "id": "osmp",
+      "type": "backend",
+      "label": "osmp",
+      "detail": "无状态步进门面与本地审阅微服务端（保留）；端口：osmp_cas_review_and_feedback_api（保留）",
+      "sublabel": "osmp.py"
+    }
+  ],
+  "connections": [
+    {
+      "id": "edge_plan_ir_verdict_verdict_exit",
+      "from": "plan_ir",
+      "to": "verdict",
+      "variant": "dashed",
+      "detail": "plan_ir -> verdict | contract=verdict_exit | op=modify | reason=输出高层简报字数失格、核心算法披露缺失与高层混入编码噪音三条规划期硬门判决 | leaves=01-brief-ir-schema#01.1"
+    },
+    {
+      "id": "edge_leaf_verdict_verdict_exit",
+      "from": "leaf",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "leaf -> verdict | contract=verdict_exit | op=keep | reason=输出叶生命周期判决 | leaves="
+    },
+    {
+      "id": "edge_witness_verdict_verdict_exit",
+      "from": "witness",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "witness -> verdict | contract=verdict_exit | op=keep | reason=输出承诺见证三分类判决 | leaves="
+    },
+    {
+      "id": "edge_comments_verdict_verdict_exit",
+      "from": "comments",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "comments -> verdict | contract=verdict_exit | op=keep | reason=输出约束性注释登记判决 | leaves="
+    },
+    {
+      "id": "edge_antipattern_verdict_verdict_exit",
+      "from": "antipattern",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "antipattern -> verdict | contract=verdict_exit | op=keep | reason=输出反模式覆盖与生命周期判决 | leaves="
+    },
+    {
+      "id": "edge_plan_compile_plan_ir_plan_ir_projection_and_envelope_api",
+      "from": "plan_compile",
+      "to": "plan_ir",
+      "variant": "default",
+      "detail": "plan_compile -> plan_ir | contract=plan_ir_projection_and_envelope_api | op=keep | reason=读取计划真源编译物理四件套 | leaves="
+    },
+    {
+      "id": "edge_plan_compile_leaf_ledger_reader",
+      "from": "plan_compile",
+      "to": "leaf",
+      "variant": "default",
+      "detail": "plan_compile -> leaf | contract=ledger_reader | op=keep | reason=只读台账推导已证叶勾选态 | leaves="
+    },
+    {
+      "id": "edge_plan_compile_verdict_verdict_exit",
+      "from": "plan_compile",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "plan_compile -> verdict | contract=verdict_exit | op=keep | reason=输出编译与防漂移判决 | leaves="
+    },
+    {
+      "id": "edge_logical_view_plan_ir_plan_ir_projection_and_envelope_api",
+      "from": "logical_view",
+      "to": "plan_ir",
+      "variant": "default",
+      "detail": "logical_view -> plan_ir | contract=plan_ir_projection_and_envelope_api | op=modify | reason=消费四幕高层设计简报投影、紧凑概念拓扑与核心算法机理步骤单向编译审阅台与折叠契约附录 | leaves=02-four-act-view#02.1"
+    },
+    {
+      "id": "edge_logical_view_leaf_ledger_reader",
+      "from": "logical_view",
+      "to": "leaf",
+      "variant": "default",
+      "detail": "logical_view -> leaf | contract=ledger_reader | op=keep | reason=只读台账计算附录内并发波次工单状态 | leaves="
+    },
+    {
+      "id": "edge_logical_view_verdict_verdict_exit",
+      "from": "logical_view",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "logical_view -> verdict | contract=verdict_exit | op=keep | reason=输出视图编译与依赖校验判决 | leaves="
+    },
+    {
+      "id": "edge_ephemeral_engine_plan_ir_plan_ir_projection_and_envelope_api_dac96267d0",
+      "from": "ephemeral_engine",
+      "to": "plan_ir",
+      "variant": "default",
+      "detail": "ephemeral_engine -> plan_ir | contract=plan_ir_projection_and_envelope_api | op=keep | reason=校验计划语义哈希与真源信封一致性 | leaves="
+    },
+    {
+      "id": "edge_ephemeral_engine_logical_view_archify_console_compiler_api",
+      "from": "ephemeral_engine",
+      "to": "logical_view",
+      "variant": "default",
+      "detail": "ephemeral_engine -> logical_view | contract=archify_console_compiler_api | op=keep | reason=读取锁状态与重绘审阅视图 | leaves="
+    },
+    {
+      "id": "edge_ephemeral_engine_verdict_verdict_exit",
+      "from": "ephemeral_engine",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "ephemeral_engine -> verdict | contract=verdict_exit | op=keep | reason=输出沙箱与反例裁决判决 | leaves="
+    },
+    {
+      "id": "edge_osmp_plan_ir_plan_ir_projection_and_envelope_api",
+      "from": "osmp",
+      "to": "plan_ir",
+      "variant": "default",
+      "detail": "osmp -> plan_ir | contract=plan_ir_projection_and_envelope_api | op=keep | reason=核验真源信封与审阅单元确认集合 | leaves="
+    },
+    {
+      "id": "edge_osmp_plan_compile_plan_compiler_api",
+      "from": "osmp",
+      "to": "plan_compile",
+      "variant": "default",
+      "detail": "osmp -> plan_compile | contract=plan_compiler_api | op=keep | reason=触发物理四件套编译与防漂移门禁 | leaves="
+    },
+    {
+      "id": "edge_osmp_logical_view_archify_console_compiler_api",
+      "from": "osmp",
+      "to": "logical_view",
+      "variant": "default",
+      "detail": "osmp -> logical_view | contract=archify_console_compiler_api | op=keep | reason=渲染四幕审阅控制台并提供本地会话直签服务 | leaves="
+    },
+    {
+      "id": "edge_osmp_ephemeral_engine_ephemeral_v3_feedback_and_ruling_api",
+      "from": "osmp",
+      "to": "ephemeral_engine",
+      "variant": "default",
+      "detail": "osmp -> ephemeral_engine | contract=ephemeral_v3_feedback_and_ruling_api | op=keep | reason=路由双树对抗与裁决动作 | leaves="
+    },
+    {
+      "id": "edge_osmp_antipattern_antipattern_diagnose",
+      "from": "osmp",
+      "to": "antipattern",
+      "variant": "security",
+      "detail": "osmp -> antipattern | contract=antipattern_diagnose | op=keep | reason=富化门禁失败四要素处方诊断 | leaves="
+    },
+    {
+      "id": "edge_osmp_comments_comments_gate",
+      "from": "osmp",
+      "to": "comments",
+      "variant": "default",
+      "detail": "osmp -> comments | contract=comments_gate | op=keep | reason=校验源码约束性注释见证 | leaves="
+    },
+    {
+      "id": "edge_osmp_witness_witness_gate",
+      "from": "osmp",
+      "to": "witness",
+      "variant": "default",
+      "detail": "osmp -> witness | contract=witness_gate | op=keep | reason=校验承诺见证三分类闭合 | leaves="
+    },
+    {
+      "id": "edge_osmp_leaf_ledger_reader",
+      "from": "osmp",
+      "to": "leaf",
+      "variant": "default",
+      "detail": "osmp -> leaf | contract=ledger_reader | op=keep | reason=触发叶运行器验证与台账写入 | leaves="
+    },
+    {
+      "id": "edge_osmp_verdict_verdict_exit",
+      "from": "osmp",
+      "to": "verdict",
+      "variant": "security",
+      "detail": "osmp -> verdict | contract=verdict_exit | op=keep | reason=输出顶层门控判决 | leaves="
+    }
+  ]
+}

@@ -916,6 +916,406 @@ class TestPlanIR(unittest.TestCase):
             env_sib = plan_ir.compute_truth_envelope(str(cdir))
             self.assertEqual(env_sib["cand_tree_sha256"], env_v3["cand_tree_sha256"])
 
+    @staticmethod
+    def _sample_v2_with_design_brief():
+        from tests.test_arch_logic_delta_direct import sample_v2_plan_dict
+
+        plan = copy.deepcopy(sample_v2_plan_dict())
+        plan["design_brief"] = {
+            "background_and_goals": {
+                "pain_point": "审阅页平铺底层中间表示与大段代码差异，难以聚焦高层设计意图。",
+                "goal": "将主视口收敛为四幕高层与核心算法审阅台，编码契约全部折叠收底。",
+                "scope_boundary": "仅重塑简报校验与审阅投影，不改变签字锁与真源防过期协议。",
+            },
+            "conceptual_architecture": {
+                "overview": "以共享权威存储端口承载跨实例原文读写，切断历史局部字典直连。",
+                "components": [
+                    {
+                        "id": "port",
+                        "name": "共享存储端口",
+                        "responsibility": "提供单一权威键值状态读写契约",
+                        "change": "add",
+                    },
+                    {
+                        "id": "blob",
+                        "name": "原文读写视图",
+                        "responsibility": "委托共享端口执行跨实例状态同步",
+                        "change": "modify",
+                    },
+                ],
+                "walkthrough": [
+                    {
+                        "title": "新增单一权威存储端口",
+                        "explanation": "建立统一共享存储抽象，收拢跨实例读写状态主权。",
+                        "focus_id": "port",
+                    },
+                    {
+                        "title": "切换视图委托并切断旧直连",
+                        "explanation": "原文读写视图改为单向委托共享端口，移除遗留字典依赖。",
+                        "focus_id": "blob",
+                    },
+                ],
+            },
+            "core_algorithms": [
+                {
+                    "id": "ALG-PORT-DELEGATION",
+                    "title": "单一权威端口委托与跨实例一致读写机制",
+                    "diagram_ref": "SEQ-RELOAD-READ",
+                    "preconditions": "视图实例完成初始化并持有同一共享存储端口引用。",
+                    "core_mechanics": [
+                        "写入请求直接提交至共享存储端口权威容器，消除实例级私有字典双写。",
+                        "重建视图实例按业务键从共享端口直读最新提交状态。",
+                    ],
+                    "invariants": "任意时刻键值真源唯一归属共享存储端口，重开实例零状态丢失。",
+                    "leaves": ["01-core#01.1"],
+                }
+            ],
+            "tradeoffs": [
+                {
+                    "adr_id": "ADR-1",
+                    "topic": "单一权威存储端口替代遗留局部字典",
+                    "chosen": "引入共享存储端口承载唯一权威状态并闭合拓扑边界",
+                    "rejected": "保留局部字典双写兜底分支（会制造第二状态源引发失步）",
+                    "impact": "需一次性迁移读写视图调用方，换取跨实例强一致",
+                }
+            ],
+        }
+        return plan
+
+    def test_validates_design_brief_budget_algorithm_triad_and_rejects_coding_noise(self):
+        from tests.test_arch_logic_delta_direct import sample_v2_plan_dict
+
+        legacy = copy.deepcopy(sample_v2_plan_dict())
+        self.assertNotIn("design_brief", legacy)
+        self.assertEqual(
+            plan_ir.semantic_hash(legacy),
+            "2991f4bc04029c2f6ff360d50f8cf94dd0d7fdf3e531812109b6d9c833883ed4",
+        )
+        self.assertEqual(
+            plan_ir.review_ack_digest(legacy),
+            "4f95c3322c938eac3dbb0867bee120b789c61ad6de7ebf2d858a9a19ada2054c",
+        )
+        norm_legacy = plan_ir.normalize_plan(legacy)
+        self.assertNotIn("design_brief", norm_legacy)
+
+        plan = self._sample_v2_with_design_brief()
+        rc, lines = plan_ir.validate_plan(plan)
+        self.assertEqual(rc, 0, "\n".join(lines))
+
+        base_sha = plan_ir.semantic_hash(plan)
+        base_ack = plan_ir.review_ack_digest(plan)
+        mutated = copy.deepcopy(plan)
+        mutated["design_brief"]["core_algorithms"][0]["invariants"] += "（附加边界）"
+        self.assertNotEqual(plan_ir.semantic_hash(mutated), base_sha)
+        self.assertNotEqual(plan_ir.review_ack_digest(mutated), base_ack)
+
+        mutated_bg = copy.deepcopy(plan)
+        mutated_bg["design_brief"]["background_and_goals"]["goal"] += "（更新目标）"
+        self.assertNotEqual(plan_ir.semantic_hash(mutated_bg), base_sha)
+        self.assertNotEqual(plan_ir.review_ack_digest(mutated_bg), base_ack)
+
+        mutated_tr = copy.deepcopy(plan)
+        mutated_tr["design_brief"]["tradeoffs"][0]["impact"] += "（补充影响）"
+        self.assertNotEqual(plan_ir.semantic_hash(mutated_tr), base_sha)
+        self.assertNotEqual(plan_ir.review_ack_digest(mutated_tr), base_ack)
+
+        proj = plan_ir.build_canonical_review_projection(plan)
+        brief = proj["executive_brief"]
+        self.assertEqual(brief["source_mode"], "explicit")
+        self.assertEqual(len(brief["core_algorithms"]), 1)
+        alg = brief["core_algorithms"][0]
+        self.assertEqual(alg["unit_id"], "unit:sequence:SEQ-RELOAD-READ")
+        step_labels = [s["label"] for s in alg["steps"]]
+        self.assertEqual(len(step_labels), 4)
+        self.assertTrue(step_labels[0].startswith("前提："), f"首步未语义化: {step_labels[0]!r}")
+        self.assertTrue(step_labels[-1].startswith("守恒："), f"尾步未语义化: {step_labels[-1]!r}")
+        self.assertNotEqual(step_labels[0], "输入前提")
+        self.assertNotEqual(step_labels[-1], "边界与不变量")
+        for lbl in step_labels:
+            self.assertNotIn("核心机制 1", lbl)
+            self.assertNotIn("核心机制 2", lbl)
+            self.assertNotIn("步骤 1", lbl)
+            self.assertTrue(2 <= len(lbl) <= 14, f"语义短标题长度异常: {lbl!r}")
+        self.assertIn("graph_model", alg)
+        self.assertEqual(alg["graph_model"]["kind"], "decision_flow")
+        self.assertTrue(alg["graph_model"]["source_ptr"])
+        self.assertTrue(alg["graph_model"]["decision_gate"]["label"].endswith("?"))
+        self.assertEqual(brief["tradeoffs"][0]["unit_id"], "unit:adr:ADR-1")
+        self.assertTrue(brief["tradeoffs"][0]["high_risk"])
+        self.assertIn("unit:state_machine:SM-PORT-LIFECYCLE", brief["supplementary_mechanisms"])
+        supp = brief["supplementary_mechanisms"]["unit:state_machine:SM-PORT-LIFECYCLE"]
+        self.assertTrue(3 <= len(supp["steps"]) <= 6)
+        self.assertEqual(supp["graph_model"]["kind"], "state_lifecycle")
+        self.assertTrue(supp["graph_model"]["source_ptr"])
+        self.assertTrue(2 <= len(supp["graph_model"]["main_path"]) <= 3)
+
+        unbound = copy.deepcopy(plan)
+        unbound["design_brief"]["core_algorithms"].append({
+            "id": "ALG-STANDALONE",
+            "title": "独立幂等校验机制",
+            "preconditions": "收到合法请求载荷",
+            "core_mechanics": ["校验摘要并拒绝过期写入"],
+            "invariants": "重复提交保持零额外副作用",
+            "leaves": ["01-core#01.1"],
+        })
+        unbound_rc, unbound_lines = plan_ir.validate_plan(unbound)
+        self.assertEqual(unbound_rc, 0, "\n".join(unbound_lines))
+        unit_by_id = {u["unit_id"]: u for u in plan_ir.derive_review_units(unbound)}
+        self.assertIn("unit:algorithm:ALG-STANDALONE", unit_by_id)
+        self.assertEqual(unit_by_id["unit:algorithm:ALG-STANDALONE"]["kind"], "algorithm")
+        self.assertIn("algorithm:ALG-STANDALONE", unit_by_id["unit:algorithm:ALG-STANDALONE"]["checkpoint_ids"])
+
+    def test_rejects_design_brief_missing_section_or_over_budget(self):
+        base = self._sample_v2_with_design_brief()
+
+        def _assert_fail(mutated, tag):
+            rc, lines = plan_ir.validate_plan(mutated)
+            self.assertNotEqual(rc, 0, f"应拦截: {tag}")
+            self.assertIn("[plan:高层简报失格]", "\n".join(lines), tag)
+
+        bad_type = copy.deepcopy(base)
+        bad_type["design_brief"] = []
+        _assert_fail(bad_type, "non-dict design_brief")
+
+        miss_bg = copy.deepcopy(base)
+        del miss_bg["design_brief"]["background_and_goals"]
+        _assert_fail(miss_bg, "missing background_and_goals")
+
+        miss_ca = copy.deepcopy(base)
+        del miss_ca["design_brief"]["conceptual_architecture"]
+        _assert_fail(miss_ca, "missing conceptual_architecture")
+
+        over_pain = copy.deepcopy(base)
+        over_pain["design_brief"]["background_and_goals"]["pain_point"] = "超长" * 100
+        _assert_fail(over_pain, "pain_point over 180")
+
+        bad_walk = copy.deepcopy(base)
+        bad_walk["design_brief"]["conceptual_architecture"]["walkthrough"] = [
+            {"title": "只有一步", "explanation": "步数不足"}
+        ]
+        _assert_fail(bad_walk, "walkthrough < 2")
+
+        bad_change = copy.deepcopy(base)
+        bad_change["design_brief"]["conceptual_architecture"]["components"][0]["change"] = "replace"
+        _assert_fail(bad_change, "invalid component change")
+
+        over_alg = copy.deepcopy(base)
+        over_alg["design_brief"]["core_algorithms"][0]["invariants"] = "约束" * 130
+        _assert_fail(over_alg, "invariants over 240")
+
+        bad_tr = copy.deepcopy(base)
+        bad_tr["design_brief"]["tradeoffs"] = []
+        _assert_fail(bad_tr, "empty tradeoffs list")
+
+    def test_rejects_design_brief_missing_core_algorithm_triad(self):
+        base = self._sample_v2_with_design_brief()
+
+        def _assert_fail(mutated, tag):
+            rc, lines = plan_ir.validate_plan(mutated)
+            self.assertNotEqual(rc, 0, f"应拦截: {tag}")
+            self.assertIn("[plan:核心算法披露缺失]", "\n".join(lines), tag)
+
+        empty_algs = copy.deepcopy(base)
+        empty_algs["design_brief"]["core_algorithms"] = []
+        _assert_fail(empty_algs, "empty core_algorithms")
+
+        no_pre = copy.deepcopy(base)
+        no_pre["design_brief"]["core_algorithms"][0]["preconditions"] = ""
+        _assert_fail(no_pre, "missing preconditions")
+
+        no_inv = copy.deepcopy(base)
+        no_inv["design_brief"]["core_algorithms"][0]["invariants"] = "   "
+        _assert_fail(no_inv, "missing invariants")
+
+        no_mech = copy.deepcopy(base)
+        no_mech["design_brief"]["core_algorithms"][0]["core_mechanics"] = []
+        _assert_fail(no_mech, "empty core_mechanics")
+
+        too_many_mech = copy.deepcopy(base)
+        too_many_mech["design_brief"]["core_algorithms"][0]["core_mechanics"] = ["一", "二", "三", "四", "五"]
+        _assert_fail(too_many_mech, "core_mechanics > 4")
+
+        bad_leaf = copy.deepcopy(base)
+        bad_leaf["design_brief"]["core_algorithms"][0]["leaves"] = ["99-missing#99.1"]
+        _assert_fail(bad_leaf, "undeclared leaf")
+
+    def test_rejects_design_brief_leaking_coding_noise(self):
+        base = self._sample_v2_with_design_brief()
+        for noisy_text in (
+            "修改 scripts/plan_ir.py 实现",
+            "参考 foo.py 逻辑",
+            "编写 def compute(a: int) -> int:",
+            "调用 compute(key: str) -> int 处理",
+            "返回 ) -> dict[str, int] 结构",
+            "path_prefix=pkg/port.py signature=foo",
+            "由 01-core#01.1 落地",
+        ):
+            mutated = copy.deepcopy(base)
+            mutated["design_brief"]["background_and_goals"]["goal"] = noisy_text
+            rc, lines = plan_ir.validate_plan(mutated)
+            self.assertNotEqual(rc, 0, f"未拦截编码噪音: {noisy_text}")
+            self.assertIn("[plan:高层混入编码噪音]", "\n".join(lines), noisy_text)
+
+    def test_purifies_legacy_plan_into_four_act_executive_brief(self):
+        from tests.test_arch_logic_delta_direct import sample_v2_plan_dict
+
+        raw = (
+            "修改 scripts/plan_ir.py 与 foo.py，"
+            "signature=compute(key: str) -> int path_prefix=pkg/port.py "
+            "symbols=SharedPort 由 01-core#01.1 与 def run(x: int) -> str 处理"
+        )
+        cleaned = plan_ir.strip_coding_noise(raw)
+        for bad_tok in (
+            "scripts/plan_ir.py",
+            "foo.py",
+            "signature=",
+            "path_prefix=",
+            "symbols=",
+            "01-core#01.1",
+            "def run",
+            "-> int",
+            "-> str",
+        ):
+            self.assertNotIn(bad_tok, cleaned)
+        self.assertIn("修改", cleaned)
+        self.assertIn("处理", cleaned)
+
+        legacy = copy.deepcopy(sample_v2_plan_dict())
+        proj = plan_ir.build_canonical_review_projection(legacy)
+        brief = proj["executive_brief"]
+        self.assertEqual(brief["source_mode"], "purified_legacy")
+        for key in ("background_and_goals", "conceptual_architecture", "core_algorithms", "tradeoffs"):
+            self.assertTrue(brief.get(key), f"缺少非空块 {key}")
+
+        brief_json = json.dumps(brief, ensure_ascii=False)
+        for banned_tok in ("path_prefix=", "signature=", "symbols=", "pkg/port.py"):
+            self.assertNotIn(banned_tok, brief_json)
+
+        skip_keys = {"leaves", "leaf", "source_mode", "id", "adr_id", "diagram_ref", "focus_id", "change"}
+        human_chunks = []
+
+        def _collect(node):
+            if isinstance(node, str):
+                human_chunks.append(node)
+            elif isinstance(node, list):
+                for it in node:
+                    _collect(it)
+            elif isinstance(node, dict):
+                for k, v in node.items():
+                    if k in skip_keys:
+                        continue
+                    _collect(v)
+
+        _collect(brief)
+        human_text = "\n".join(human_chunks)
+        for banned_tok in ("path_prefix=", "signature=", "symbols=", "01-core#01.1", "pkg/port.py"):
+            self.assertNotIn(banned_tok, human_text)
+
+        comp_details = "\n".join(
+            str(c.get("detail") or "")
+            for c in proj["merged_architecture_spec"]["components"]
+        )
+        for banned_tok in ("path_prefix=", "signature=", "symbols=", "leaves=", "01-core#01.1"):
+            self.assertNotIn(banned_tok, comp_details)
+
+    def test_rejects_dangling_foreign_keys_and_mechanical_titles_in_design_brief(self):
+        base = self._sample_v2_with_design_brief()
+
+        def _assert_rejected(mutated, tag):
+            rc, lines = plan_ir.validate_plan(mutated)
+            self.assertNotEqual(rc, 0, f"应拦截: {tag}")
+            self.assertIn("[plan:高层简报失格]", "\n".join(lines), tag)
+
+        bad_mod = copy.deepcopy(base)
+        bad_mod["design_brief"]["conceptual_architecture"]["components"][0]["id"] = "ghost_module"
+        _assert_rejected(bad_mod, "dangling component module id")
+
+        bad_dref = copy.deepcopy(base)
+        bad_dref["design_brief"]["core_algorithms"][0]["diagram_ref"] = "SEQ-NON-EXISTENT"
+        _assert_rejected(bad_dref, "dangling core_algorithm diagram_ref")
+
+        bad_adr = copy.deepcopy(base)
+        bad_adr["design_brief"]["tradeoffs"][0]["adr_id"] = "ADR-999"
+        _assert_rejected(bad_adr, "dangling tradeoff adr_id")
+
+        for field_setter, mech_title in (
+            (lambda p, t: p["design_brief"]["core_algorithms"][0].__setitem__("title", t), "核心机制 1"),
+            (lambda p, t: p["design_brief"]["conceptual_architecture"]["walkthrough"][0].__setitem__("title", t), "步骤 2"),
+            (lambda p, t: p["design_brief"]["conceptual_architecture"]["components"][0].__setitem__("name", t), "组件 3"),
+            (lambda p, t: p["design_brief"]["tradeoffs"][0].__setitem__("topic", t), "方案 A"),
+        ):
+            mut = copy.deepcopy(base)
+            field_setter(mut, mech_title)
+            _assert_rejected(mut, f"mechanical title {mech_title}")
+
+    def test_four_pass_projection_exports_topo_walkthrough_and_semantic_graph_models(self):
+        from tests.test_arch_logic_delta_direct import sample_v2_plan_dict
+
+        legacy = copy.deepcopy(sample_v2_plan_dict())
+        brief = plan_ir.build_executive_brief_projection(legacy)
+        ca = brief["conceptual_architecture"]
+        self.assertLessEqual(len(ca["selected_module_ids"]), 5)
+        self.assertGreaterEqual(ca["pruned_keep_count"], 1)
+        self.assertEqual(set(ca["topo_order"]), set(ca["selected_module_ids"]))
+        self.assertTrue(2 <= len(ca["walkthrough"]) <= 4)
+        for wt in ca["walkthrough"]:
+            self.assertTrue(str(wt.get("source_ptr") or "").startswith("architecture.modules["))
+        self.assertIn("保持不变", ca["walkthrough"][-1]["explanation"])
+
+        kinds = set()
+        for alg in brief["core_algorithms"]:
+            gm = alg["graph_model"]
+            kinds.add(gm["kind"])
+            self.assertTrue(gm.get("source_ptr"))
+            for step in alg["steps"]:
+                self.assertNotIn("核心机制 1", step["label"])
+                self.assertNotIn("步骤 1", step["label"])
+                self.assertNotRegex(step["label"], r"^(?:核心机制|机制|步骤)\s*\d+$")
+        self.assertIn("decision_flow", kinds)
+        self.assertIn("state_lifecycle", kinds)
+
+    def test_clean_complete_sentence_and_compact_node_phrase(self):
+        sent = plan_ir._extract_clean_complete_sentence(
+            "将逻辑计划审阅重构为高层审阅台：包含大段细目（①变②图③表④签），并附长说明",
+            max_len=56,
+        )
+        self.assertEqual(sent, "将逻辑计划审阅重构为高层审阅台。")
+        self.assertNotIn("…", sent)
+        self.assertNotIn("...", sent)
+
+        pain = plan_ir._extract_pain_point_sentence(
+            [
+                "logical plan的审阅难度还是很大，你review当前实现，是否和最开始讨论的预期还存在偏差",
+                "还是有很多字，很多的技术细节名词，全部铺开非常难审阅。这个阶段应该是让人审阅高层设计",
+                "ok，当然核心算法也需要披露；都同意",
+            ],
+            fallback="回退句",
+            max_len=68,
+        )
+        self.assertEqual(pain, "还是有很多字，很多的技术细节名词，全部铺开非常难审阅。")
+        self.assertNotIn("都同意", pain)
+        self.assertNotIn("ok", pain.lower())
+
+        gate = plan_ir._compact_node_phrase("规划期表达分层门控与网页主视口信息披露粒度", max_chars=8, is_question=True)
+        self.assertEqual(gate, "表达分层门控?")
+        self.assertNotIn("分叉判据：", gate)
+        self.assertNotIn("…", gate)
+
+        neg = plan_ir._compact_node_phrase("不调整计划源头结构，仅做渲染截断", max_chars=8, is_question=False)
+        self.assertTrue(neg.startswith("不"), f"不得剥离否定前缀: {neg}")
+        self.assertEqual(
+            plan_ir._compact_node_phrase("人类在低认知负荷下完成高层方向与核心算法拍板签字", max_chars=8),
+            "低负荷拍板签字",
+        )
+        self.assertEqual(
+            plan_ir._compact_node_phrase("静态去噪并导出紧凑拓扑与算法三要素", max_chars=9),
+            "导出紧凑拓扑",
+        )
+        self.assertEqual(
+            plan_ir._compact_node_phrase("平铺键值大表与两百屏代码切片", max_chars=8),
+            "平铺键值大表",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

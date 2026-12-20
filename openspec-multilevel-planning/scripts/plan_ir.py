@@ -31,6 +31,171 @@ _TOP_DICT_KEYS = ("symptom", "architecture")
 _TOP_LIST_KEYS = ("adrs", "contracts", "domains")
 _VALID_OPS = frozenset({"add", "modify", "remove", "keep"})
 _VALID_OWNERSHIP_KINDS = frozenset({"authority", "projection"})
+_BRIEF_SKIP_KEYS = frozenset({
+    "id",
+    "adr_id",
+    "diagram_ref",
+    "focus_id",
+    "change",
+    "leaves",
+    "leaf",
+    "diagram_kind",
+    "from",
+    "to",
+})
+_RET_TYPE_PART = (
+    r"[A-Za-z_][A-Za-z0-9_.]*(?:\[[A-Za-z0-9_., |\[\]]+\])?"
+    r"(?:\s*\|\s*[A-Za-z_][A-Za-z0-9_.]*(?:\[[A-Za-z0-9_., |\[\]]+\])?)*"
+)
+_CODE_DEF_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])def\s+[A-Za-z_]\w*\s*\([^()\n]*\)(?:\s*->\s*{_RET_TYPE_PART})?"
+)
+_CODE_TYPED_SIG_RE = re.compile(
+    rf"[A-Za-z_][A-Za-z0-9_.]*\([^()\n]*:\s*[^()\n]+\)(?:\s*->\s*{_RET_TYPE_PART})?"
+)
+_CODE_RET_ARROW_RE = re.compile(rf"\)\s*->\s*{_RET_TYPE_PART}")
+_CODING_KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:id|op|path_prefix|breaking|signature|symbols|leaves|"
+    r"owner|derived_from|invalidated_by|rebuilt_by|failure_post|"
+    r"branch_before|branch_after|shared_prefix)\s*=\s*[^\s,;|，；）)]*"
+)
+_SRC_DIR_PATH_RE = re.compile(
+    r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\."
+    r"(?:py|ts|tsx|js|mjs|go|rs|java|sh|tsv|yaml|yml|json|html|css)(?![A-Za-z0-9_])"
+)
+_SRC_BARE_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_-]+\."
+    r"(?:py|ts|tsx|js|mjs|go|rs|java|sh|tsv|yaml|yml)(?![A-Za-z0-9_])"
+)
+_LEAF_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])\d{2}-[A-Za-z0-9_-]+#\d{2}\.\d+(?![A-Za-z0-9_])"
+)
+_MECHANICAL_TITLE_RE = re.compile(
+    r"^(?:核心机制|机制|步骤|阶段|方案|备选|模块|组件)\s*[0-9一二三四五六七八九十A-Za-z]+$"
+)
+_SEMANTIC_COLON_SPLIT_RE = re.compile(r"^([^：:]{2,16})[：:](.+)$")
+_SEMANTIC_FORK_RE = re.compile(r"围绕关键分叉点「([^」]+)」")
+_SEMANTIC_SWITCH_RE = re.compile(r"由「[^」]*」切换为「([^」]+)」")
+_SEMANTIC_TRANSITION_RE = re.compile(r"由\s*[^\s经]+\s*经「([^」]+)」迁至\s*[^\s：:；;]+")
+_SEMANTIC_LEAD_FILLER_RE = re.compile(
+    r"^(?:当|在|通过|若|如果|为了|对于|根据|针对|基于|并且|同时|以及|新开|重建|当前|任意时刻)\s*"
+)
+_STATE_EXACT_ZH = {
+    "BRIEF_VALIDATING": "简报校验态",
+    "BRIEF_REJECTED": "校验拒绝态",
+    "FOUR_ACT_READY_TO_SIGN": "四幕待签态",
+    "DRAFT_CRITIQUE_ACTIVE": "批注草稿态",
+    "FEEDBACK_PERSISTED": "反馈落盘态",
+    "SIGNED_LOCKED": "已签锁定态",
+    "EMPTY": "初始空态",
+    "POPULATED": "已写入态",
+    "REJECTED": "异常拒绝态",
+    "PENDING": "待处理态",
+    "READY": "就绪待办态",
+    "RUNNING": "执行运行态",
+    "DONE": "已完成态",
+    "FAILED": "执行失败态",
+    "ERROR": "异常中断态",
+    "CANCELLED": "已取消态",
+    "EXPIRED": "已过期态",
+}
+_STATE_TOKEN_ZH = {
+    "brief": "简报",
+    "validating": "校验",
+    "validate": "校验",
+    "validation": "校验",
+    "ready": "待签",
+    "sign": "签",
+    "signed": "已签",
+    "lock": "锁",
+    "locked": "锁定",
+    "draft": "草稿",
+    "critique": "批注",
+    "review": "审阅",
+    "active": "活跃",
+    "feedback": "反馈",
+    "persisted": "落盘",
+    "persist": "落盘",
+    "rejected": "拒绝",
+    "reject": "拒绝",
+    "empty": "空",
+    "populated": "已写",
+    "dirty": "脏写",
+    "clean": "干净",
+    "pending": "待办",
+    "waiting": "等待",
+    "wait": "等待",
+    "running": "运行",
+    "done": "完成",
+    "complete": "完成",
+    "completed": "完成",
+    "failed": "失败",
+    "fail": "失败",
+    "error": "异常",
+    "abort": "中止",
+    "cancel": "取消",
+    "cancelled": "取消",
+    "expired": "过期",
+    "init": "初始",
+    "initial": "初始",
+    "idle": "空闲",
+    "open": "打开",
+    "closed": "关闭",
+    "four": "四幕",
+    "act": "",
+    "to": "",
+    "and": "",
+    "or": "",
+    "the": "",
+    "in": "",
+    "of": "",
+    "state": "",
+}
+_BRIEF_NOISE_PATTERNS = (
+    (
+        "源码文件路径",
+        re.compile(
+            r"[A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|mjs|go|rs|java|sh|tsv|yaml|yml)(?![A-Za-z0-9_])"
+        ),
+    ),
+    ("函数定义签名", re.compile(r"(?<![A-Za-z0-9_])def\s+[A-Za-z_]\w*\s*\(")),
+    (
+        "函数类型签名",
+        re.compile(
+            rf"[A-Za-z_][A-Za-z0-9_.]*\([^()\n]*:\s*[\w\[\]| ,.]+\)\s*(?:->\s*{_RET_TYPE_PART})?"
+        ),
+    ),
+    ("返回值类型标注", _CODE_RET_ARROW_RE),
+    (
+        "机器键值串",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:id|op|path_prefix|breaking|signature|symbols|leaves|"
+            r"owner|derived_from|invalidated_by|rebuilt_by|failure_post|"
+            r"branch_before|branch_after|shared_prefix)\s*="
+        ),
+    ),
+    ("内部叶编号", _LEAF_REF_RE),
+)
+
+
+def strip_coding_noise(text: str) -> str:
+    """确定性剥离字符串中的代码路径、函数签名、机器键值与叶号噪音并规整空白。"""
+    if not isinstance(text, str):
+        text = str(text or "")
+    cleaned = text
+    # 先剥函数签名再剥机器键值，避免 signature=fn(a: str) -> int 在空格处截断残留参数片段。
+    cleaned = _CODE_DEF_RE.sub(" ", cleaned)
+    cleaned = _CODE_TYPED_SIG_RE.sub(" ", cleaned)
+    cleaned = _CODE_RET_ARROW_RE.sub(" ", cleaned)
+    cleaned = _CODING_KV_RE.sub(" ", cleaned)
+    cleaned = _SRC_DIR_PATH_RE.sub(" ", cleaned)
+    cleaned = _SRC_BARE_FILE_RE.sub(" ", cleaned)
+    cleaned = _LEAF_REF_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\(\s*\)|（\s*）", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"([|;/；，,、])\s*(?:[|;/；，,、]\s*)+", r"\1 ", cleaned)
+    cleaned = re.sub(r"^[\s|;/：:，,、-]+|[\s|;/：:，,、-]+$", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 _CONTRACT_DEFAULTS = (
     ("witness", "test"),
     ("leaf", "-"),
@@ -337,6 +502,8 @@ def semantic_hash(plan: dict) -> str:
         locked["schema_version"] = norm.get("schema_version", 3)
         locked["expected_breaks"] = norm.get("expected_breaks", [])
         locked["allow_test_touches"] = bool(norm.get("allow_test_touches", False))
+    if isinstance(norm.get("design_brief"), dict):
+        locked["design_brief"] = norm["design_brief"]
     encoded = json.dumps(locked, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -665,6 +832,67 @@ def derive_review_units(plan: dict) -> list[dict]:
                 "leaves": sm_leaves,
             })
 
+    brief = norm.get("design_brief")
+    if isinstance(brief, dict):
+        bound_diagram_ids: set[str] = set()
+        for seq in core_logic.get("sequences") or []:
+            if isinstance(seq, dict) and _is_nonempty_str(seq.get("id")):
+                bound_diagram_ids.add(str(seq["id"]))
+        for sm in core_logic.get("state_machines") or []:
+            if isinstance(sm, dict) and _is_nonempty_str(sm.get("id")):
+                bound_diagram_ids.add(str(sm["id"]))
+        existing_unit_ids = {u["unit_id"] for u in units}
+        for alg_idx, alg in enumerate(brief.get("core_algorithms") or []):
+            if not isinstance(alg, dict):
+                continue
+            dref = _clean_text(alg.get("diagram_ref"))
+            if dref in bound_diagram_ids and (
+                f"unit:sequence:{dref}" in existing_unit_ids
+                or f"unit:state_machine:{dref}" in existing_unit_ids
+            ):
+                continue
+            raw_alg_id = alg.get("id", "")
+            alg_id = str(raw_alg_id) if _is_nonempty_str(raw_alg_id) else f"alg-{alg_idx}"
+            alg_unit_id = f"unit:algorithm:{alg_id}"
+            if alg_unit_id in existing_unit_ids:
+                continue
+            existing_unit_ids.add(alg_unit_id)
+            alg_cp_id = f"algorithm:{alg_id}"
+            pre = _clean_text(alg.get("preconditions"))
+            mechs = [_clean_text(m) for m in (alg.get("core_mechanics") or []) if _clean_text(m)]
+            inv = _clean_text(alg.get("invariants"))
+            detail_parts = []
+            if pre:
+                detail_parts.append(f"输入前提：{pre}")
+            if mechs:
+                detail_parts.append(f"核心机制：{'；'.join(mechs)}")
+            if inv:
+                detail_parts.append(f"边界与不变量：{inv}")
+            alg_cp = {
+                "id": alg_cp_id,
+                "unit_id": alg_unit_id,
+                "category": "algorithm",
+                "title": f"核心算法 {alg_id}：{alg.get('title', '')}".strip(),
+                "detail": "；".join(detail_parts),
+                "leaves": [str(x) for x in (alg.get("leaves") or []) if _is_nonempty_str(x)],
+            }
+            alg_unit_leaves = _collect_unit_leaves([alg_cp])
+            units.append({
+                "unit_id": alg_unit_id,
+                "kind": "algorithm",
+                "view_id": "view-logic",
+                "target_id": f"alg-{alg_id}",
+                "title": f"核心算法 {alg_id}：{alg.get('title', '')}".strip(),
+                "impact_hint": (
+                    f"需核对输入前提、{len(mechs)} 步核心机制与正确性不变量，"
+                    f"{_format_leaves_hint(alg_unit_leaves)}。"
+                ),
+                "high_risk": True,
+                "checkpoint_ids": [alg_cp_id],
+                "checkpoints": [alg_cp],
+                "leaves": alg_unit_leaves,
+            })
+
     return units
 
 
@@ -786,6 +1014,62 @@ def _canonical_ack_checkpoints(plan: dict) -> list[dict]:
                     "detail": reason,
                     "leaves": eb_leaves,
                 })
+
+    brief = norm.get("design_brief")
+    if isinstance(brief, dict):
+        bg = brief.get("background_and_goals") if isinstance(brief.get("background_and_goals"), dict) else {}
+        ca = brief.get("conceptual_architecture") if isinstance(brief.get("conceptual_architecture"), dict) else {}
+        checkpoints.append({
+            "id": "design_brief:overview",
+            "category": "design_brief",
+            "title": "[高层简报] 背景目标与概念架构",
+            "detail": json.dumps(
+                {"background_and_goals": bg, "conceptual_architecture": ca},
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            "leaves": [],
+        })
+        for alg in brief.get("core_algorithms") or []:
+            if not isinstance(alg, dict):
+                continue
+            checkpoints.append({
+                "id": f"design_brief:algorithm:{alg.get('id', '')}",
+                "category": "design_brief_algorithm",
+                "title": f"[核心算法] {alg.get('id', '')}: {alg.get('title', '')}",
+                "detail": json.dumps(
+                    {
+                        "diagram_ref": alg.get("diagram_ref", ""),
+                        "preconditions": alg.get("preconditions", ""),
+                        "core_mechanics": list(alg.get("core_mechanics") or []),
+                        "invariants": alg.get("invariants", ""),
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                "leaves": list(alg.get("leaves") or []),
+            })
+        for tr in brief.get("tradeoffs") or []:
+            if not isinstance(tr, dict):
+                continue
+            checkpoints.append({
+                "id": f"design_brief:tradeoff:{tr.get('adr_id', '')}",
+                "category": "design_brief_tradeoff",
+                "title": f"[方案取舍] {tr.get('adr_id', '')}: {tr.get('topic', '')}",
+                "detail": json.dumps(
+                    {
+                        "chosen": tr.get("chosen", ""),
+                        "rejected": tr.get("rejected", ""),
+                        "impact": tr.get("impact", ""),
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                "leaves": [],
+            })
 
     return checkpoints
 
@@ -1668,6 +1952,293 @@ def _check_dependencies(
     return bad
 
 
+def _check_brief_coding_noise(node, path: str, lines: list[str]) -> int:
+    bad = 0
+    if isinstance(node, dict):
+        for key, val in node.items():
+            if key in _BRIEF_SKIP_KEYS:
+                continue
+            bad += _check_brief_coding_noise(val, f"{path}.{key}", lines)
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            bad += _check_brief_coding_noise(item, f"{path}[{idx}]", lines)
+    elif isinstance(node, str):
+        for label, pattern in _BRIEF_NOISE_PATTERNS:
+            match = pattern.search(node)
+            if match:
+                hit = match.group(0).strip()
+                bad += fail(
+                    lines,
+                    f"plan:高层简报 {path} 混入编码噪音（{label}: {hit}）",
+                    "plan:高层混入编码噪音",
+                )
+                break
+    return bad
+
+
+def _check_mechanical_title(value, path: str, lines: list[str]) -> int:
+    if not _is_nonempty_str(value):
+        return 0
+    cleaned = value.strip()
+    if _MECHANICAL_TITLE_RE.match(cleaned):
+        return fail(
+            lines,
+            f"plan:高层简报 {path} 禁止使用机械序号标题（{cleaned}）",
+            "plan:高层简报失格",
+        )
+    return 0
+
+
+def _check_design_brief(
+    brief,
+    all_leaf_ids: set[str],
+    lines: list[str],
+    architecture=None,
+    core_logic=None,
+    adrs=None,
+) -> int:
+    bad = 0
+    if not isinstance(brief, dict) or len(brief) == 0:
+        return fail(lines, "plan:design_brief 必须为非空对象", "plan:高层简报失格")
+
+    valid_module_ids: set[str] = set()
+    if isinstance(architecture, dict):
+        for mod in architecture.get("modules") or []:
+            if isinstance(mod, dict) and _is_nonempty_str(mod.get("id")):
+                valid_module_ids.add(str(mod["id"]))
+
+    valid_diagram_refs: set[str] = set()
+    if isinstance(core_logic, dict):
+        for seq in core_logic.get("sequences") or []:
+            if isinstance(seq, dict) and _is_nonempty_str(seq.get("id")):
+                valid_diagram_refs.add(str(seq["id"]))
+        for sm in core_logic.get("state_machines") or []:
+            if isinstance(sm, dict) and _is_nonempty_str(sm.get("id")):
+                valid_diagram_refs.add(str(sm["id"]))
+
+    valid_adr_ids: set[str] = set()
+    if isinstance(adrs, list):
+        for adr in adrs:
+            if isinstance(adr, dict) and _is_nonempty_str(adr.get("id")):
+                valid_adr_ids.add(str(adr["id"]))
+
+    bg = brief.get("background_and_goals")
+    if not isinstance(bg, dict):
+        bad += fail(lines, "plan:design_brief 缺少 background_and_goals 对象", "plan:高层简报失格")
+    else:
+        for key, limit in (("pain_point", 180), ("goal", 180), ("scope_boundary", 220)):
+            val = bg.get(key)
+            if not _is_nonempty_str(val):
+                bad += fail(
+                    lines,
+                    f"plan:design_brief.background_and_goals.{key} 必须为非空字符串",
+                    "plan:高层简报失格",
+                )
+            elif len(val.strip()) > limit:
+                bad += fail(
+                    lines,
+                    f"plan:design_brief.background_and_goals.{key} 字数 {len(val.strip())} 超过上限 {limit}",
+                    "plan:高层简报失格",
+                )
+
+    ca = brief.get("conceptual_architecture")
+    if not isinstance(ca, dict):
+        bad += fail(lines, "plan:design_brief 缺少 conceptual_architecture 对象", "plan:高层简报失格")
+    else:
+        overview = ca.get("overview")
+        if not _is_nonempty_str(overview):
+            bad += fail(
+                lines,
+                "plan:design_brief.conceptual_architecture.overview 必须为非空字符串",
+                "plan:高层简报失格",
+            )
+        elif len(overview.strip()) > 220:
+            bad += fail(
+                lines,
+                f"plan:design_brief.conceptual_architecture.overview 字数 {len(overview.strip())} 超过上限 220",
+                "plan:高层简报失格",
+            )
+
+        comps = ca.get("components")
+        if not isinstance(comps, list) or len(comps) == 0:
+            bad += fail(
+                lines,
+                "plan:design_brief.conceptual_architecture.components 必须为非空列表",
+                "plan:高层简报失格",
+            )
+        else:
+            for idx, comp in enumerate(comps):
+                prefix = f"plan:design_brief.conceptual_architecture.components[{idx}]"
+                if not isinstance(comp, dict):
+                    bad += fail(lines, f"{prefix} 必须为对象", "plan:高层简报失格")
+                    continue
+                comp_id = comp.get("id")
+                if not _is_nonempty_str(comp_id):
+                    bad += fail(lines, f"{prefix}.id 必须为非空字符串", "plan:高层简报失格")
+                elif valid_module_ids and str(comp_id) not in valid_module_ids:
+                    bad += fail(
+                        lines,
+                        f"{prefix}.id={comp_id!r} 未在 architecture.modules 中声明（悬空组件外键）",
+                        "plan:高层简报失格",
+                    )
+                for key, limit in (("name", 28), ("responsibility", 140)):
+                    val = comp.get(key)
+                    if not _is_nonempty_str(val):
+                        bad += fail(lines, f"{prefix}.{key} 必须为非空字符串", "plan:高层简报失格")
+                    elif len(val.strip()) > limit:
+                        bad += fail(
+                            lines,
+                            f"{prefix}.{key} 字数 {len(val.strip())} 超过上限 {limit}",
+                            "plan:高层简报失格",
+                        )
+                bad += _check_mechanical_title(comp.get("name"), f"{prefix}.name", lines)
+                chg = comp.get("change")
+                if chg is not None and chg != "" and chg not in _VALID_OPS:
+                    bad += fail(
+                        lines,
+                        f"{prefix}.change={chg!r} 非法，须属于 {sorted(_VALID_OPS)}",
+                        "plan:高层简报失格",
+                    )
+
+        walk = ca.get("walkthrough")
+        if not isinstance(walk, list) or not (2 <= len(walk) <= 5):
+            walk_len = len(walk) if isinstance(walk, list) else -1
+            bad += fail(
+                lines,
+                f"plan:design_brief.conceptual_architecture.walkthrough 步数 {walk_len} 不在 2..5 范围",
+                "plan:高层简报失格",
+            )
+        else:
+            for idx, step in enumerate(walk):
+                prefix = f"plan:design_brief.conceptual_architecture.walkthrough[{idx}]"
+                if not isinstance(step, dict):
+                    bad += fail(lines, f"{prefix} 必须为对象", "plan:高层简报失格")
+                    continue
+                for key, limit in (("title", 40), ("explanation", 200)):
+                    val = step.get(key)
+                    if not _is_nonempty_str(val):
+                        bad += fail(lines, f"{prefix}.{key} 必须为非空字符串", "plan:高层简报失格")
+                    elif len(val.strip()) > limit:
+                        bad += fail(
+                            lines,
+                            f"{prefix}.{key} 字数 {len(val.strip())} 超过上限 {limit}",
+                            "plan:高层简报失格",
+                        )
+                bad += _check_mechanical_title(step.get("title"), f"{prefix}.title", lines)
+
+    algs = brief.get("core_algorithms")
+    if not isinstance(algs, list) or len(algs) == 0:
+        bad += fail(
+            lines,
+            "plan:design_brief.core_algorithms 必须为非空列表",
+            "plan:核心算法披露缺失",
+        )
+    else:
+        for idx, alg in enumerate(algs):
+            prefix = f"plan:design_brief.core_algorithms[{idx}]"
+            if not isinstance(alg, dict):
+                bad += fail(lines, f"{prefix} 必须为对象", "plan:核心算法披露缺失")
+                continue
+            for key in ("id", "title", "preconditions", "invariants"):
+                if not _is_nonempty_str(alg.get(key)):
+                    bad += fail(
+                        lines,
+                        f"{prefix}.{key} 缺失或为空",
+                        "plan:核心算法披露缺失",
+                    )
+            for key, limit in (("title", 60), ("preconditions", 220), ("invariants", 240)):
+                val = alg.get(key)
+                if _is_nonempty_str(val) and len(val.strip()) > limit:
+                    bad += fail(
+                        lines,
+                        f"{prefix}.{key} 字数 {len(val.strip())} 超过上限 {limit}",
+                        "plan:高层简报失格",
+                    )
+            bad += _check_mechanical_title(alg.get("title"), f"{prefix}.title", lines)
+            dref = alg.get("diagram_ref")
+            if dref is not None and str(dref).strip() != "":
+                dref_s = str(dref).strip()
+                if dref_s not in valid_diagram_refs:
+                    bad += fail(
+                        lines,
+                        f"{prefix}.diagram_ref={dref_s!r} 未在 core_logic.sequences/state_machines 中声明（悬空图引用）",
+                        "plan:高层简报失格",
+                    )
+            mechs = alg.get("core_mechanics")
+            if not isinstance(mechs, list) or not (1 <= len(mechs) <= 4):
+                mech_len = len(mechs) if isinstance(mechs, list) else -1
+                bad += fail(
+                    lines,
+                    f"{prefix}.core_mechanics 步数 {mech_len} 不在 1..4 范围",
+                    "plan:核心算法披露缺失",
+                )
+            else:
+                for m_idx, m_val in enumerate(mechs):
+                    if not _is_nonempty_str(m_val):
+                        bad += fail(
+                            lines,
+                            f"{prefix}.core_mechanics[{m_idx}] 必须为非空字符串",
+                            "plan:核心算法披露缺失",
+                        )
+                    elif len(m_val.strip()) > 220:
+                        bad += fail(
+                            lines,
+                            f"{prefix}.core_mechanics[{m_idx}] 字数 {len(m_val.strip())} 超过上限 220",
+                            "plan:高层简报失格",
+                        )
+            alg_leaves = alg.get("leaves")
+            if not _is_nonempty_str_list(alg_leaves):
+                bad += fail(
+                    lines,
+                    f"{prefix}.leaves 必须为非空字符串列表",
+                    "plan:核心算法披露缺失",
+                )
+            elif all_leaf_ids:
+                unknown_leaves = [lf for lf in alg_leaves if lf not in all_leaf_ids]
+                if unknown_leaves:
+                    bad += fail(
+                        lines,
+                        f"{prefix}.leaves 引用未声明叶号 {unknown_leaves}",
+                        "plan:核心算法披露缺失",
+                    )
+
+    if "tradeoffs" in brief and brief.get("tradeoffs") is not None:
+        tradeoffs = brief.get("tradeoffs")
+        if not isinstance(tradeoffs, list) or len(tradeoffs) == 0:
+            bad += fail(
+                lines,
+                "plan:design_brief.tradeoffs 必须为非空列表",
+                "plan:高层简报失格",
+            )
+        else:
+            for idx, item in enumerate(tradeoffs):
+                prefix = f"plan:design_brief.tradeoffs[{idx}]"
+                if not isinstance(item, dict):
+                    bad += fail(lines, f"{prefix} 必须为对象", "plan:高层简报失格")
+                    continue
+                for key in ("adr_id", "topic", "chosen", "rejected", "impact"):
+                    val = item.get(key)
+                    if not _is_nonempty_str(val):
+                        bad += fail(lines, f"{prefix}.{key} 必须为非空字符串", "plan:高层简报失格")
+                    elif len(val.strip()) > 240:
+                        bad += fail(
+                            lines,
+                            f"{prefix}.{key} 字数 {len(val.strip())} 超过上限 240",
+                            "plan:高层简报失格",
+                        )
+                adr_ref = item.get("adr_id")
+                if _is_nonempty_str(adr_ref) and valid_adr_ids and str(adr_ref).strip() not in valid_adr_ids:
+                    bad += fail(
+                        lines,
+                        f"{prefix}.adr_id={adr_ref!r} 未在 adrs 中声明（悬空决策外键）",
+                        "plan:高层简报失格",
+                    )
+                bad += _check_mechanical_title(item.get("topic"), f"{prefix}.topic", lines)
+
+    bad += _check_brief_coding_noise(brief, "design_brief", lines)
+    return bad
+
+
 def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, list[str]]:
     """对计划结构执行规划期静态校验，返回 (rc, verdict_lines)。"""
     lines: list[str] = []
@@ -1712,6 +2283,15 @@ def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, lis
     bad += _check_core_logic(plan.get("core_logic"), lines)
     if isinstance(domains, list) and len(domains) > 0:
         bad += _check_delta_leaf_mapping(plan, all_leaf_ids, lines)
+    if "design_brief" in plan and plan.get("design_brief") is not None:
+        bad += _check_design_brief(
+            plan.get("design_brief"),
+            all_leaf_ids,
+            lines,
+            architecture=plan.get("architecture"),
+            core_logic=plan.get("core_logic"),
+            adrs=plan.get("adrs"),
+        )
 
     if bad:
         return 1, lines
@@ -1942,26 +2522,19 @@ def _archify_component_type(mod: dict) -> str:
 
 
 def _format_module_detail(mod: dict) -> str:
-    parts = [
-        f"id={mod.get('id', '')}",
-        f"op={mod.get('op', 'keep')}",
-        f"path_prefix={mod.get('path_prefix', '')}",
-        f"role={mod.get('role', '')}",
-    ]
-    mod_leaves = [str(x) for x in (mod.get("leaves") or []) if _is_nonempty_str(x)]
-    if mod_leaves:
-        parts.append(f"leaves={','.join(mod_leaves)}")
-    for port in mod.get("ports") or []:
-        if not isinstance(port, dict):
-            continue
-        syms = ",".join(str(s) for s in (port.get("symbols") or []) if _is_nonempty_str(s))
-        p_leaves = ",".join(str(x) for x in (port.get("leaves") or []) if _is_nonempty_str(x))
-        parts.append(
-            f"port[{port.get('name', '')}]: op={port.get('op', 'keep')} "
-            f"breaking={bool(port.get('breaking'))} signature={port.get('signature', '')} "
-            f"symbols={syms} leaves={p_leaves}"
-        )
-    return "\n".join(parts)
+    role = strip_coding_noise(_clean_text(mod.get("role")))
+    op_zh = _OP_LABELS.get(str(mod.get("op") or "keep"), str(mod.get("op") or "保留"))
+    head = f"{role}（{op_zh}）" if role else f"{mod.get('id', '')}（{op_zh}）"
+    ports = [p for p in (mod.get("ports") or []) if isinstance(p, dict)]
+    if not ports:
+        return head
+    port_labels: list[str] = []
+    for port in ports:
+        p_name = _clean_text(port.get("name")) or "port"
+        p_op = _OP_LABELS.get(str(port.get("op") or "keep"), str(port.get("op") or "保留"))
+        brk = "・破坏性" if port.get("breaking") else ""
+        port_labels.append(f"{p_name}（{p_op}{brk}）")
+    return f"{head}；端口：{'、'.join(port_labels)}"
 
 
 def _compact_archify_sublabel(mod: dict) -> str:
@@ -2417,6 +2990,1522 @@ def _build_one_hop_subgraphs(
     return subgraphs
 
 
+def _clip_brief_text(text: str, limit: int) -> str:
+    cleaned = strip_coding_noise(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+_COLLOQUIAL_CLAUSE_RE = re.compile(
+    r"^(?:ok|okay|好的?|嗯+|没问题|当然|都同意|我?都同意|我?都赞同|追问卡的建议我都同意|就这样定?|可以了?)$",
+    re.IGNORECASE,
+)
+_COLLOQUIAL_PREFIX_RE = re.compile(
+    r"^(?:ok|okay|好的?|嗯+)(?:[，,\s]+(?:当然|没问题|好))?[，,\s]*",
+    re.IGNORECASE,
+)
+_COLLOQUIAL_SUFFIX_RE = re.compile(
+    r"(?:[；;，,\s]+(?:追问卡的建议我都同意|我?都同意|我?都赞同|没问题|就这样定?|可以了?|ok|okay))+$",
+    re.IGNORECASE,
+)
+_PAREN_ENUM_RE = re.compile(r"[（(][^（）()]*[①②③④⑤⑥⑦⑧⑨⑩][^（）()]*[）)]")
+_PAREN_LONG_LIST_RE = re.compile(r"[（(][^（）()]{10,}[）)]")
+_LEADING_NO_RE = re.compile(r"^(?:不会|不能|不可|不)\s*[—\-－:：，,、]+\s*")
+_NODE_ROLE_PREFIX_RE = re.compile(
+    r"^(?:分叉判据|路径切换|状态跃迁|前提|守恒|核心判据|新路径|旧路径|输入前提|边界不变量)[：:]\s*"
+)
+_NODE_MODIFIER_PREFIX_RE = re.compile(
+    r"^(?:围绕关键分叉点|规划期|审阅期|运行期|执行期|网页主视口|主视口|人类在|系统在|智能体在|在主视口|继续在|将每项|通过|基于|按新设计)"
+)
+_NODE_WEAK_ADJ_TAIL = ("高层", "底层", "核心", "关键", "唯一", "默认", "全部", "新", "旧", "静", "动")
+_NODE_TRAIL_JUNK_CHARS = set("的与和及并或、＋+-/：:；;，,（(分负于至在从由将把对往向是")
+
+
+def _strip_colloquial_and_parens(text: str, strip_leading_no: bool = False) -> str:
+    s = strip_coding_noise(_clean_text(text))
+    if not s:
+        return ""
+    s = _PAREN_ENUM_RE.sub("", s)
+    # 若括号内包含多项列举或说明过长（易触发半截括号），统一剥离，保留主干。
+    s = _PAREN_LONG_LIST_RE.sub("", s)
+    # 剥离未闭合的残余括号片段。
+    s = re.sub(r"[（(][^（）()]*$", "", s)
+    s = _COLLOQUIAL_PREFIX_RE.sub("", s)
+    s = _COLLOQUIAL_SUFFIX_RE.sub("", s)
+    if strip_leading_no:
+        s = _LEADING_NO_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip(" \t\r\n；;，,、：:")
+    return s
+
+
+def _ensure_complete_period(sentence: str) -> str:
+    s = sentence.strip(" \t\r\n，,、：:；;…")
+    s = re.sub(r"\.{2,}$", "", s).rstrip(" \t\r\n，,、：:；;…")
+    if not s:
+        return ""
+    if s[-1] not in "。！？!?":
+        s += "。"
+    return s
+
+
+def _extract_clean_complete_sentence(
+    text: str,
+    max_len: int = 72,
+    strip_leading_no: bool = False,
+) -> str:
+    """提炼完整干净的中文主干句：剔除口语确认词与括号长枚举，按句/分句边界收尾并加句号，绝不输出半截省略号。"""
+    cleaned = _strip_colloquial_and_parens(text, strip_leading_no=strip_leading_no)
+    if not cleaned:
+        return ""
+
+    raw_segs = [seg.strip(" \t，,、：:") for seg in re.split(r"[。！？!?；;]+", cleaned) if seg.strip(" \t，,、：:")]
+    segs = [seg for seg in raw_segs if not _COLLOQUIAL_CLAUSE_RE.match(seg) and len(seg) >= 4]
+    candidate = segs[0] if segs else cleaned
+    candidate = _COLLOQUIAL_PREFIX_RE.sub("", candidate)
+    candidate = _COLLOQUIAL_SUFFIX_RE.sub("", candidate).strip(" \t，,、：:")
+    if not candidate:
+        return ""
+
+    # 若句首是“核心主题：展开长清单”，优先提炼冒号前完整主干句。
+    colon_pos = -1
+    for sep in ("：", ":"):
+        pos = candidate.find(sep)
+        if pos != -1 and (colon_pos == -1 or pos < colon_pos):
+            colon_pos = pos
+    if colon_pos >= 8 and colon_pos <= max_len:
+        head = candidate[:colon_pos].strip(" \t，,、：:")
+        if len(head) >= 8:
+            return _ensure_complete_period(head)
+
+    if len(candidate) <= max_len:
+        return _ensure_complete_period(candidate)
+
+    # 超长单句按分句边界干净收尾，绝不截断在半个词或半个括号内。
+    budget = max(12, max_len - 1)
+    clauses = re.split(r"([，,、])", candidate)
+    acc = ""
+    best = ""
+    for part in clauses:
+        if not part:
+            continue
+        if part in "，,、":
+            if acc and len(acc) <= budget:
+                best = acc
+            acc += part
+        else:
+            if len(acc) + len(part) <= budget:
+                acc += part
+                best = acc
+            else:
+                break
+    if best and len(best) >= 8:
+        return _ensure_complete_period(best)
+
+    # 兜底仍无逗号边界时，向后退回首个完整中文子串并剔除悬空虚字，不加省略号。
+    head = candidate[:budget].rstrip(" \t，,、：:")
+    while len(head) > 8 and head[-1] in _NODE_TRAIL_JUNK_CHARS:
+        head = head[:-1].rstrip()
+    return _ensure_complete_period(head or candidate[:budget])
+
+
+def _extract_pain_point_sentence(
+    quote_parts: list[str],
+    fallback: str,
+    max_len: int = 68,
+) -> str:
+    """从多条用户原话中挑出最具信息量的完整痛点陈述句，跳过口语确认与元指令问句。"""
+    pain_hits = ("难", "多", "铺开", "冗长", "混淆", "缺失", "乱", "挤", "慢", "失步", "报错", "失败", "无法", "崩", "溢", "重", "高", "不", "太")
+    meta_noise = ("review", "是否", "偏差", "预期", "细化", "完善", "讨论")
+    candidates: list[tuple[int, int, str]] = []
+    idx = 0
+    for q in quote_parts:
+        raw = _strip_colloquial_and_parens(q)
+        if not raw:
+            continue
+        for seg in re.split(r"[。！？!?；;]+", raw):
+            s = _COLLOQUIAL_PREFIX_RE.sub("", seg)
+            s = _COLLOQUIAL_SUFFIX_RE.sub("", s).strip(" \t，,、：:")
+            if len(s) < 8 or _COLLOQUIAL_CLAUSE_RE.match(s):
+                continue
+            score = 0
+            for tok in pain_hits:
+                if tok in s:
+                    score += 2
+            lower_s = s.lower()
+            for tok in meta_noise:
+                if tok in lower_s:
+                    score -= 4
+            if "？" in seg or "?" in seg:
+                score -= 3
+            if 12 <= len(s) <= max_len:
+                score += 3
+            candidates.append((score, -idx, s))
+            idx += 1
+    if candidates:
+        candidates.sort(reverse=True)
+        chosen = _extract_clean_complete_sentence(candidates[0][2], max_len=max_len)
+        if chosen:
+            return chosen
+    return _extract_clean_complete_sentence(fallback, max_len=max_len)
+
+
+def _split_non_bigram_sep(text: str, seps: str) -> list[str]:
+    """按给定单字符分隔符切分中文词组，但跳过双字实词内部（如并排/并行/参与）。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch in seps:
+            prev_bg = text[i - 1 : i + 1] if i > 0 else ""
+            next_bg = text[i : i + 2]
+            if prev_bg in _TRIM_BOUNDARY_SKIP_BIGRAMS or next_bg in _TRIM_BOUNDARY_SKIP_BIGRAMS:
+                buf.append(ch)
+                continue
+            seg = "".join(buf).strip(" \t，,、：:；;＋+-")
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip(" \t，,、：:；;＋+-")
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _compact_node_phrase(
+    text: str,
+    max_chars: int = 8,
+    is_question: bool = False,
+) -> str:
+    """为图节点提炼完整、无修饰前缀、无残字的紧凑中文核心词组（绝不硬劈词语或加省略号）。"""
+    eff_max = max(3, max_chars - 1) if is_question else max(3, max_chars)
+    cleaned = strip_coding_noise(_clean_text(text)).strip(" \t\r\n。；;，,、：:？?")
+    if not cleaned:
+        return "关键判定?" if is_question else "核心节点"
+
+    # 先抽取结构化句式内的引号核心词干。
+    m_fork = _SEMANTIC_FORK_RE.search(cleaned)
+    if m_fork:
+        cleaned = m_fork.group(1).strip()
+    m_switch = _SEMANTIC_SWITCH_RE.search(cleaned)
+    if m_switch:
+        cleaned = m_switch.group(1).strip()
+    m_tr = _SEMANTIC_TRANSITION_RE.search(cleaned)
+    if m_tr:
+        cleaned = m_tr.group(1).strip()
+
+    cleaned = _NODE_ROLE_PREFIX_RE.sub("", cleaned)
+    cleaned = re.sub(r"[（(][^（）()]*[）)]", "", cleaned)
+    cleaned = re.sub(r"[（(][^（）()]*$", "", cleaned)
+    cleaned = cleaned.replace("？", "").replace("?", "").strip(" \t。；;，,、：:")
+
+    # 若含冒号“主题：详述”，优先取冒号前完整核心主题。
+    m_colon = _SEMANTIC_COLON_SPLIT_RE.match(cleaned)
+    if m_colon and len(m_colon.group(1).strip()) >= 4:
+        cleaned = m_colon.group(1).strip()
+
+    # 若含“A下完成B”句式（如“低认知负荷下完成高层方向与核心算法拍板签字，或以…”），只看主句并凝练核心动作。
+    main_clause = re.split(r"[，,；;]", cleaned, maxsplit=1)[0].strip()
+    m_done = re.search(r"(.{2,10})下完成(.+)", main_clause)
+    if m_done:
+        cond = _NODE_MODIFIER_PREFIX_RE.sub("", m_done.group(1)).strip()
+        cond = cond.replace("低认知负荷", "低负荷")
+        tail_parts = _split_non_bigram_sep(m_done.group(2), "与及和或、")
+        act = tail_parts[-1] if tail_parts else m_done.group(2).strip()
+        act = act.replace("高层方向", "").replace("核心算法", "") if len(cond) + len(act) > eff_max else act
+        if len(act) > eff_max and len(act) >= 4:
+            act = act[-4:]
+        combo = (cond + act).strip()
+        if 3 <= len(combo) <= eff_max:
+            return (combo + "?") if is_question else combo
+        if 3 <= len(act) <= eff_max:
+            return (act + "?") if is_question else act
+
+    # 先截取首主干分句，避免后续“，或…”/“，但…”从句夺走主语核心。
+    if len(main_clause) >= 4 and len(cleaned) > eff_max:
+        cleaned = main_clause
+
+    # 剥除常见前缀修饰语（保留否定词与语义核心词干）。
+    for _ in range(3):
+        nxt = _NODE_MODIFIER_PREFIX_RE.sub("", cleaned).strip(" \t，,、：:")
+        if nxt == cleaned or len(nxt) < 4:
+            break
+        cleaned = nxt
+
+    if len(cleaned) <= eff_max:
+        res = cleaned.rstrip("的与和及并或、")
+        res = res or cleaned[:eff_max]
+        return (res + "?") if is_question else res
+
+    # 若含紧凑“A并B”串联动作（如“静态去噪并导出紧凑拓扑…”且前段 <= 5 字），优先取结果性动作 B。
+    bing_parts = _split_non_bigram_sep(cleaned, "并")
+    if len(bing_parts) == 2 and len(bing_parts[0]) <= 5 and len(bing_parts[1]) >= 4:
+        cleaned = bing_parts[1].strip()
+        if len(cleaned) <= eff_max:
+            res = cleaned.rstrip("的与和及并或、")
+            return (res + "?") if is_question else res
+
+    # 常见可省冗余方向词/程度词压缩。
+    for old_w, new_w in (
+        ("左右并排", "并排"),
+        ("低认知负荷", "低负荷"),
+        ("三要素机理卡", "机理卡"),
+        ("唯一默认折叠", "折叠"),
+        ("底层契约", "契约"),
+        ("核心算法", "算法"),
+        ("网页主视口", "主视口"),
+        ("源代码", "代码"),
+        ("两百余屏", "百屏"),
+        ("两百屏", "长"),
+        ("调整计划", "调"),
+        ("计划契约中", ""),
+    ):
+        if len(cleaned) > eff_max and old_w in cleaned:
+            cand = cleaned.replace(old_w, new_w)
+            if len(cand) >= 4:
+                cleaned = cand
+
+    if len(cleaned) <= eff_max:
+        res = cleaned.rstrip("的与和及并或、")
+        return (res + "?") if is_question else res
+
+    # 按连词与标点切分，优先首/名词中心词完整的 4..eff_max 分句（跳过“四幕高层”等形容词尾残段）。
+    segs = _split_non_bigram_sep(cleaned, "与及和或、，,＋+")
+    if len(segs) >= 2:
+        norm_segs: list[str] = []
+        for seg in segs:
+            s_clean = seg
+            for _ in range(2):
+                nxt = _NODE_MODIFIER_PREFIX_RE.sub("", s_clean).strip()
+                if nxt == s_clean or len(nxt) < 4:
+                    break
+                s_clean = nxt
+            for old_w, new_w in (("左右并排", "并排"), ("低认知负荷", "低负荷"), ("底层契约", "契约")):
+                if len(s_clean) > eff_max and old_w in s_clean:
+                    s_clean = s_clean.replace(old_w, new_w)
+            s_clean = s_clean.rstrip("的与和及并或、")
+            if s_clean:
+                norm_segs.append(s_clean)
+        # 首选完整长度合规且不以弱形容词结尾的分句（如跳过“四幕高层”而选“核心算法审阅台”/“审阅台”）。
+        for sc in norm_segs:
+            if 4 <= len(sc) <= eff_max and not sc.endswith(_NODE_WEAK_ADJ_TAIL):
+                return (sc + "?") if is_question else sc
+        for sc in norm_segs:
+            if 4 <= len(sc) <= eff_max:
+                if len(sc) <= 4 and sc.endswith(_NODE_WEAK_ADJ_TAIL) and len(norm_segs) >= 2:
+                    # 取下一分句尾部中心名词短语与前半前缀合并尝试（如 四幕 + 审阅台）。
+                    nxt_tail = norm_segs[1]
+                    for strip_head in ("核心算法", "底层", "高层", "关键", "唯一"):
+                        if nxt_tail.startswith(strip_head) and len(nxt_tail) - len(strip_head) >= 2:
+                            nxt_tail = nxt_tail[len(strip_head):]
+                            break
+                    merged = sc[:2] + nxt_tail
+                    if 4 <= len(merged) <= eff_max:
+                        return (merged + "?") if is_question else merged
+                return (sc + "?") if is_question else sc
+        first = norm_segs[0] if norm_segs else segs[0]
+        for pref in ("源头校验", "规划源头", "源头", "高层", "网页", "默认", "继续", "直接", "彻底", "自动", "将每项", "在"):
+            if first.startswith(pref) and 4 <= len(first) - len(pref) <= eff_max:
+                res = first[len(pref):].rstrip("的与和及并或、")
+                return (res + "?") if is_question else res
+        cleaned = first
+
+    # 最后仅按完整中文字符边界收束（先去虚字前缀/后缀，绝不加省略号制造半截残词感）。
+    for pref in ("源头校验", "规划源头", "单轴同序", "规划", "源头", "网页", "高层", "默认", "自动", "静态", "继续", "直接", "将", "在"):
+        if len(cleaned) > eff_max and cleaned.startswith(pref) and len(cleaned) - len(pref) >= 4:
+            cleaned = cleaned[len(pref):]
+    if len(cleaned) <= eff_max:
+        res = cleaned.rstrip("的与和及并或、")
+        return (res + "?") if is_question else res
+
+    cut = eff_max
+    while cut >= 4 and cut < len(cleaned) and cleaned[cut - 1 : cut + 1] in _TRIM_COMMON_BIGRAMS:
+        cut -= 1
+    head = cleaned[:cut]
+    while len(head) > 4 and head[-1] in _NODE_TRAIL_JUNK_CHARS:
+        head = head[:-1]
+    res = head or cleaned[:eff_max]
+    return (res + "?") if is_question else res
+
+
+_TRIM_BOUNDARY_CHARS = "与及和并或、＋+"
+_TRIM_BOUNDARY_SKIP_BIGRAMS = frozenset({
+    "并排", "并行", "并发", "并列", "并入", "并存", "并轨", "并联",
+    "合并", "归并", "一并", "兼并", "并且",
+    "和解", "和平", "总和", "求和", "饱和", "温和", "柔和", "亲和",
+    "参与", "赋予", "给予", "授予", "赠与", "相与", "付与",
+    "涉及", "提及", "波及", "触及", "以及",
+    "或者", "和或",
+})
+_TRIM_TRAILING_FRAGMENTS = set("与和及并或的在从由将把对往向于至右左字数网预删快契算背常唯设提新零分负")
+_TRIM_COMMON_BIGRAMS = frozenset({
+    "网页", "预算", "删除", "契约", "算法", "背景", "常驻", "唯一", "设计",
+    "快捷", "四幕", "视图", "编译", "简报", "门控", "分层", "校验", "状态",
+    "草稿", "批注", "按钮", "模块", "边界", "结构", "收敛", "折叠", "附录",
+    "流程", "分叉", "主视", "信息", "披露", "粒度", "规划", "源头", "静态",
+    "去噪", "拓扑", "核心", "要素", "机理", "兼容", "投影", "底座", "职责",
+    "切换", "跃迁", "判据", "前提", "守恒", "回收", "回退", "落盘", "签字",
+    "编码", "工单", "同序", "三要", "负荷", "拍板", "噪音", "切片", "大表",
+    "分层", "分离", "认知", "表达", "画布",
+})
+_ROLE_PREFIX_RE = re.compile(r"^(?:分叉判据|路径切换|状态跃迁|前提|守恒)：")
+
+
+def _smart_trim_zh(text: str, max_len: int) -> str:
+    """自然语义收束中文短标题：优先连词/标点边界，确需截断时避开双字词中间并附省略号。"""
+    s = _clean_text(text).strip(" \t\r\n。；;，,、：:？?")
+    if not s or max_len <= 0:
+        return ""
+    for open_p, close_p in (("（", "）"), ("(", ")")):
+        p_idx = s.find(open_p)
+        if p_idx >= 3 and (p_idx <= max_len or close_p not in s[p_idx + 1:]):
+            s = s[:p_idx].strip(" \t。；;，,、：:？?")
+            break
+    if len(s) <= max_len:
+        return s
+
+    min_break = 4 if max_len > 7 else 2
+    best_break = -1
+    for i in range(min_break, min(len(s), max_len + 1)):
+        ch = s[i]
+        if ch not in _TRIM_BOUNDARY_CHARS:
+            continue
+        prev_bg = s[i - 1 : i + 1] if i > 0 else ""
+        next_bg = s[i : i + 2]
+        if prev_bg in _TRIM_BOUNDARY_SKIP_BIGRAMS or next_bg in _TRIM_BOUNDARY_SKIP_BIGRAMS:
+            if prev_bg in ("以及", "并且", "或者", "和或") and i - 1 >= min_break:
+                best_break = i - 1
+            continue
+        best_break = i
+    if best_break >= min_break:
+        cand = s[:best_break].strip(" \t。；;，,、：:＋+-/（(")
+        if len(cand) >= min_break:
+            return cand
+
+    if max_len == 1:
+        return s[:1]
+    cut = max_len - 1
+    while cut >= 3 and s[cut - 1 : cut + 1] in _TRIM_COMMON_BIGRAMS:
+        cut -= 1
+    head = s[:cut].rstrip(" \t。；;，,、：:＋+-/（(")
+    while len(head) > 3 and head[-1] in _TRIM_TRAILING_FRAGMENTS:
+        head = head[:-1].rstrip(" \t。；;，,、：:＋+-/（(")
+    if not head:
+        head = s[: max(1, max_len - 1)].rstrip()
+    return head + "…"
+
+
+def _extract_semantic_title(text: str, kind_hint: str = "") -> str:
+    """确定性动宾短语提取器：把陈述句精炼为 6~14 字语义短标题，杜绝机械序号、冗余前缀与半截残词。"""
+    cleaned = strip_coding_noise(_clean_text(text)).strip(" \t\r\n。；;，,、")
+    if not cleaned:
+        return {
+            "precondition": "前置条件核验",
+            "invariant": "契约守恒收口",
+            "gate": "分叉条件校验",
+            "entry": "接收变更输入",
+            "legacy": "阻断旧路径违例",
+        }.get(kind_hint, "核心状态校验")
+
+    m_fork = _SEMANTIC_FORK_RE.search(cleaned)
+    if m_fork:
+        core = m_fork.group(1).strip(" \t。；;，,")
+        return _compact_node_phrase(core, max_chars=12, is_question=False)
+
+    m_switch = _SEMANTIC_SWITCH_RE.search(cleaned)
+    if m_switch:
+        core = m_switch.group(1).strip(" \t。；;，,")
+        return _compact_node_phrase(core, max_chars=12, is_question=False)
+
+    m_tr = _SEMANTIC_TRANSITION_RE.search(cleaned)
+    if m_tr:
+        core = m_tr.group(1).strip(" \t。；;，,")
+        return _compact_node_phrase(core, max_chars=12, is_question=False)
+
+    m_colon = _SEMANTIC_COLON_SPLIT_RE.match(cleaned)
+    if m_colon:
+        head = m_colon.group(1).strip(" \t")
+        if 2 <= len(head) <= 16 and not _MECHANICAL_TITLE_RE.match(head):
+            return _smart_trim_zh(head, 14)
+
+    clauses = [c.strip(" \t") for c in re.split(r"[，；。、;]+", cleaned) if c.strip(" \t")]
+    phrase = clauses[0] if clauses else cleaned
+    for _ in range(3):
+        nxt = _SEMANTIC_LEAD_FILLER_RE.sub("", phrase).strip()
+        if nxt == phrase:
+            break
+        phrase = nxt
+    phrase = re.sub(r"^(?:视图|服务|模块|本地)?实例(?:完成初始化并)?", "", phrase)
+    phrase = re.sub(r"^计划契约中", "", phrase)
+    phrase = re.sub(r"^主视口(?:自上而下)?", "", phrase)
+    phrase = re.sub(r"^写入请求直接提交至", "直写", phrase)
+    phrase = re.sub(r"直接读取", "直读", phrase)
+    phrase = re.sub(r"最新提交状态", "最新状态", phrase)
+    phrase = re.sub(r"唯一归属", "归属", phrase)
+    phrase = phrase.strip(" \t。；;，,、：:")
+
+    if len(phrase) < 4 and len(clauses) > 1:
+        merged = f"{phrase}{clauses[1]}"
+        phrase = merged.strip(" \t。；;，,、：:")
+    phrase = _smart_trim_zh(phrase, 14)
+    if not phrase or _MECHANICAL_TITLE_RE.match(phrase):
+        return {
+            "precondition": "前置条件核验",
+            "invariant": "契约守恒收口",
+            "gate": "分叉条件校验",
+            "entry": "接收变更输入",
+            "legacy": "阻断旧路径违例",
+        }.get(kind_hint, "核心状态校验")
+    return phrase
+
+
+def _clamp_label(text: str, limit: int, fallback: str) -> str:
+    cleaned = strip_coding_noise(_clean_text(text)).strip(" \t\r\n。；;，,、：:")
+    if not cleaned:
+        return fallback
+    return _smart_trim_zh(cleaned, limit) or fallback
+
+
+def _humanize_state_label(raw_state: str, transitions: list[dict] | None = None, limit: int = 9) -> str:
+    """将英文枚举状态名程序化映射为 <= 9 字中文简洁状态名。"""
+    raw = str(raw_state or "").strip()
+    if not raw:
+        return "未知状态"
+    if re.search(r"[\u4e00-\u9fff]", raw):
+        return _clamp_label(raw, limit, "受控状态")
+    upper = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_").upper()
+    if upper in _STATE_EXACT_ZH:
+        return _STATE_EXACT_ZH[upper][:limit]
+    tokens = [tok.lower() for tok in upper.split("_") if tok]
+    zh_parts: list[str] = []
+    for tok in tokens:
+        mapped = _STATE_TOKEN_ZH.get(tok)
+        if mapped:
+            zh_parts.append(mapped)
+        elif mapped is None and tok.isalpha() and len(tok) <= 6:
+            zh_parts.append(tok.capitalize())
+    joined = "".join(zh_parts)
+    if joined:
+        if not joined.endswith("态") and len(joined) < limit:
+            joined += "态"
+        return joined[:limit]
+    if transitions:
+        for tr in transitions:
+            if not isinstance(tr, dict):
+                continue
+            if str(tr.get("to_state") or "").strip() == raw:
+                ev = _extract_semantic_title(str(tr.get("event") or ""), kind_hint="mechanic")
+                if ev:
+                    return (ev[: max(1, limit - 1)] + "态")[:limit]
+    return _clamp_label(raw, limit, "受控状态")
+
+
+def _infer_sm_node_type(raw_state: str, is_initial: bool, has_outgoing: bool) -> str:
+    low = str(raw_state or "").lower()
+    if is_initial:
+        return "start"
+    if any(k in low for k in ("fail", "err", "reject", "cancel", "expire", "abort", "drift", "stale", "block", "异常", "拒绝", "失败")):
+        return "failure"
+    if any(k in low for k in ("wait", "pause", "hold", "pending", "unsigned", "ready", "待签", "等待")):
+        return "waiting"
+    if any(k in low for k in ("review", "check", "decide", "audit", "gate", "verify", "validat", "校验")):
+        return "decision"
+    if not has_outgoing or any(k in low for k in ("done", "complete", "success", "signed", "locked", "ok", "closed", "resolved", "committed", "完成", "锁定")):
+        return "success"
+    return "active"
+
+
+def _build_algorithm_steps(preconditions: str, core_mechanics: list[str], invariants: str) -> list[dict]:
+    pre_raw = _ROLE_PREFIX_RE.sub("", _extract_semantic_title(preconditions, "precondition")).strip()
+    inv_raw = _ROLE_PREFIX_RE.sub("", _extract_semantic_title(invariants, "invariant")).strip()
+    pre_core = _smart_trim_zh(pre_raw, 11)
+    inv_core = _smart_trim_zh(inv_raw, 11)
+    pre_lbl = f"前提：{pre_core}" if pre_core else "前提：前置条件核验"
+    inv_lbl = f"守恒：{inv_core}" if inv_core else "守恒：契约守恒收口"
+    steps: list[dict] = [{"label": pre_lbl, "detail": preconditions}]
+    used_labels: set[str] = {pre_lbl, inv_lbl}
+    suffix_pool = ("校验", "约束", "同步", "收口")
+    for mech in core_mechanics:
+        lbl = _extract_semantic_title(mech, kind_hint="mechanic")
+        if lbl in used_labels:
+            clauses = [c.strip(" \t") for c in re.split(r"[，；。、;]+", strip_coding_noise(_clean_text(mech))) if c.strip(" \t")]
+            for cl in clauses[1:]:
+                cand = _extract_semantic_title(cl, kind_hint="mechanic")
+                if cand and cand not in used_labels:
+                    lbl = cand
+                    break
+        if lbl in used_labels:
+            for suf in suffix_pool:
+                base = _smart_trim_zh(lbl, max(1, 14 - len(suf))).rstrip("…")
+                cand = base + suf
+                if cand not in used_labels:
+                    lbl = cand
+                    break
+        used_labels.add(lbl)
+        steps.append({"label": lbl, "detail": mech})
+    steps.append({"label": inv_lbl, "detail": invariants})
+    return steps
+
+
+def _build_decision_flow_graph_model(
+    alg: dict,
+    seq: dict | None,
+    source_ptr: str,
+) -> dict:
+    """编译面向 decision_flow 双泳道判定分叉图的同源结构化图模型。"""
+    fork = seq.get("fork") if isinstance(seq, dict) and isinstance(seq.get("fork"), dict) else {}
+    prefix_list = seq.get("shared_prefix") if isinstance(seq, dict) and isinstance(seq.get("shared_prefix"), list) else []
+    suffix_list = seq.get("shared_suffix") if isinstance(seq, dict) and isinstance(seq.get("shared_suffix"), list) else []
+    branch_after = fork.get("branch_after") if isinstance(fork.get("branch_after"), list) else []
+    branch_before = fork.get("branch_before") if isinstance(fork.get("branch_before"), list) else []
+
+    pre_src = str(alg.get("preconditions") or "").strip()
+    if prefix_list and isinstance(prefix_list[0], dict) and _clean_text(prefix_list[0].get("action")):
+        entry_raw = _clean_text(prefix_list[0].get("action"))
+        entry_ptr = f"{source_ptr}.shared_prefix[0]"
+    else:
+        entry_raw = pre_src
+        entry_ptr = f"{source_ptr}.preconditions"
+    entry_label = _compact_node_phrase(entry_raw, max_chars=8, is_question=False) or "接收变更输入"
+
+    div_raw = _clean_text(fork.get("divergence_point"))
+    mechs = [str(m).strip() for m in (alg.get("core_mechanics") or []) if str(m).strip()]
+    if div_raw:
+        gate_base = div_raw
+        gate_ptr = f"{source_ptr}.fork.divergence_point"
+    else:
+        gate_base = mechs[0] if mechs else str(alg.get("title") or "")
+        gate_ptr = f"{source_ptr}.core_mechanics[0]"
+    gate_label = _compact_node_phrase(gate_base, max_chars=8, is_question=True)
+    gate_core = gate_label.rstrip("？?")
+
+    action_sources: list[tuple[str, str, str]] = []
+    if branch_after:
+        for idx, b_step in enumerate(branch_after[:2]):
+            if isinstance(b_step, dict):
+                act = _clean_text(b_step.get("action"))
+                if act:
+                    action_sources.append((act, f"{source_ptr}.fork.branch_after[{idx}]", _clean_text(b_step.get("note")) or act))
+    if not action_sources and mechs:
+        non_fork_mechs = [
+            (idx, m_txt)
+            for idx, m_txt in enumerate(mechs)
+            if not m_txt.startswith("围绕关键分叉点")
+        ]
+        chosen_mechs = non_fork_mechs[:2] if non_fork_mechs else list(enumerate(mechs[:2]))
+        for idx, m_txt in chosen_mechs:
+            action_sources.append((m_txt, f"{source_ptr}.core_mechanics[{idx}]", m_txt))
+    if not action_sources:
+        action_sources.append(("执行新路径核心裁决", f"{source_ptr}.core_mechanics[0]", str(alg.get("title") or "")))
+
+    new_actions: list[dict] = []
+    for idx, (act_txt, act_ptr, act_detail) in enumerate(action_sources[:2]):
+        new_actions.append({
+            "id": f"new_act_{idx + 1}",
+            "label": _compact_node_phrase(act_txt, max_chars=8, is_question=False) or "执行新主路径",
+            "detail": _clip_brief_text(act_detail, 90),
+            "change": "added",
+            "source_ptr": act_ptr,
+        })
+
+    inv_raw = str(alg.get("invariants") or "").strip()
+    merge_raw = _clean_text(fork.get("merge_point"))
+    suffix_raw = _clean_text(suffix_list[0].get("action")) if suffix_list and isinstance(suffix_list[0], dict) else ""
+    goal_src = merge_raw or suffix_raw or inv_raw
+    goal_ptr = f"{source_ptr}.fork.merge_point" if merge_raw else (f"{source_ptr}.shared_suffix[0]" if suffix_raw else f"{source_ptr}.invariants")
+    invariant_goal = {
+        "id": "invariant_goal",
+        "label": _compact_node_phrase(goal_src, max_chars=8, is_question=False) or "契约守恒收口",
+        "detail": _clip_brief_text(inv_raw or goal_src, 90),
+        "change": "modified",
+        "source_ptr": goal_ptr,
+    }
+
+    if branch_before and isinstance(branch_before[0], dict):
+        legacy_act = _clean_text(branch_before[0].get("action")) or _clean_text(fork.get("guard_before")) or "阻断违例与双源失步"
+        legacy_note = _clean_text(branch_before[0].get("note")) or _clean_text(fork.get("guard_before")) or "旧路径失步风险"
+        legacy_ptr = f"{source_ptr}.fork.branch_before[0]"
+    else:
+        legacy_act = _clean_text(fork.get("guard_before")) or "阻断违例与双源失步"
+        legacy_note = _clean_text(fork.get("guard_before")) or "旧路径失步风险"
+        legacy_ptr = f"{source_ptr}.fork.guard_before" if fork.get("guard_before") else source_ptr
+
+    blocked_legacy = {
+        "id": "blocked_legacy",
+        "label": _compact_node_phrase(legacy_act, max_chars=8, is_question=False) or "阻断旧路径",
+        "sublabel": _compact_node_phrase(legacy_note, max_chars=7, is_question=False) or "旧路径风险",
+        "detail": _clip_brief_text(legacy_note, 90),
+        "change": "removed",
+        "source_ptr": legacy_ptr,
+    }
+
+    edges: list[dict] = [
+        {"id": "edge_entry_gate", "from": "entry", "to": "decision_gate", "label": "", "variant": "default"},
+        {"id": "edge_gate_new", "from": "decision_gate", "to": new_actions[0]["id"], "label": "新路径", "variant": "emphasis"},
+    ]
+    if len(new_actions) == 2:
+        edges.append({"id": "edge_act_chain", "from": new_actions[0]["id"], "to": new_actions[1]["id"], "label": "", "variant": "emphasis"})
+        edges.append({"id": "edge_act_goal", "from": new_actions[1]["id"], "to": "invariant_goal", "label": "", "variant": "emphasis"})
+    else:
+        edges.append({"id": "edge_act_goal", "from": new_actions[0]["id"], "to": "invariant_goal", "label": "", "variant": "emphasis"})
+    edges.append({"id": "edge_gate_old", "from": "decision_gate", "to": "blocked_legacy", "label": "旧路径", "variant": "dashed"})
+
+    step_count = len(alg.get("steps") or []) or (len(mechs) + 2)
+    step_targets: list[dict] = []
+    for s_idx in range(step_count):
+        if s_idx == 0:
+            step_targets.append({"node_id": "entry", "edge_id": "edge_entry_gate", "source_ptr": entry_ptr})
+        elif s_idx == step_count - 1:
+            step_targets.append({"node_id": "invariant_goal", "edge_id": "edge_act_goal", "source_ptr": goal_ptr})
+        elif s_idx == 1:
+            step_targets.append({"node_id": new_actions[0]["id"], "edge_id": "edge_gate_new", "source_ptr": new_actions[0]["source_ptr"]})
+        elif s_idx == 2 and len(new_actions) == 2:
+            step_targets.append({"node_id": new_actions[1]["id"], "edge_id": "edge_act_chain", "source_ptr": new_actions[1]["source_ptr"]})
+        else:
+            step_targets.append({"node_id": "decision_gate", "edge_id": "edge_gate_old", "source_ptr": gate_ptr})
+
+    return {
+        "kind": "decision_flow",
+        "source_ptr": source_ptr,
+        "lanes": [
+            {"id": "lane_new", "label": "新机制主路径"},
+            {"id": "lane_old", "label": "旧路径阻断"},
+        ],
+        "entry": {
+            "id": "entry",
+            "label": entry_label,
+            "detail": _clip_brief_text(pre_src or entry_raw, 90),
+            "source_ptr": entry_ptr,
+        },
+        "decision_gate": {
+            "id": "decision_gate",
+            "label": gate_label,
+            "detail": _clip_brief_text(div_raw or gate_core, 90),
+            "source_ptr": gate_ptr,
+        },
+        "new_actions": new_actions,
+        "invariant_goal": invariant_goal,
+        "blocked_legacy": blocked_legacy,
+        "edges": edges,
+        "step_targets": step_targets,
+    }
+
+
+def _build_state_lifecycle_graph_model(
+    alg: dict,
+    sm: dict,
+    source_ptr: str,
+) -> dict:
+    """编译面向 Archify v3 lifecycle 状态转移图的同源结构化图模型（<=5态，mainPath 2..3态）。"""
+    all_trs = [t for t in (sm.get("transitions") or []) if isinstance(t, dict)]
+    active_trs = [t for t in all_trs if t.get("op") != "keep"] or all_trs
+    initial_raw = str(sm.get("initial") or "").strip()
+
+    state_order: list[str] = []
+    for tr in active_trs:
+        for k in ("from_state", "to_state"):
+            sv = str(tr.get(k) or "").strip()
+            if sv and sv not in state_order:
+                state_order.append(sv)
+    if initial_raw and initial_raw in state_order:
+        state_order.remove(initial_raw)
+        state_order.insert(0, initial_raw)
+    elif not initial_raw and state_order:
+        initial_raw = state_order[0]
+
+    has_failure = any(
+        _infer_sm_node_type(s, s == initial_raw, True) == "failure"
+        for s in state_order
+    )
+    synth_fail_from = ""
+    if not has_failure and len(state_order) < 5:
+        for tr in active_trs:
+            fp = tr.get("failure_post")
+            if isinstance(fp, dict) and any(_clean_text(fp.get(k)) for k in ("disk", "memory", "retry")):
+                synth_fail_from = str(tr.get("from_state") or "").strip()
+                break
+
+    if len(state_order) > 5:
+        degree: dict[str, int] = {s: 0 for s in state_order}
+        for tr in active_trs:
+            fr, to = str(tr.get("from_state") or "").strip(), str(tr.get("to_state") or "").strip()
+            if fr in degree:
+                degree[fr] += 1
+            if to in degree:
+                degree[to] += 1
+        out_set = {str(t.get("from_state") or "").strip() for t in active_trs}
+        scored = sorted(
+            state_order,
+            key=lambda s: (
+                0 if s == initial_raw else 1,
+                0 if _infer_sm_node_type(s, False, s in out_set) == "failure" else 1,
+                0 if s not in out_set else 1,
+                -degree.get(s, 0),
+                state_order.index(s),
+            ),
+        )
+        keep_set = set(scored[:5])
+        state_order = [s for s in state_order if s in keep_set]
+
+    state_set = set(state_order)
+    used_sids: set[str] = set()
+    raw_to_sid: dict[str, str] = {}
+    for rs in state_order:
+        base_sid = safe_archify_id(f"st_{rs}")
+        sid = base_sid
+        idx = 2
+        while sid in used_sids:
+            sid = safe_archify_id(f"{base_sid}_{idx}")
+            idx += 1
+        used_sids.add(sid)
+        raw_to_sid[rs] = sid
+
+    out_states = {str(t.get("from_state") or "").strip() for t in active_trs if str(t.get("from_state") or "").strip() in state_set and str(t.get("to_state") or "").strip() in state_set}
+    states_out: list[dict] = []
+    for rs in state_order:
+        sid = raw_to_sid[rs]
+        states_out.append({
+            "id": sid,
+            "raw_state": rs,
+            "label": _humanize_state_label(rs, active_trs, limit=9),
+            "type": _infer_sm_node_type(rs, rs == initial_raw, rs in out_states),
+            "source_ptr": f"{source_ptr}.states[{rs}]",
+        })
+
+    transitions_out: list[dict] = []
+    used_tids: set[str] = set()
+    adj: dict[str, list[str]] = {s["id"]: [] for s in states_out}
+    sid_type = {s["id"]: s["type"] for s in states_out}
+    for t_idx, tr in enumerate(active_trs):
+        fr_raw = str(tr.get("from_state") or "").strip()
+        to_raw = str(tr.get("to_state") or "").strip()
+        if fr_raw not in raw_to_sid or to_raw not in raw_to_sid or fr_raw == to_raw:
+            continue
+        fr_id, to_id = raw_to_sid[fr_raw], raw_to_sid[to_raw]
+        base_tid = safe_archify_id(f"tr_{tr.get('id') or f'{fr_raw}_{to_raw}'}")
+        tid = base_tid
+        seq_n = 2
+        while tid in used_tids:
+            tid = safe_archify_id(f"{base_tid}_{seq_n}")
+            seq_n += 1
+        used_tids.add(tid)
+        op = str(tr.get("op") or "keep")
+        variant = "dashed" if (op == "remove" or sid_type.get(to_id) == "failure") else ("emphasis" if op == "add" else "default")
+        change = {"add": "added", "modify": "modified", "remove": "removed"}.get(op, "unchanged")
+        ev_label = _clamp_label(_extract_semantic_title(str(tr.get("event") or ""), "mechanic"), 8, "状态迁移")
+        if ev_label.startswith("状态跃迁："):
+            ev_label = ev_label[5:][:8]
+        fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
+        detail_lines = [
+            f"事件: {_clip_brief_text(strip_coding_noise(_clean_text(tr.get('event') or '')), 28)}",
+            f"动作: {_clip_brief_text(strip_coding_noise(_clean_text(tr.get('action') or '')), 36)}",
+        ]
+        if any(_clean_text(fp.get(k)) for k in ("disk", "memory", "retry")):
+            detail_lines.append("含失败后置三态保护（明细见页尾契约附录）")
+        transitions_out.append({
+            "id": tid,
+            "from": fr_id,
+            "to": to_id,
+            "label": ev_label,
+            "variant": variant,
+            "change": change,
+            "detail": "\n".join(detail_lines),
+            "source_ptr": f"{source_ptr}.transitions[{t_idx}]",
+        })
+        if to_id not in adj[fr_id]:
+            adj[fr_id].append(to_id)
+
+    if synth_fail_from and synth_fail_from in raw_to_sid and len(states_out) < 5:
+        fail_sid = safe_archify_id("st_failure_intercept")
+        states_out.append({
+            "id": fail_sid,
+            "raw_state": "FAILURE_INTERCEPTED",
+            "label": "异常拦截态",
+            "type": "failure",
+            "source_ptr": source_ptr,
+        })
+        transitions_out.append({
+            "id": safe_archify_id("tr_failure_intercept"),
+            "from": raw_to_sid[synth_fail_from],
+            "to": fail_sid,
+            "label": "异常拦截",
+            "variant": "dashed",
+            "change": "added",
+            "detail": "失败后置守卫阻断并回滚",
+            "source_ptr": source_ptr,
+        })
+        adj[fail_sid] = []
+        sid_type[fail_sid] = "failure"
+
+    # 主干严格控制 2..3 态，保障 Archify lifecycle SVG readableWidth <= 760px
+    ordered_sids = [s["id"] for s in states_out]
+    best_path: list[str] = []
+
+    def _dfs(cur: str, path: list[str], seen: set[str]):
+        nonlocal best_path
+        if len(path) > len(best_path):
+            best_path = list(path)
+        if len(path) >= 3:
+            return
+        for nxt in adj.get(cur, ()):
+            if nxt in seen or sid_type.get(nxt) == "failure":
+                continue
+            seen.add(nxt)
+            path.append(nxt)
+            _dfs(nxt, path, seen)
+            path.pop()
+            seen.remove(nxt)
+
+    non_fail_starts = [s for s in ordered_sids if sid_type.get(s) != "failure"]
+    for st_cand in non_fail_starts[:2]:
+        _dfs(st_cand, [st_cand], {st_cand})
+        if len(best_path) >= 3:
+            break
+    if len(best_path) < 2 and len(ordered_sids) >= 2:
+        best_path = ordered_sids[:2]
+
+    step_count = len(alg.get("steps") or []) or 3
+    step_targets: list[dict] = []
+    for s_idx in range(step_count):
+        if s_idx == 0 and transitions_out:
+            step_targets.append({
+                "node_id": transitions_out[0]["from"],
+                "edge_id": transitions_out[0]["id"],
+                "source_ptr": transitions_out[0]["source_ptr"],
+            })
+        elif s_idx == step_count - 1 and best_path:
+            end_sid = best_path[-1]
+            in_tr = next((t for t in transitions_out if t["to"] == end_sid), transitions_out[-1] if transitions_out else None)
+            step_targets.append({
+                "node_id": end_sid,
+                "edge_id": in_tr["id"] if in_tr else "",
+                "source_ptr": f"{source_ptr}.invariants",
+            })
+        elif transitions_out:
+            tr_pick = transitions_out[min(s_idx - 1, len(transitions_out) - 1)]
+            step_targets.append({
+                "node_id": tr_pick["to"],
+                "edge_id": tr_pick["id"],
+                "source_ptr": tr_pick["source_ptr"],
+            })
+        else:
+            fallback_sid = ordered_sids[0] if ordered_sids else ""
+            step_targets.append({"node_id": fallback_sid, "edge_id": "", "source_ptr": source_ptr})
+
+    return {
+        "kind": "state_lifecycle",
+        "source_ptr": source_ptr,
+        "main_path": best_path[:3],
+        "states": states_out,
+        "transitions": transitions_out,
+        "step_targets": step_targets,
+    }
+
+
+def _build_arch_subgraph_and_topo_walkthrough(
+    norm: dict,
+    ca_comps: list[dict],
+) -> tuple[list[str], int, list[str], list[dict]]:
+    """Pass 1: 子图诱导约简（<=5 节点）+ Kahn 拓扑排序因果导览。"""
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    all_mods = [m for m in (arch.get("modules") or []) if isinstance(m, dict) and _is_nonempty_str(m.get("id"))]
+    mod_by_id = {str(m["id"]): m for m in all_mods}
+    edges = [e for e in (arch.get("edges") or []) if isinstance(e, dict)]
+    state_ownership = [s for s in (arch.get("state_ownership") or []) if isinstance(s, dict)]
+
+    # 种子集 V_delta
+    seed_set: set[str] = set()
+    for mod in all_mods:
+        mid = str(mod["id"])
+        if mod.get("op", "keep") != "keep":
+            seed_set.add(mid)
+            continue
+        for port in mod.get("ports") or []:
+            if isinstance(port, dict) and (port.get("op", "keep") != "keep" or bool(port.get("breaking"))):
+                seed_set.add(mid)
+                break
+    for st in state_ownership:
+        if st.get("op", "keep") != "keep":
+            owner = str(st.get("owner_module") or "").strip()
+            if owner and owner in mod_by_id:
+                seed_set.add(owner)
+    changed_edges = [e for e in edges if e.get("op", "keep") != "keep"]
+    for edge in changed_edges:
+        for end_key in ("from", "to"):
+            end_id = str(edge.get(end_key) or "").strip()
+            if end_id and end_id in mod_by_id:
+                seed_set.add(end_id)
+
+    selected: list[str] = []
+    for c in ca_comps:
+        cid = str(c.get("id") or "").strip()
+        if cid and cid in mod_by_id and cid not in selected:
+            selected.append(cid)
+            if len(selected) >= 5:
+                break
+    for mod in all_mods:
+        mid = str(mod["id"])
+        if mid in seed_set and mid not in selected:
+            selected.append(mid)
+            if len(selected) >= 5:
+                break
+    if not selected:
+        for mod in all_mods[:3]:
+            selected.append(str(mod["id"]))
+
+    # 仅补充与非 keep 边直接相连的至多 2 个 1-hop 上下文邻居，总数 <= 5
+    neighbor_added = 0
+    selected_set = set(selected)
+    for edge in changed_edges:
+        if neighbor_added >= 2 or len(selected) >= 5:
+            break
+        fr = str(edge.get("from") or "").strip()
+        to = str(edge.get("to") or "").strip()
+        if fr in selected_set or to in selected_set:
+            for cand in (to, fr):
+                if cand and cand in mod_by_id and cand not in selected_set:
+                    selected.append(cand)
+                    selected_set.add(cand)
+                    neighbor_added += 1
+                    if neighbor_added >= 2 or len(selected) >= 5:
+                        break
+
+    pruned_keep_count = sum(
+        1
+        for m in all_mods
+        if str(m["id"]) not in selected_set and str(m.get("op") or "keep") == "keep"
+    )
+
+    # Kahn 拓扑排序：上游被调用契约（to）与 authority 状态所有者优先，下游调用/派生投影在后
+    auth_owners = {
+        str(s.get("owner_module") or "").strip()
+        for s in state_ownership
+        if str(s.get("kind") or "") == "authority" and str(s.get("owner_module") or "").strip() in selected_set
+    }
+    topo_adj: dict[str, set[str]] = {mid: set() for mid in selected}
+    indeg: dict[str, int] = {mid: 0 for mid in selected}
+    for edge in edges:
+        fr = str(edge.get("from") or "").strip()
+        to = str(edge.get("to") or "").strip()
+        if fr in selected_set and to in selected_set and fr != to:
+            if fr not in topo_adj[to]:
+                topo_adj[to].add(fr)
+                indeg[fr] += 1
+
+    def _prio(mid: str) -> tuple[int, int, str]:
+        mod = mod_by_id.get(mid) or {}
+        return (
+            0 if mid in auth_owners else 1,
+            0 if str(mod.get("op") or "keep") != "keep" else 1,
+            mid,
+        )
+
+    remaining = set(selected)
+    topo_order: list[str] = []
+    while remaining:
+        zeros = sorted([m for m in remaining if indeg[m] == 0], key=_prio)
+        pick = zeros[0] if zeros else sorted(remaining, key=_prio)[0]
+        remaining.remove(pick)
+        topo_order.append(pick)
+        for nxt in topo_adj[pick]:
+            if nxt in remaining:
+                indeg[nxt] = max(0, indeg[nxt] - 1)
+
+    changed_walk_ids = [
+        mid for mid in topo_order
+        if str((mod_by_id.get(mid) or {}).get("op") or "keep") != "keep"
+    ]
+    selected_changed_edges = [
+        e for e in changed_edges
+        if str(e.get("from") or "") in selected_set and str(e.get("to") or "") in selected_set
+    ]
+    walk_steps: list[dict] = []
+    if changed_walk_ids:
+        for mid in changed_walk_ids[:4]:
+            mod = mod_by_id[mid]
+            role_clean = strip_coding_noise(_clean_text(mod.get("role"))) or mid
+            op_val = str(mod.get("op") or "keep")
+            op_zh = _OP_LABELS.get(op_val, "调整")
+            short_role = _extract_semantic_title(role_clean, "mechanic")
+            walk_steps.append({
+                "title": _clip_brief_text(f"{op_zh}{short_role}", 40),
+                "explanation": _clip_brief_text(f"该节点{op_zh}职责：{role_clean}。", 200),
+                "focus_id": mid,
+                "source_ptr": f"architecture.modules[{mid}]",
+            })
+        if len(walk_steps) < 2 and selected_changed_edges:
+            for edge in selected_changed_edges:
+                if len(walk_steps) >= 4:
+                    break
+                fr = str(edge.get("from") or "").strip()
+                to = str(edge.get("to") or "").strip()
+                focus_id = fr if fr in changed_walk_ids else (to if to in changed_walk_ids else fr)
+                op_val = str(edge.get("op") or "modify")
+                op_zh = _OP_LABELS.get(op_val, "调整")
+                to_role = strip_coding_noise(_clean_text((mod_by_id.get(to) or {}).get("role"))) or to
+                fr_role = strip_coding_noise(_clean_text((mod_by_id.get(fr) or {}).get("role"))) or fr
+                edge_note = strip_coding_noise(_clean_text(edge.get("reason") or edge.get("contract") or ""))
+                to_short = _extract_semantic_title(to_role, "mechanic")
+                fr_short = _extract_semantic_title(fr_role, "mechanic")
+                walk_steps.append({
+                    "title": _clip_brief_text(f"{op_zh}依赖：{to_short}", 40),
+                    "explanation": _clip_brief_text(
+                        edge_note or f"{fr_short}到{to_short}的契约关系{op_zh}。",
+                        200,
+                    ),
+                    "focus_id": focus_id,
+                    "source_ptr": f"architecture.edges[{fr}->{to}]",
+                })
+    else:
+        for mid in topo_order[:4]:
+            mod = mod_by_id[mid]
+            role_clean = strip_coding_noise(_clean_text(mod.get("role"))) or mid
+            op_val = str(mod.get("op") or "keep")
+            op_zh = _OP_LABELS.get(op_val, "保留")
+            short_role = _extract_semantic_title(role_clean, "mechanic")
+            walk_steps.append({
+                "title": _clip_brief_text(f"{op_zh}{short_role}", 40),
+                "explanation": _clip_brief_text(f"该节点{op_zh}职责：{role_clean}。", 200),
+                "focus_id": mid,
+                "source_ptr": f"architecture.modules[{mid}]",
+            })
+
+    if not walk_steps and topo_order:
+        mid = topo_order[0]
+        walk_steps.append({
+            "title": "校验状态主权与依赖边界",
+            "explanation": "围绕核心变更节点校验职责与契约闭合。",
+            "focus_id": mid,
+            "source_ptr": f"architecture.modules[{mid}]",
+        })
+    if len(walk_steps) < 2 and topo_order:
+        anchor = topo_order[-1]
+        walk_steps.append({
+            "title": "收拢未变更底座兼容性",
+            "explanation": (
+                f"其余 {pruned_keep_count} 个底座模块保持不变。"
+                if pruned_keep_count > 0
+                else "未涉及变更的底座模块维持既有职责不变。"
+            ),
+            "focus_id": anchor,
+            "source_ptr": f"architecture.modules[{anchor}]",
+        })
+    elif pruned_keep_count > 0 and walk_steps:
+        tail_exp = walk_steps[-1]["explanation"]
+        if "保持不变" not in tail_exp:
+            walk_steps[-1]["explanation"] = _clip_brief_text(
+                f"{tail_exp} 其余 {pruned_keep_count} 个底座模块保持不变。",
+                200,
+            )
+
+    return selected, pruned_keep_count, topo_order, walk_steps[:4]
+
+
+def _purify_sequence_mechanism(seq: dict, unit_id: str, seq_idx: int = 0) -> dict:
+    seq_id = str(seq.get("id") or "")
+    title = _clip_brief_text(_clean_text(seq.get("title")), 60) or f"核心控制流分叉 {seq_id}"
+    prefix_parts = [
+        strip_coding_noise(_clean_text(p.get("action")))
+        for p in (seq.get("shared_prefix") or [])
+        if isinstance(p, dict)
+    ]
+    prefix_parts = [p for p in prefix_parts if p]
+    pre = "；".join(prefix_parts) if prefix_parts else f"触发流程「{title}」"
+    fork = seq.get("fork") if isinstance(seq.get("fork"), dict) else {}
+    div_pt = strip_coding_noise(_clean_text(fork.get("divergence_point")))
+    g_before = strip_coding_noise(_clean_text(fork.get("guard_before")))
+    g_after = strip_coding_noise(_clean_text(fork.get("guard_after")))
+    mechs: list[str] = []
+    if div_pt:
+        mechs.append(f"围绕关键分叉点「{div_pt}」隔离新旧路径")
+    if g_before or g_after:
+        mechs.append(f"由「{g_before or '既有分支'}」切换为「{g_after or '新分支'}」")
+    for step in fork.get("branch_after") or []:
+        if len(mechs) >= 4:
+            break
+        if isinstance(step, dict):
+            action = strip_coding_noise(_clean_text(step.get("action")))
+            if action:
+                mechs.append(action)
+    if not mechs:
+        mechs.append(f"按新设计执行「{title}」核心控制流")
+    suffix_parts = [
+        strip_coding_noise(_clean_text(s.get("action")))
+        for s in (seq.get("shared_suffix") or [])
+        if isinstance(s, dict)
+    ]
+    suffix_parts = [s for s in suffix_parts if s]
+    eq_raw = _clean_text(fork.get("equivalence"))
+    eq_zh = _EQUIV_LABELS.get(eq_raw, strip_coding_noise(eq_raw)) if eq_raw else ""
+    inv_parts = []
+    if suffix_parts:
+        inv_parts.append("；".join(suffix_parts))
+    if eq_zh:
+        inv_parts.append(eq_zh)
+    inv = "；".join(inv_parts) if inv_parts else "收口保持结果语义确定与边界闭合"
+    pre = _clip_brief_text(pre, 220)
+    mechs = [_clip_brief_text(m, 220) for m in mechs[:4]]
+    inv = _clip_brief_text(inv, 240)
+    steps = _build_algorithm_steps(pre, mechs, inv)
+    out = {
+        "id": seq_id or "SEQ-CORE",
+        "unit_id": unit_id,
+        "diagram_ref": seq_id,
+        "diagram_kind": "sequence",
+        "title": title,
+        "preconditions": pre,
+        "core_mechanics": mechs,
+        "invariants": inv,
+        "steps": steps,
+        "leaves": [str(x) for x in (seq.get("leaves") or []) if _is_nonempty_str(x)],
+    }
+    out["graph_model"] = _build_decision_flow_graph_model(out, seq, f"core_logic.sequences[{seq_idx}]")
+    return out
+
+
+def _purify_state_machine_mechanism(sm: dict, unit_id: str, sm_idx: int = 0) -> dict:
+    sm_id = str(sm.get("id") or "")
+    title = _clip_brief_text(_clean_text(sm.get("title")), 60) or f"状态转移与异常恢复 {sm_id}"
+    all_trs = [t for t in (sm.get("transitions") or []) if isinstance(t, dict)]
+    active_trs = [t for t in all_trs if t.get("op") != "keep"] or all_trs
+    if active_trs:
+        first = active_trs[0]
+        f_state = _humanize_state_label(str(first.get("from_state") or ""), active_trs, limit=9)
+        f_event = strip_coding_noise(_clean_text(first.get("event"))) or "关键事件"
+        f_guard = strip_coding_noise(_clean_text(first.get("guard")))
+        guard_clause = f"且满足「{f_guard}」" if f_guard else ""
+        pre = f"处于「{f_state}」并收到「{f_event}」{guard_clause}"
+    else:
+        pre = f"进入状态机「{title}」受控生命周期"
+    mechs: list[str] = []
+    tr_leaves: list[str] = []
+    seen_leaves: set[str] = set()
+    for tr in active_trs:
+        for lf in tr.get("leaves") or []:
+            if _is_nonempty_str(lf) and lf not in seen_leaves:
+                seen_leaves.add(lf)
+                tr_leaves.append(str(lf))
+        if len(mechs) >= 4:
+            continue
+        f_state = _humanize_state_label(str(tr.get("from_state") or ""), active_trs, limit=9)
+        t_state = _humanize_state_label(str(tr.get("to_state") or ""), active_trs, limit=9)
+        ev = strip_coding_noise(_clean_text(tr.get("event"))) or "触发事件"
+        action = strip_coding_noise(_clean_text(tr.get("action"))) or "执行状态转移"
+        fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
+        disk_txt = strip_coding_noise(_clean_text(fp.get("disk")))
+        mem_txt = strip_coding_noise(_clean_text(fp.get("memory")))
+        retry_txt = strip_coding_noise(_clean_text(fp.get("retry")))
+        fp_parts = []
+        if disk_txt:
+            fp_parts.append(f"磁盘{disk_txt}")
+        if mem_txt:
+            fp_parts.append(f"内存{mem_txt}")
+        if retry_txt:
+            fp_parts.append(f"重试{retry_txt}")
+        fp_clause = f"；失败时{'，'.join(fp_parts)}" if fp_parts else ""
+        mechs.append(f"由 {f_state} 经「{ev}」迁至 {t_state}：{action}{fp_clause}")
+    if not mechs:
+        mechs.append(f"维持状态机「{title}」合法转移与失败后置保障")
+    inv_items = [
+        strip_coding_noise(_clean_text(inv_s))
+        for inv_s in (sm.get("invariants") or [])
+        if _clean_text(inv_s)
+    ]
+    inv_items = [x for x in inv_items if x]
+    inv = "；".join(inv_items) if inv_items else "异常路径保持状态一致、零脏残留且支持安全重试"
+    pre = _clip_brief_text(pre, 220)
+    mechs = [_clip_brief_text(m, 220) for m in mechs[:4]]
+    inv = _clip_brief_text(inv, 240)
+    steps = _build_algorithm_steps(pre, mechs, inv)
+    out = {
+        "id": sm_id or "SM-CORE",
+        "unit_id": unit_id,
+        "diagram_ref": sm_id,
+        "diagram_kind": "state_machine",
+        "title": title,
+        "preconditions": pre,
+        "core_mechanics": mechs,
+        "invariants": inv,
+        "steps": steps,
+        "leaves": tr_leaves,
+    }
+    out["graph_model"] = _build_state_lifecycle_graph_model(out, sm, f"core_logic.state_machines[{sm_idx}]")
+    return out
+
+
+def _synthesize_tradeoffs_from_adrs(adrs: list[dict], fallback_goal: str) -> list[dict]:
+    items: list[dict] = []
+    for idx, adr in enumerate(adrs):
+        adr_id = str(adr.get("id") or f"ADR-{idx + 1}")
+        rej_parts = []
+        for alt in adr.get("rejected_alternatives") or []:
+            if not isinstance(alt, dict):
+                continue
+            opt = strip_coding_noise(_clean_text(alt.get("option")))
+            rsn = strip_coding_noise(_clean_text(alt.get("reason")))
+            if opt and rsn:
+                rej_parts.append(f"{opt}（{rsn}）")
+            elif opt or rsn:
+                rej_parts.append(opt or rsn)
+        items.append({
+            "adr_id": adr_id,
+            "unit_id": f"unit:adr:{adr_id}",
+            "high_risk": bool(adr.get("high_risk")),
+            "topic": _clip_brief_text(_clean_text(adr.get("title")), 240) or f"关键决策 {adr_id}",
+            "chosen": _clip_brief_text(_clean_text(adr.get("decision")), 240) or "采纳既定方案",
+            "rejected": _clip_brief_text("；".join(rej_parts), 240) if rej_parts else "未声明显式否定方案",
+            "impact": _clip_brief_text(_clean_text(adr.get("tradeoff")), 240) or "按决策边界承担相应迁移成本",
+        })
+    if not items:
+        items.append({
+            "adr_id": "ADR-AUTO",
+            "unit_id": "unit:adr:ADR-AUTO",
+            "high_risk": False,
+            "topic": "延续既有核心契约边界",
+            "chosen": _clip_brief_text(fallback_goal, 240) or "按计划目标推进",
+            "rejected": "未声明额外备选方案",
+            "impact": "影响限定在已声明模块变更范围内",
+        })
+    return items
+
+
+def build_executive_brief_projection(plan: dict) -> dict:
+    """构建面向四幕高层审阅台的纯净简报投影，显式简报直投、历史计划自动去噪合成。"""
+    norm = normalize_plan(plan)
+    adrs = [a for a in (norm.get("adrs") or []) if isinstance(a, dict)]
+    adr_risk = {str(a.get("id") or ""): bool(a.get("high_risk")) for a in adrs}
+    core_logic = norm.get("core_logic") if isinstance(norm.get("core_logic"), dict) else {}
+    sequences = [s for s in (core_logic.get("sequences") or []) if isinstance(s, dict)]
+    state_machines = [s for s in (core_logic.get("state_machines") or []) if isinstance(s, dict)]
+    seq_by_id = {str(s["id"]): (i, s) for i, s in enumerate(sequences) if _is_nonempty_str(s.get("id"))}
+    sm_by_id = {str(s["id"]): (i, s) for i, s in enumerate(state_machines) if _is_nonempty_str(s.get("id"))}
+    active_sm_ids = {
+        str(s["id"])
+        for s in state_machines
+        if _is_nonempty_str(s.get("id"))
+        and any(isinstance(t, dict) and t.get("op") != "keep" for t in (s.get("transitions") or []))
+    }
+
+    brief = norm.get("design_brief")
+    if isinstance(brief, dict):
+        bg_raw = brief.get("background_and_goals") if isinstance(brief.get("background_and_goals"), dict) else {}
+        ca_raw = brief.get("conceptual_architecture") if isinstance(brief.get("conceptual_architecture"), dict) else {}
+        ca_comps_raw = copy.deepcopy(ca_raw.get("components") or [])
+        selected_ids, pruned_keep_count, topo_order, _topo_walk = _build_arch_subgraph_and_topo_walkthrough(
+            norm,
+            ca_comps_raw,
+        )
+        background_and_goals = {
+            "pain_point": str(bg_raw.get("pain_point") or ""),
+            "goal": str(bg_raw.get("goal") or ""),
+            "scope_boundary": str(bg_raw.get("scope_boundary") or ""),
+        }
+        walk_out = []
+        for w_item in copy.deepcopy(ca_raw.get("walkthrough") or []):
+            if isinstance(w_item, dict):
+                fid = str(w_item.get("focus_id") or "").strip()
+                w_item.setdefault("source_ptr", f"architecture.modules[{fid}]" if fid else "design_brief.conceptual_architecture.walkthrough")
+            walk_out.append(w_item)
+        conceptual_architecture = {
+            "overview": str(ca_raw.get("overview") or ""),
+            "components": ca_comps_raw,
+            "walkthrough": walk_out,
+            "selected_module_ids": selected_ids,
+            "pruned_keep_count": pruned_keep_count,
+            "topo_order": topo_order,
+        }
+        core_algorithms: list[dict] = []
+        referenced_diagrams: set[str] = set()
+        for alg_idx, alg in enumerate(brief.get("core_algorithms") or []):
+            if not isinstance(alg, dict):
+                continue
+            alg_id = str(alg.get("id") or f"alg-{alg_idx}")
+            dref = _clean_text(alg.get("diagram_ref"))
+            pre = str(alg.get("preconditions") or "")
+            mechs = [str(m) for m in (alg.get("core_mechanics") or []) if isinstance(m, str)]
+            inv = str(alg.get("invariants") or "")
+            steps = _build_algorithm_steps(pre, mechs, inv)
+            alg_entry: dict = {
+                "id": alg_id,
+                "title": str(alg.get("title") or ""),
+                "diagram_ref": dref,
+                "preconditions": pre,
+                "core_mechanics": mechs,
+                "invariants": inv,
+                "steps": steps,
+                "leaves": [str(x) for x in (alg.get("leaves") or []) if _is_nonempty_str(x)],
+            }
+            if dref in seq_by_id:
+                s_idx, seq_obj = seq_by_id[dref]
+                alg_entry["unit_id"] = f"unit:sequence:{dref}"
+                alg_entry["diagram_kind"] = "sequence"
+                alg_entry["graph_model"] = _build_decision_flow_graph_model(alg_entry, seq_obj, f"core_logic.sequences[{s_idx}]")
+                referenced_diagrams.add(dref)
+            elif dref in active_sm_ids and dref in sm_by_id:
+                sm_idx, sm_obj = sm_by_id[dref]
+                alg_entry["unit_id"] = f"unit:state_machine:{dref}"
+                alg_entry["diagram_kind"] = "state_machine"
+                alg_entry["graph_model"] = _build_state_lifecycle_graph_model(alg_entry, sm_obj, f"core_logic.state_machines[{sm_idx}]")
+                referenced_diagrams.add(dref)
+            else:
+                alg_entry["unit_id"] = f"unit:algorithm:{alg_id}"
+                alg_entry["diagram_kind"] = "none"
+                alg_entry["graph_model"] = _build_decision_flow_graph_model(alg_entry, None, f"design_brief.core_algorithms[{alg_idx}]")
+            core_algorithms.append(alg_entry)
+
+        raw_tradeoffs = brief.get("tradeoffs")
+        if isinstance(raw_tradeoffs, list) and len(raw_tradeoffs) > 0:
+            tradeoffs: list[dict] = []
+            for idx, item in enumerate(raw_tradeoffs):
+                if not isinstance(item, dict):
+                    continue
+                adr_id = str(item.get("adr_id") or f"ADR-{idx + 1}")
+                tradeoffs.append({
+                    "adr_id": adr_id,
+                    "unit_id": f"unit:adr:{adr_id}",
+                    "high_risk": bool(item.get("high_risk", adr_risk.get(adr_id, False))),
+                    "topic": str(item.get("topic") or ""),
+                    "chosen": str(item.get("chosen") or ""),
+                    "rejected": str(item.get("rejected") or ""),
+                    "impact": str(item.get("impact") or ""),
+                })
+        else:
+            tradeoffs = _synthesize_tradeoffs_from_adrs(adrs, background_and_goals["goal"])
+
+        supplementary_mechanisms: dict[str, dict] = {}
+        for seq_id, (s_idx, seq) in seq_by_id.items():
+            if seq_id not in referenced_diagrams:
+                uid = f"unit:sequence:{seq_id}"
+                supplementary_mechanisms[uid] = _purify_sequence_mechanism(seq, uid, seq_idx=s_idx)
+        for sm_id, (sm_idx, sm) in sm_by_id.items():
+            if sm_id not in referenced_diagrams and sm_id in active_sm_ids:
+                uid = f"unit:state_machine:{sm_id}"
+                supplementary_mechanisms[uid] = _purify_state_machine_mechanism(sm, uid, sm_idx=sm_idx)
+
+        return {
+            "source_mode": "explicit",
+            "background_and_goals": background_and_goals,
+            "conceptual_architecture": conceptual_architecture,
+            "core_algorithms": core_algorithms,
+            "tradeoffs": tradeoffs,
+            "supplementary_mechanisms": supplementary_mechanisms,
+        }
+
+    # purified_legacy：自动从历史字段经 strip_coding_noise + Pass 1 拓扑排序合成纯净四幕投影。
+    symptom = norm.get("symptom") if isinstance(norm.get("symptom"), dict) else {}
+    quote_parts = [
+        strip_coding_noise(_clean_text(q.get("quote")))
+        for q in (symptom.get("user_quotes") or [])
+        if isinstance(q, dict)
+    ]
+    quote_parts = [q for q in quote_parts if q]
+    why_clean = strip_coding_noise(_clean_text(norm.get("why")))
+    must_no = symptom.get("must_answer_no") if isinstance(symptom.get("must_answer_no"), dict) else {}
+    scope_src = strip_coding_noise(_clean_text(must_no.get("answer")))
+    if not scope_src:
+        f_gates = norm.get("f_gates") if isinstance(norm.get("f_gates"), dict) else {}
+        root_words = [
+            strip_coding_noise(str(r))
+            for r in (f_gates.get("allowed_roots") or [])
+            if isinstance(r, str) and "." not in r and "/" not in r
+        ]
+        root_words = [r for r in root_words if r]
+        scope_src = (
+            f"限定在已声明模块边界（{'、'.join(root_words)}）内执行"
+            if root_words
+            else "限定在已声明模块与契约边界内执行"
+        )
+    goal_clean = _extract_clean_complete_sentence(
+        why_clean or "收口本变更目标并保持核心契约闭合",
+        max_len=56,
+    )
+    background_and_goals = {
+        "pain_point": _extract_pain_point_sentence(quote_parts, fallback=goal_clean, max_len=68),
+        "goal": goal_clean,
+        "scope_boundary": _extract_clean_complete_sentence(scope_src, max_len=72, strip_leading_no=True),
+    }
+
+    arch = norm.get("architecture") if isinstance(norm.get("architecture"), dict) else {}
+    all_mods = [m for m in (arch.get("modules") or []) if isinstance(m, dict) and _is_nonempty_str(m.get("id"))]
+    mod_by_id = {str(m["id"]): m for m in all_mods}
+    selected_ids, pruned_keep_count, topo_order, topo_walk = _build_arch_subgraph_and_topo_walkthrough(norm, [])
+    changed_mods_count = sum(1 for m in all_mods if m.get("op", "keep") != "keep")
+    components: list[dict] = []
+    for mod_id in selected_ids:
+        mod = mod_by_id.get(mod_id) or {}
+        role_clean = strip_coding_noise(_clean_text(mod.get("role")))
+        op_val = str(mod.get("op") or "keep")
+        components.append({
+            "id": mod_id,
+            "name": _compact_node_phrase(role_clean or mod_id, max_chars=8, is_question=False),
+            "responsibility": _clip_brief_text(role_clean or f"承担 {mod_id} 核心职责", 140),
+            "change": op_val if op_val in _VALID_OPS else "keep",
+        })
+    mech_titles = [
+        _compact_node_phrase(str(x.get("title") or ""), max_chars=12, is_question=False)
+        for x in (*sequences, *[s for s in state_machines if str(s.get("id") or "") in active_sm_ids])
+        if _is_nonempty_str(x.get("title"))
+    ]
+    if changed_mods_count > 0 and mech_titles:
+        tech_overview = _ensure_complete_period(
+            f"调整 {changed_mods_count} 个核心模块，落地{'与'.join(mech_titles[:2])}等 {len(mech_titles)} 项核心机制"
+        )
+    elif changed_mods_count > 0:
+        tech_overview = _ensure_complete_period(
+            f"围绕 {changed_mods_count} 个变更模块收口契约边界，其余 {pruned_keep_count} 个底座模块保持不变"
+        )
+    elif mech_titles:
+        tech_overview = _ensure_complete_period(f"聚焦{'与'.join(mech_titles[:2])}等 {len(mech_titles)} 项核心机制演进")
+    else:
+        tech_overview = "聚焦关键模块职责边界与核心契约收口。"
+    conceptual_architecture = {
+        "overview": tech_overview,
+        "components": components,
+        "walkthrough": topo_walk,
+        "selected_module_ids": selected_ids,
+        "pruned_keep_count": pruned_keep_count,
+        "topo_order": topo_order,
+    }
+
+    core_algorithms = []
+    for s_idx, seq in enumerate(sequences):
+        seq_id = str(seq.get("id") or "SEQ-CORE")
+        core_algorithms.append(_purify_sequence_mechanism(seq, f"unit:sequence:{seq_id}", seq_idx=s_idx))
+    for sm_idx, sm in enumerate(state_machines):
+        sm_id = str(sm.get("id") or "SM-CORE")
+        if sm_id in active_sm_ids or not sequences:
+            core_algorithms.append(_purify_state_machine_mechanism(sm, f"unit:state_machine:{sm_id}", sm_idx=sm_idx))
+    if not core_algorithms:
+        fallback_pre = "接收变更输入并核对既定边界条件"
+        fallback_mechs = [_clip_brief_text(goal_clean, 220)]
+        fallback_inv = "变更后外部契约闭合且无未声明副作用"
+        fallback_alg: dict = {
+            "id": "ALG-LEGACY-CORE",
+            "unit_id": "unit:algorithm:ALG-LEGACY-CORE",
+            "title": _clip_brief_text(f"{norm.get('change', '变更')}核心裁决机制", 60),
+            "diagram_ref": "",
+            "diagram_kind": "none",
+            "preconditions": fallback_pre,
+            "core_mechanics": fallback_mechs,
+            "invariants": fallback_inv,
+            "steps": _build_algorithm_steps(fallback_pre, fallback_mechs, fallback_inv),
+            "leaves": [],
+        }
+        fallback_alg["graph_model"] = _build_decision_flow_graph_model(fallback_alg, None, "core_logic")
+        core_algorithms.append(fallback_alg)
+
+    return {
+        "source_mode": "purified_legacy",
+        "background_and_goals": background_and_goals,
+        "conceptual_architecture": conceptual_architecture,
+        "core_algorithms": core_algorithms,
+        "tradeoffs": _synthesize_tradeoffs_from_adrs(adrs, goal_clean),
+        "supplementary_mechanisms": {},
+    }
+
+
 def build_canonical_review_projection(
     plan: dict,
     probe: dict = None,
@@ -2700,6 +4789,7 @@ def build_canonical_review_projection(
         "implicit_edges": implicit_edges,
         "summary_buckets": summary_buckets,
         "attention_slices": attention_slices,
+        "executive_brief": build_executive_brief_projection(norm),
     }
 
 
