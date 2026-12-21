@@ -140,7 +140,10 @@ def main():
                 else:
                     problems += fail(lines, f"claims:{tag} F 阶段仍 pending 且无有效豁免", "claims:待定未豁免")
                 continue
-            body = open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
+            body = ""
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as handle:
+                    body = handle.read()
             pattern = re.compile(rf"^- \[[ x]\] {re.escape(num)} ", re.M)
             problems += fail(lines, f"claims:{tag} 叶引用缺失 {leaf}", "claims:叶引用缺失") if not pattern.search(body) else ok(lines, f"claims:{tag} pending→叶 {leaf}", "claims:叶引用在场")
             continue
@@ -170,7 +173,10 @@ def main():
         if phase == "f" and leaf != "-" and "#" in leaf:
             dom, num = leaf.split("#", 1)
             path = os.path.join(change, "changes", dom, "tasks.md")
-            body = open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
+            body = ""
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as handle:
+                    body = handle.read()
             line = next((text for text in body.split("\n") if re.match(rf"^- \[[ x]\] {re.escape(num)} ", text)), "")
             verify = command_of(line)
             if not verify:
@@ -189,7 +195,8 @@ def main():
                 if log == "-" or not os.path.isfile(os.path.join(change, log)):
                     problems += fail(lines, f"claims:{tag} 红日志缺失", "claims:红日志缺失")
                 else:
-                    text = open(os.path.join(change, log), encoding="utf-8", errors="replace").read()
+                    with open(os.path.join(change, log), encoding="utf-8", errors="replace") as handle:
+                        text = handle.read()
                     problems += fail(lines, f"claims:{tag} 红日志不含失败标记", "claims:红日志无标记") if not re.search(r"failed|FAIL|AssertionError", text) else ok(lines, f"claims:{tag} 红日志在档", "claims:红日志在档")
             else:
                 if phase == "f" and rc != 0:
@@ -201,7 +208,8 @@ def main():
                     if log == "-" or not os.path.isfile(os.path.join(change, log)):
                         problems += fail(lines, f"claims:{tag} 缺红日志", "claims:缺红日志")
                     else:
-                        text = open(os.path.join(change, log), encoding="utf-8", errors="replace").read()
+                        with open(os.path.join(change, log), encoding="utf-8", errors="replace") as handle:
+                            text = handle.read()
                         problems += fail(lines, f"claims:{tag} 红日志不含失败标记", "claims:红日志无标记") if not re.search(r"failed|FAIL|AssertionError", text) else ok(lines, f"claims:{tag} 红日志在档", "claims:红日志在档")
         else:
             with _no_bytecode():
@@ -217,7 +225,8 @@ def main():
                 if log == "-" or not os.path.isfile(os.path.join(change, log)):
                     problems += fail(lines, f"claims:{tag} 红日志缺失", "claims:红日志缺失")
                 else:
-                    text = open(os.path.join(change, log), encoding="utf-8", errors="replace").read()
+                    with open(os.path.join(change, log), encoding="utf-8", errors="replace") as handle:
+                        text = handle.read()
                     problems += fail(lines, f"claims:{tag} 红日志不含失败标记", "claims:红日志无标记") if not re.search(r"failed|FAIL|AssertionError", text) else ok(lines, f"claims:{tag} 红日志在档", "claims:红日志在档")
             else:
                 if phase == "f" and (rc != 0 or failed > 0):
@@ -229,7 +238,8 @@ def main():
                     if log == "-" or not os.path.isfile(os.path.join(change, log)):
                         problems += fail(lines, f"claims:{tag} 缺红日志", "claims:缺红日志")
                     else:
-                        text = open(os.path.join(change, log), encoding="utf-8", errors="replace").read()
+                        with open(os.path.join(change, log), encoding="utf-8", errors="replace") as handle:
+                            text = handle.read()
                         problems += fail(lines, f"claims:{tag} 红日志不含失败标记", "claims:红日志无标记") if not re.search(r"failed|FAIL|AssertionError", text) else ok(lines, f"claims:{tag} 红日志在档", "claims:红日志在档")
         if phase == "f":
             for key, check in (("require", "must"), ("forbid", "must-not")):
@@ -243,7 +253,10 @@ def main():
                         problems += fail(lines, f"claims:{tag} require 未进断言（命令无测试路径）", "claims:require无路径")
                     else:
                         test_path = os.path.join(repo, path_match.group(1))
-                        body = open(test_path, encoding="utf-8", errors="replace").read() if os.path.isfile(test_path) else ""
+                        body = ""
+                        if os.path.isfile(test_path):
+                            with open(test_path, encoding="utf-8", errors="replace") as handle:
+                                body = handle.read()
                         problems += fail(lines, f"claims:{tag} require 未进断言 {marker}", "claims:require未进断言") if marker not in body else ok(lines, f"claims:{tag} require 进断言 {marker}", "claims:require进断言")
                 else:
                     problems += fail(lines, f"claims:{tag} forbid 仍在场 {marker}", "claims:forbid在场") if hit else ok(lines, f"claims:{tag} forbid 已绝 {marker}", "claims:forbid已绝")
@@ -256,7 +269,8 @@ def main():
     return 1 if problems else 0
 
 def mutate_and_check(lines, tag, repo, diff_path, command, test, wkind="test"):
-    diff = open(diff_path, encoding="utf-8").read()
+    with open(diff_path, encoding="utf-8") as handle:
+        diff = handle.read()
     touched = re.findall(r"^\+\+\+ (?:b/)?(.+)$", diff, re.M)
     if not touched: return fail(lines, f"claims:{tag} 变异补丁无目标文件", "claims:变异体检")
     def is_assertion(path):
@@ -302,8 +316,9 @@ def mutate_and_check(lines, tag, repo, diff_path, command, test, wkind="test"):
         for target, tmp in backups.items():
             cur_mtime = os.stat(target).st_mtime if os.path.exists(target) else 0.0
             shutil.copy2(tmp, target)
-            if open(tmp, "rb").read() != open(target, "rb").read():
-                restored = False
+            with open(tmp, "rb") as tmp_handle, open(target, "rb") as target_handle:
+                if tmp_handle.read() != target_handle.read():
+                    restored = False
             _bump_mtime(target, 2.0, floor=cur_mtime)
             os.unlink(tmp)
         for path in residue:

@@ -1,0 +1,10 @@
+# Compiled review view artifacts
+LOGICAL_PLAN.html
+**/LOGICAL_PLAN.html
+.osmp/archify/*.html
+**/.osmp/archify/*.html
+
+# Python bytecode and OS caches
+__pycache__/
+*.py[cod]
+.DS_Store

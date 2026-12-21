@@ -543,177 +543,424 @@ class TestLogicalView(unittest.TestCase):
             rc_noise, lines_noise = logical_view.check_view_drift(str(cdir))
             self.assertNotEqual(rc_noise, 0, "\n".join(lines_noise))
 
-    def test_renders_four_pass_decision_flow_lifecycle_switcher_and_tradeoffs_fork(self):
+    def test_renders_native_archify_four_act_contract_without_custom_dom_hacks(self):
         import re
+        import plan_ir
         from tests.test_executive_brief_direct import (
             _extract_element_by_attr_marker,
-            _extract_readable_svg_widths,
             _make_plan_with_design_brief,
             _setup_brief_repo,
+            _strip_hidden_blocks,
             _visible_text,
         )
 
         logical_view = load_logical_view()
+        plan = _make_plan_with_design_brief()
+        plan["adrs"].append({
+            "id": "ADR-2",
+            "title": "单一原生对比表承接全部取舍决策",
+            "decision": "第四幕使用单张满宽 Archify 原生 comparison 对比表承接全部取舍决策。",
+            "rejected_alternatives": [
+                {"option": "逐条生成小岔路图", "reason": "文字截断严重且维护成本倍增"}
+            ],
+            "tradeoff": "放弃装饰性小图换取高密度可读对比与零二次编译。",
+            "high_risk": True,
+            "leaves": ["01-core#01.1"],
+        })
+        plan["design_brief"]["core_algorithms"].append({
+            "id": "ALG-SM-GUARD",
+            "title": "状态机异常转移与幂等恢复机制",
+            "diagram_ref": "SM-PORT-LIFECYCLE",
+            "preconditions": "写入触发时状态处于受控初始态且持有锁凭据。",
+            "core_mechanics": [
+                "检测到约束违例时拒绝提交并保持原状态不变。",
+                "记录可恢复上下文供调用方幂等重试。",
+            ],
+            "invariants": "任何失败转移不产生脏状态且支持重复执行收敛。",
+            "leaves": ["01-core#01.1"],
+        })
+        sm = plan["core_logic"]["state_machines"][0]
+        sm["transitions"][0]["from_state"] = "BRIEF_VALIDATING"
+        sm["transitions"][0]["to_state"] = "FOUR_ACT_READY_TO_SIGN"
+        sm["transitions"][0]["guard"] = "BRIEF_VALIDATING -> FOUR_ACT_READY_TO_SIGN (plan:高层简报失格)"
+        sm["transitions"][0]["failure_post"] = {
+            "disk": "磁盘: 保持空状态不变",
+            "memory": "内存: 缓冲清空零残留",
+            "retry": "重试: 允许安全幂等重试",
+        }
+        plan["design_brief"]["tradeoffs"].append({
+            "adr_id": "ADR-2",
+            "topic": "单一原生对比表承接全部取舍决策",
+            "chosen": "第四幕使用单一原生对比表。",
+            "rejected": "逐条生成小岔路图（文字截断严重）。",
+            "impact": "提高可读性并消除二次编译。",
+        })
+
         with tempfile.TemporaryDirectory() as tmp:
-            _repo, cdir = _setup_brief_repo(tmp, "wo-02-four-pass", _make_plan_with_design_brief())
+            _repo, cdir = _setup_brief_repo(tmp, "wo-02-native-four-act", plan)
             rc, lines, html_out = logical_view.render_html(str(cdir))
             self.assertEqual(rc, 0, "\n".join(lines))
             html = html_out or (cdir / "LOGICAL_PLAN.html").read_text(encoding="utf-8")
+
             p_app = html.find('<details id="osmp-contract-appendix"')
+            self.assertGreater(p_app, 0, "缺少默认折叠契约附录 osmp-contract-appendix")
             primary_html = html[:p_app]
+            primary_no_hidden = _strip_hidden_blocks(primary_html)
             primary_text = _visible_text(primary_html)
+            appendix_html = _extract_element_by_attr_marker(html, 'id="osmp-contract-appendix"', tag_name="details")
+            self.assertTrue(appendix_html, "未能提取完整契约附录节点")
+            appendix_open = re.match(r"<details\b[^>]*>", appendix_html)
+            self.assertIsNotNone(appendix_open)
+            self.assertNotRegex(appendix_open.group(0), r"\bopen\b", "契约附录默认必须折叠")
+            appendix_text = _visible_text(appendix_html)
 
-            for banned_lbl in ("核心机制 1", "核心机制 2", "步骤 1", "机制1"):
-                self.assertNotIn(banned_lbl, primary_text)
-
-            # 第三幕：decision_flow（? 判定门 + removed 旧路径）+ state_lifecycle + 切换器 + 渐进展开
-            act3_sec = _extract_element_by_attr_marker(primary_html, 'data-osmp-act="act-3-algorithms"')
-            self.assertIn("osmp-alg-switcher", act3_sec)
-            self.assertIn("[判定分叉图]", act3_sec)
-            self.assertIn("[状态生命周期图]", act3_sec)
-            self.assertIn("osmp-progressive-steps", act3_sec)
-            self.assertNotIn("is-step-open", act3_sec)
-            self.assertIn("osmp-inspector-prompt", act3_sec)
-            self.assertIn('data-node-id="decision_gate"', act3_sec)
-            self.assertIn('data-node-id="blocked_legacy"', act3_sec)
-            self.assertIn('data-change="removed"', act3_sec)
-            self.assertRegex(act3_sec, r'data-node-label="[^"]*\?"')
-            for w in _extract_readable_svg_widths(act3_sec):
-                self.assertLessEqual(w, 860.0)
-
-            sm_match = re.search(r'<section\b[^>]*id="(panel_unit_state_machine_[^"]+)"[^>]*>', primary_html)
-            self.assertIsNotNone(sm_match, "缺少状态机机制面板")
-            self.assertIn("osmp-alg-folded", sm_match.group(0))
-            sm_sec = _extract_element_by_attr_marker(primary_html, f'id="{sm_match.group(1)}"')
-            self.assertIn('data-edge-id="tr_', sm_sec)
-            for w in _extract_readable_svg_widths(sm_sec):
-                self.assertLessEqual(w, 860.0)
-
-            # 第四幕：同时保留 .panel-body.guided 分叉 SVG 与底部单行极简 .osmp-tradeoffs-table 拍板条
-            act4_sec = _extract_element_by_attr_marker(primary_html, 'data-osmp-act="act-4-tradeoffs"')
-            self.assertRegex(act4_sec, r'class="[^"]*\bpanel-body\b[^"]*\bguided\b[^"]*"')
-            self.assertIn("osmp-tradeoffs-strip", act4_sec)
-            self.assertIn("osmp-tradeoffs-table", act4_sec)
-            self.assertIn("data-fork-node=", act4_sec)
-            self.assertIn('data-change="added"', act4_sec)
-            self.assertIn('data-change="removed"', act4_sec)
-            for w in _extract_readable_svg_widths(act4_sec):
-                self.assertLessEqual(w, 860.0)
-
-            # 图文双向点选联动 JS 就位，且点击节点不弹批注对话框
+            # 1. 彻底无手搓魔改残留，且不屏蔽原生步骤说明段落。
+            forbidden_tokens = (
+                "osmp-alg-switcher",
+                "osmp-alg-folded",
+                "osmp-inspector-drawer",
+                "osmp-inspector-data",
+                "osmp-adr-fig-slot",
+                "spotlightDiagram",
+                "osmp-progressive-steps",
+                "osmp-inspector-prompt",
+                "activateAdr",
+            )
             dock_js = logical_view._DOCK_JS
-            self.assertIn("activateAlgPanel", dock_js)
-            self.assertIn("openStepInPanel", dock_js)
-            self.assertIn("ol.osmp-progressive-steps > li", dock_js)
-            self.assertIn(".block-diagram [data-node-id]", dock_js)
-            self.assertNotRegex(dock_js, r'closest\(\s*["\']\[data-node-id\]["\']\s*\)[\s\S]{0,400}openNoteDialog')
+            dock_css = logical_view._DOCK_CSS
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, html, f"HTML 残留已删除魔改标识: {tok}")
+                self.assertNotIn(tok, dock_js, f"_DOCK_JS 残留已删除魔改标识: {tok}")
+                self.assertNotIn(tok, dock_css, f"_DOCK_CSS 残留已删除魔改标识: {tok}")
+            self.assertNotIn("li > p { display: none", html)
+            self.assertNotIn("li > p { display: none", dock_css)
+            self.assertNotRegex(dock_css, r"li\s*>\s*p\s*\{[^}]*display\s*:\s*none", "禁止屏蔽原生步骤说明 <p>")
+            self.assertNotRegex(html, r"li\s*>\s*p\s*\{[^}]*display\s*:\s*none", "禁止屏蔽原生步骤说明 <p>")
 
-    def test_renders_progressive_inspector_single_adr_slots_and_circle_padding(self):
+            # 2. 默认全亮可读画布、原生步骤正文非空、多算法面板按静态连续编号排列且无隐藏折叠。
+            preview_tags = re.findall(r"<[^>]*\bdiagram-preview\b[^>]*>", primary_no_hidden)
+            self.assertGreaterEqual(len(preview_tags), 3, f"期望至少 3 个原生画布，实得 {len(preview_tags)}")
+            for tag in preview_tags:
+                self.assertNotRegex(tag, r'\bclass="[^"]*\bfocusing\b[^"]*"', f"初始画布不应常驻 focusing: {tag}")
+
+            guide_blocks = re.findall(
+                r'<div\b[^>]*class="[^"]*\bguide-text\b[^"]*"[^>]*>[\s\S]*?<ol\b[^>]*class="[^"]*\bsteps\b[^"]*"[^>]*>([\s\S]*?)</ol>',
+                primary_no_hidden,
+            )
+            self.assertGreaterEqual(len(guide_blocks), 3, f"期望第二/三幕至少 3 组原生 steps，实得 {len(guide_blocks)}")
+            for ol_inner in guide_blocks:
+                li_items = re.findall(r"<li\b[^>]*>([\s\S]*?)</li>", ol_inner)
+                self.assertGreater(len(li_items), 0, "原生 <ol class='steps'> 不应为空")
+                for li_html in li_items:
+                    p_m = re.search(r"<p\b[^>]*>([\s\S]*?)</p>", li_html)
+                    self.assertIsNotNone(p_m, f"步骤 <li> 缺少原生 <p> 说明: {li_html}")
+                    self.assertTrue(_visible_text(p_m.group(1)), f"步骤 <p> 正文不应为空: {li_html}")
+
+            panel_nums = re.findall(r'class="panel-id"[^>]*>(\d+)</a>', primary_no_hidden)
+            self.assertEqual(panel_nums, ["1", "2", "3", "4"], f"期望静态连续编号 1..4，实得 {panel_nums}")
+            content_panel_tags = re.findall(r'<section\b[^>]*class="[^"]*\bpanel\b[^"]*"[^>]*>', primary_no_hidden)
+            for tag in content_panel_tags:
+                self.assertNotIn("osmp-alg-folded", tag)
+                self.assertNotRegex(tag, r"\bhidden\b", f"主视口面板不应隐藏折叠: {tag}")
+
+            # 3. 第四幕 #panel-tradeoffs-impact 为单张满宽原生 comparison 对比表，无伪造岔路图。
+            act4_sec = _extract_element_by_attr_marker(primary_no_hidden, 'data-osmp-act="act-4-tradeoffs"')
+            self.assertIn('id="panel-tradeoffs-impact"', act4_sec)
+            self.assertIn('data-block-type="comparison"', act4_sec)
+            self.assertNotIn('<figure class="diagram', act4_sec)
+            self.assertNotIn("data-diagram-type=", act4_sec)
+
+            tables = re.findall(r"<table\b[^>]*>", act4_sec, re.IGNORECASE)
+            self.assertEqual(len(tables), 1, f"第四幕应为单张原生 comparison 对比表，实得 {tables}")
+            self.assertRegex(tables[0], r'\bclass="[^"]*\bosmp-tradeoffs-table\b[^"]*"')
+            thead_m = re.search(r"<thead\b[^>]*>([\s\S]*?)</thead>", act4_sec, re.IGNORECASE)
+            self.assertIsNotNone(thead_m, "第四幕对比表缺少表头")
+            thead_text = _visible_text(thead_m.group(1))
+            for col_kw in ("采纳", "放弃", "影响", "拍板确认"):
+                self.assertIn(col_kw, thead_text)
+
+            adr_units = [u["unit_id"] for u in plan_ir.derive_review_units(plan) if u["kind"] == "adr"]
+            self.assertGreaterEqual(len(adr_units), 2, f"期望至少 2 条 ADR 单元，实得 {adr_units}")
+            for uid in adr_units:
+                self.assertTrue(uid.startswith("unit:adr:"), f"ADR unit_id 前缀异常: {uid}")
+                self.assertRegex(
+                    act4_sec,
+                    rf'<tr\b[^>]*class="[^"]*\bosmp-tradeoff-row\b[^"]*"[^>]*\bdata-unit-id="{re.escape(uid)}"[^>]*>',
+                )
+                self.assertIn(f'<input type="checkbox" data-unit-id="{uid}">', act4_sec)
+                self.assertIn(f'data-note-unit="{uid}">[C 批注]</button>', act4_sec)
+
+            # 4. 主视口零底层噪音回漏，折叠附录完整保留零截断契约。
+            for leak in (
+                "BRIEF_VALIDATING",
+                "FOUR_ACT_READY_TO_SIGN",
+                "磁盘:",
+                "磁盘：",
+                "内存:",
+                "内存：",
+                "重试:",
+                "重试：",
+                "(plan:",
+                "（plan:",
+            ):
+                self.assertNotIn(leak, primary_text, f"主视口回漏底层噪音: {leak}")
+            self.assertEqual(
+                re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", primary_text),
+                [],
+                "主视口不应回漏全大写下划线状态枚举常量",
+            )
+            for raw_tok in (
+                "BRIEF_VALIDATING",
+                "FOUR_ACT_READY_TO_SIGN",
+                "(plan:高层简报失格)",
+                "保持空状态不变",
+                "缓冲清空零残留",
+                "允许安全幂等重试",
+            ):
+                self.assertIn(raw_tok, appendix_text, f"折叠附录丢失原文契约: {raw_tok}")
+
+    def test_stage_b_engineering_zero_intrusion_and_human_decision_projection(self):
+        import html as html_lib
         import re
         from tests.test_executive_brief_direct import (
             _extract_element_by_attr_marker,
-            _extract_readable_svg_widths,
             _make_plan_with_design_brief,
             _setup_brief_repo,
+            _strip_hidden_blocks,
+            _visible_text,
         )
 
         logical_view = load_logical_view()
-        plan = _make_plan_with_design_brief()
-        # 追加第二条 ADR，验证每条 ADR 独立 2 泳道 × 3 列高清图槽切换。
-        plan["adrs"].append({
-            "id": "ADR-2",
-            "title": "单一附录收底全部底层签名与工单泳道",
-            "decision": "将所有文件路径、函数签名与波次工单全部移入页尾默认折叠附录。",
-            "rejected_alternatives": [
-                {"option": "继续在主视口展开底层键值大表", "reason": "会稀释高层设计注意力"}
-            ],
-            "tradeoff": "查阅底层明细需点击下钻按钮或展开附录。",
-            "high_risk": False,
-        })
-        plan["design_brief"]["tradeoffs"].append({
-            "adr_id": "ADR-2",
-            "topic": "单一附录收底底层签名与工单泳道",
-            "chosen": "移入页尾默认折叠附录",
-            "rejected": "继续平铺键值大表（稀释高层注意力）",
-            "impact": "查阅明细需下钻展开附录",
-        })
+
+        # 场景 A：纯 escalation="engineering" 反例（5 条）零打扰退回页尾附录，主视口零反例卡片。
+        eng_ces = [
+            {
+                "id": f"CE-ENG-{idx:03d}",
+                "kind": "SURVIVING_MUTANT" if idx <= 3 else "ORPHAN_SYMBOL",
+                "escalation": "engineering",
+                "title": f"工程自闭环反例 {idx}",
+                "location": f"pkg/port.py:{idx + 10}",
+                "repro_input": f"eng_case_{idx}",
+                "baseline_output": "ok",
+                "candidate_output": "mismatch",
+            }
+            for idx in range(1, 6)
+        ]
+        eng_doc = {
+            "schema_version": 1,
+            "change": "wo-02-stage-b-eng",
+            "hard_blocks": [],
+            "counterexamples": eng_ces,
+        }
         with tempfile.TemporaryDirectory() as tmp:
-            _repo, cdir = _setup_brief_repo(tmp, "wo-02-inspector", plan)
-            rc, lines, html_out = logical_view.render_html(str(cdir))
-            self.assertEqual(rc, 0, "\n".join(lines))
-            html = html_out or (cdir / "LOGICAL_PLAN.html").read_text(encoding="utf-8")
-            p_app = html.find('<details id="osmp-contract-appendix"')
-            primary_html = html[:p_app]
-            appendix_html = html[p_app:]
+            _repo, cdir = _setup_brief_repo(tmp, "wo-02-stage-b-eng", _make_plan_with_design_brief())
+            ce_path = cdir / ".osmp" / "counterexamples.json"
+            ce_path.parent.mkdir(parents=True, exist_ok=True)
+            ce_path.write_text(json.dumps(eng_doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            # 1. 圆圈序号净空保护、追问按钮彻底隐藏、单舞台切换隐藏与移除蚂蚁图限高。
-            dock_css_m = re.search(
-                r'<style\b[^>]*\bid="osmp-dock-styles"[^>]*>([\s\S]*?)</style>',
-                html,
-                re.IGNORECASE,
+            rc_eng, lines_eng, html_eng = logical_view.render_html(str(cdir))
+            self.assertEqual(rc_eng, 0, "\n".join(lines_eng))
+            self.assertNotIn("osmp-ce-cluster", html_eng)
+
+            p_app_eng = html_eng.find('<details id="osmp-contract-appendix"')
+            self.assertGreater(p_app_eng, 0, "缺少默认折叠契约附录 osmp-contract-appendix")
+            primary_eng = html_eng[:p_app_eng]
+            primary_eng_no_hidden = _strip_hidden_blocks(primary_eng)
+            primary_eng_text = _visible_text(primary_eng)
+            for forbidden in ("data-ruling-box", "stage-b-impact-guide", "stage-b-decision-table"):
+                self.assertNotIn(forbidden, primary_eng, f"纯工程反例主视口不应出现 {forbidden}")
+                self.assertNotIn(forbidden, primary_eng_no_hidden, f"纯工程反例主视口不应出现 {forbidden}")
+            for leak in ("SURVIVING_MUTANT", "ORPHAN_SYMBOL", "STAGE-B"):
+                self.assertNotIn(leak, primary_eng_text, f"纯工程反例主视口不应回漏 {leak}")
+
+            appendix_eng = _extract_element_by_attr_marker(
+                html_eng,
+                'id="osmp-contract-appendix"',
+                tag_name="details",
             )
-            self.assertIsNotNone(dock_css_m)
-            css = dock_css_m.group(1)
-            self.assertIn("padding: 6px 10px 14px 38px !important;", css)
-            self.assertIn('[aria-controls^="explainer-follow-up-"]', css)
-            self.assertIn("section.panel.osmp-alg-folded { display: none !important; }", css)
-            self.assertNotIn("max-height: 350px", css)
-            self.assertNotIn("max-height: 400px", css)
+            self.assertTrue(appendix_eng, "未能提取完整契约附录节点")
+            eng_open = re.match(r"<details\b[^>]*>", appendix_eng)
+            self.assertIsNotNone(eng_open)
+            self.assertNotRegex(eng_open.group(0), r"\bopen\b", "契约附录默认必须折叠")
+            self.assertIn('id="engineering-audit-ledger"', appendix_eng)
+            appendix_eng_text = _visible_text(appendix_eng)
+            for ce in eng_ces:
+                self.assertIn(ce["id"], appendix_eng_text)
+                self.assertIn(ce["kind"], appendix_eng_text)
+                self.assertIn(ce["location"], appendix_eng_text)
 
-            # 2. 结构化三栏穿透抽屉初始收起为单行提示条，JSON 数据源与下钻附录锚点全部真实闭合。
-            drawer_ids = re.findall(r'class="osmp-inspector-drawer is-collapsed"\s+data-inspector-for="([^"]+)"', primary_html)
-            self.assertGreaterEqual(len(drawer_ids), 4, f"缺少收起态穿透抽屉提示条: {drawer_ids}")
-            for pid in drawer_ids:
-                self.assertIn(f'class="osmp-inspector-prompt" data-expand-inspector="{pid}"', primary_html)
-            insp_m = re.search(
-                r'<script\b[^>]*\bid="osmp-inspector-data"[^>]*>([\s\S]*?)</script>',
-                html,
-                re.IGNORECASE,
+        # 场景 B：escalation="human" 真越界项投影为原生 .guided 影响图 + 纯中文一键拍板对比表。
+        human_ces = [
+            {
+                "id": "CE-INV-001",
+                "kind": "INVARIANT_DRIFT",
+                "escalation": "human",
+                "module_id": "port",
+                "file": "scripts/foo.py",
+                "line": 123,
+                "location": "scripts/foo.py:123",
+                "symbol": "scripts/a.py::fn_a",
+                "title": "INVARIANT_DRIFT scripts/foo.py:123 Tree_base (St) 输出状态不一致",
+                "repro_input": "scripts/foo.py:123 Tree_base (St)",
+                "baseline_output": "Tree_base (St) 写入后读取保持一致",
+                "candidate_output": "scripts/foo.py:123 Tree_base (St) 读回旧值导致状态不一致",
+                "default_waive_reason": "经核实该基线变化符合新边界语义，予以放行",
+                "default_law_kind": "entry_assertion",
+                "default_law_target": "pkg/port.py::SharedPort.get",
+            },
+            {
+                "id": "CE-BL-002",
+                "kind": "UNDECLARED_BLAST",
+                "escalation": "human",
+                "module_id": "blob",
+                "file": "scripts/a.py",
+                "line": 45,
+                "location": "scripts/a.py:45",
+                "symbol": "scripts/a.py::fn_a -> scripts/b.py::fn_b (call)",
+                "title": "UNDECLARED_BLAST scripts/a.py::fn_a -> scripts/b.py::fn_b (call)",
+                "repro_input": "declared_surface: .gitignore, scripts/a.py, scripts/b.py",
+                "baseline_output": "declared_surface: .gitignore, pkg/blob.py",
+                "candidate_output": "scripts/a.py::fn_a -> scripts/b.py::fn_b (call) 触发计划外跨模块联动",
+                "default_waive_reason": "该跨模块协作属预期同步调整，允许放行",
+                "default_law_kind": "topology_rule",
+                "default_law_target": "openspec/topology.json",
+            },
+        ]
+        human_doc = {
+            "schema_version": 1,
+            "change": "wo-02-stage-b-human",
+            "hard_blocks": [],
+            "counterexamples": human_ces,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            _repo, cdir = _setup_brief_repo(tmp, "wo-02-stage-b-human", _make_plan_with_design_brief())
+            ce_path = cdir / ".osmp" / "counterexamples.json"
+            ce_path.parent.mkdir(parents=True, exist_ok=True)
+            ce_path.write_text(json.dumps(human_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            rc_h, lines_h, html_h = logical_view.render_html(str(cdir))
+            self.assertEqual(rc_h, 0, "\n".join(lines_h))
+            self.assertNotIn("osmp-ce-cluster", html_h)
+
+            p_app_h = html_h.find('<details id="osmp-contract-appendix"')
+            self.assertGreater(p_app_h, 0, "缺少默认折叠契约附录 osmp-contract-appendix")
+            primary_h = html_h[:p_app_h]
+            primary_h_no_hidden = _strip_hidden_blocks(primary_h)
+            primary_h_text = _visible_text(primary_h)
+
+            # 1. 原生 .guided 影响定位图与满宽拍板对比表
+            guide_sec = _extract_element_by_attr_marker(primary_h_no_hidden, 'id="stage-b-impact-guide"')
+            self.assertTrue(guide_sec, "主视口缺少原生影响定位面板 stage-b-impact-guide")
+            self.assertRegex(guide_sec, r'\bclass="[^"]*\bguided\b[^"]*"', "stage-b-impact-guide 应使用原生 .guided 布局")
+            self.assertIn('class="guide-text"', guide_sec)
+            self.assertRegex(guide_sec, r'<ol\b[^>]*class="[^"]*\bsteps\b[^"]*"')
+            self.assertIn('<figure class="diagram', guide_sec)
+            self.assertRegex(guide_sec, r"<svg\b[^>]*>")
+            guide_text = _visible_text(guide_sec)
+            for comp_name in ("共享存储端口", "原文读写视图"):
+                self.assertIn(comp_name, guide_text, f"影响定位图未映射中文概念组件名: {comp_name}")
+
+            table_sec = _extract_element_by_attr_marker(primary_h_no_hidden, 'id="stage-b-decision-table"')
+            self.assertTrue(table_sec, "主视口缺少原生拍板对比表面板 stage-b-decision-table")
+            self.assertIn('data-block-type="comparison"', table_sec)
+            self.assertRegex(table_sec, r'<table\b[^>]*class="[^"]*\bosmp-stage-b-table\b[^"]*"')
+            self.assertIn("您的拍板决定", _visible_text(table_sec))
+
+            # 2. 主视口可见纯文本零底层路径、调用链、机器枚举回漏；附录完整保留原始细节。
+            for leak in (
+                "scripts/foo.py",
+                "scripts/a.py",
+                "scripts/b.py",
+                "::fn_a",
+                "::fn_b",
+                "UNDECLARED_BLAST",
+                "INVARIANT_DRIFT",
+                "Tree_base (St)",
+                "declared_surface",
+                ".gitignore",
+            ):
+                self.assertNotIn(leak, primary_h_text, f"Stage-B 主视口可见文本回漏底层噪音: {leak}")
+            self.assertEqual(
+                re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", primary_h_text),
+                [],
+                "Stage-B 主视口可见文本不应回漏全大写下划线枚举常量",
             )
-            self.assertIsNotNone(insp_m, "缺少 osmp-inspector-data")
-            insp_data = json.loads(insp_m.group(1))
-            for pid in drawer_ids:
-                self.assertIn(pid, insp_data)
-                cards = insp_data[pid].get("cards") or {}
-                self.assertTrue(cards, f"{pid} 穿透卡为空")
-                for card in cards.values():
-                    self.assertEqual(len(card.get("sections") or []), 3)
-                    anc = str(card.get("drill_anchor") or "")
-                    self.assertTrue(anc)
-                    self.assertIn(f'id="{anc}"', appendix_html, f"附录缺少下钻锚点 {anc}")
 
-            # 3. 每个第三幕机制面板头部均渲染同一组单舞台切换栏。
-            self.assertGreaterEqual(primary_html.count('class="osmp-alg-switcher"'), 2)
-            self.assertIn("data-alg-check-for=", primary_html)
+            appendix_h = _extract_element_by_attr_marker(
+                html_h,
+                'id="osmp-contract-appendix"',
+                tag_name="details",
+            )
+            self.assertTrue(appendix_h, "未能提取完整契约附录节点")
+            self.assertIn('id="stage-b-raw-evidence"', appendix_h)
+            appendix_h_text = _visible_text(appendix_h)
+            for raw_detail in (
+                "CE-INV-001",
+                "CE-BL-002",
+                "INVARIANT_DRIFT",
+                "UNDECLARED_BLAST",
+                "scripts/foo.py:123",
+                "scripts/a.py::fn_a -> scripts/b.py::fn_b (call)",
+                "declared_surface: .gitignore, scripts/a.py, scripts/b.py",
+                "Tree_base (St)",
+            ):
+                self.assertIn(raw_detail, appendix_h_text, f"页尾附录丢失原始技术细节: {raw_detail}")
 
-            # 4. 第四幕每条 ADR 独立高清 2 泳道 × 3 列图槽，首条可见、次条默认 hidden，紧凑 3 列一体选择器。
-            act4_sec = _extract_element_by_attr_marker(primary_html, 'data-osmp-act="act-4-tradeoffs"')
-            slots = re.findall(r'<div class="osmp-adr-fig-slot"[^>]*>', act4_sec)
-            self.assertEqual(len(slots), 2, f"期望 2 个 ADR 独立图槽，实得 {slots}")
-            self.assertIn('data-adr-fig="unit:adr:ADR-1"', slots[0])
-            self.assertNotIn("hidden", slots[0])
-            self.assertIn('data-adr-fig="unit:adr:ADR-2"', slots[1])
-            self.assertIn("hidden", slots[1])
-            for w in _extract_readable_svg_widths(act4_sec):
-                self.assertLessEqual(w, 860.0)
-            self.assertIn("分叉图切换", act4_sec)
-            self.assertNotIn("采纳 / 淘汰", act4_sec)
+            # 3. 每条 human 反例具备纯中文三选一单选框及非空预填的 reason / law_target。
+            expected_choices = [
+                ("reject", "打回修改"),
+                ("waive", "符合预期，直接放行"),
+                ("fold_as_law", "固化为长期防护规则"),
+            ]
+            self.assertEqual(
+                re.findall(r'data-ruling-box="([^"]+)"', table_sec),
+                ["CE-INV-001", "CE-BL-002"],
+            )
+            for ce in human_ces:
+                cid = ce["id"]
+                box_html = _extract_element_by_attr_marker(
+                    table_sec,
+                    f'data-ruling-box="{cid}"',
+                    tag_name="div",
+                )
+                self.assertTrue(box_html, f"缺少 {cid} 拍板控件容器")
+                radios = re.findall(
+                    r'<label\b[^>]*>\s*<input\b[^>]*type="radio"[^>]*value="([^"]+)"[^>]*data-ce-id="'
+                    + re.escape(cid)
+                    + r'"[^>]*data-field="action"[^>]*>\s*<span>([^<]+)</span>\s*</label>',
+                    box_html,
+                )
+                self.assertEqual(radios, expected_choices, f"{cid} 三选一单选框文案或枚举异常: {radios}")
 
-            # 5. 运行态 JS 含渐进收起提示条、点击展开/收起三栏抽屉、重排通知、下钻跳转与单 ADR 图槽切换，且无节点劫持。
-            dock_js = logical_view._DOCK_JS
-            self.assertIn("osmp-inspector-data", dock_js)
-            self.assertIn("renderInspectorCollapsedPrompt", dock_js)
-            self.assertIn("osmp-inspector-prompt", dock_js)
-            self.assertIn("data-expand-inspector", dock_js)
-            self.assertIn("osmp-inspector-close", dock_js)
-            self.assertIn("data-close-inspector", dock_js)
-            self.assertIn("notifyBoardRelayout", dock_js)
-            self.assertIn("keepCollapsed", dock_js)
-            self.assertIn("is-step-open", dock_js)
-            self.assertIn("data-drill-appendix", dock_js)
-            self.assertIn("drillToAppendix", dock_js)
-            self.assertIn("activateAdr", dock_js)
-            self.assertIn("data-adr-fig", dock_js)
+                reason_m = re.search(
+                    r'<input\b[^>]*value="([^"]*)"[^>]*data-ce-id="'
+                    + re.escape(cid)
+                    + r'"[^>]*data-field="reason"',
+                    box_html,
+                )
+                self.assertIsNotNone(reason_m, f"{cid} 缺少 data-field='reason' 预填框")
+                reason_val = html_lib.unescape(reason_m.group(1)).strip()
+                self.assertEqual(reason_val, ce["default_waive_reason"])
+
+                target_m = re.search(
+                    r'<input\b[^>]*value="([^"]*)"[^>]*data-ce-id="'
+                    + re.escape(cid)
+                    + r'"[^>]*data-field="law_target"',
+                    box_html,
+                )
+                self.assertIsNotNone(target_m, f"{cid} 缺少 data-field='law_target' 预填框")
+                target_val = html_lib.unescape(target_m.group(1)).strip()
+                self.assertEqual(target_val, ce["default_law_target"])
+
+                kind_sel_m = re.search(
+                    r'<select\b[^>]*data-ce-id="' + re.escape(cid) + r'"[^>]*data-field="law_kind"[^>]*>([\s\S]*?)</select>',
+                    box_html,
+                )
+                self.assertIsNotNone(kind_sel_m, f"{cid} 缺少 data-field='law_kind' 下拉框")
+                self.assertRegex(
+                    kind_sel_m.group(1),
+                    rf'<option\b[^>]*value="{re.escape(ce["default_law_kind"])}"[^>]*\bselected\b',
+                )
 
 
 if __name__ == "__main__":

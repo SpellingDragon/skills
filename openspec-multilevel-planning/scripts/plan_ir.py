@@ -60,11 +60,11 @@ _CODING_KV_RE = re.compile(
     r"branch_before|branch_after|shared_prefix)\s*=\s*[^\s,;|，；）)]*"
 )
 _SRC_DIR_PATH_RE = re.compile(
-    r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\."
+    r"(?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+\."
     r"(?:py|ts|tsx|js|mjs|go|rs|java|sh|tsv|yaml|yml|json|html|css)(?![A-Za-z0-9_])"
 )
 _SRC_BARE_FILE_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_-]+\."
+    r"(?<![A-Za-z0-9_./\\-])[A-Za-z0-9_-]+\."
     r"(?:py|ts|tsx|js|mjs|go|rs|java|sh|tsv|yaml|yml)(?![A-Za-z0-9_])"
 )
 _LEAF_REF_RE = re.compile(
@@ -151,11 +151,73 @@ _STATE_TOKEN_ZH = {
     "of": "",
     "state": "",
 }
+_TECH_PROPER_NOUN_ALLOWLIST = frozenset({
+    "node.js",
+    "next.js",
+    "vue.js",
+    "nuxt.js",
+    "react.js",
+    "three.js",
+    "d3.js",
+    "chart.js",
+    "express.js",
+    "nest.js",
+    "vite.js",
+    "bun.js",
+    "deno.js",
+    "electron.js",
+    "nw.js",
+    "solid.js",
+    "alpine.js",
+    "ember.js",
+    "backbone.js",
+    "highlight.js",
+    "mermaid.js",
+    "popper.js",
+    "day.js",
+    "moment.js",
+    "fuse.js",
+    "driver.js",
+    "cytoscape.js",
+    "sigma.js",
+    "echarts.js",
+    "p5.js",
+})
+
+
+def _is_allowed_tech_proper_noun(token: str) -> bool:
+    if not token or "/" in token or "\\" in token:
+        return False
+    return token.lower() in _TECH_PROPER_NOUN_ALLOWLIST
+
+
+def _strip_bare_file_noise(match: re.Match) -> str:
+    hit = match.group(0)
+    return hit if _is_allowed_tech_proper_noun(hit) else " "
+
+
+_PROJ_PAREN_RULE_CODE_RE = re.compile(r"[（(]\s*plan:[^()（）\s]+\s*[）)]")
+_PROJ_RULE_CODE_RE = re.compile(r"(?<![A-Za-z0-9_])plan:[^\s,;|，；。、）)]+")
+_PROJ_STATE_ARROW_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]{2,}(?:\s*(?:->|→)\s*[A-Z][A-Z0-9_]{2,})+"
+)
+_PROJ_UPPER_CONST_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?![A-Za-z0-9_])"
+)
+_PROJ_EXACT_STATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(re.escape(k) for k in sorted(_STATE_EXACT_ZH, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])"
+)
+_PROJ_MACHINE_TAG_RE = re.compile(
+    r"(?:磁盘|内存|重试)\s*[：:]|(?<![A-Za-z0-9_])(?:DISK|MEM|RETRY)(?![A-Za-z0-9_])\s*[：:]?"
+)
+
 _BRIEF_NOISE_PATTERNS = (
     (
         "源码文件路径",
         re.compile(
-            r"[A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|mjs|go|rs|java|sh|tsv|yaml|yml)(?![A-Za-z0-9_])"
+            r"[A-Za-z0-9_./\\-]+\.(?:py|ts|tsx|js|mjs|go|rs|java|sh|tsv|yaml|yml)(?![A-Za-z0-9_])"
         ),
     ),
     ("函数定义签名", re.compile(r"(?<![A-Za-z0-9_])def\s+[A-Za-z_]\w*\s*\(")),
@@ -189,8 +251,26 @@ def strip_coding_noise(text: str) -> str:
     cleaned = _CODE_RET_ARROW_RE.sub(" ", cleaned)
     cleaned = _CODING_KV_RE.sub(" ", cleaned)
     cleaned = _SRC_DIR_PATH_RE.sub(" ", cleaned)
-    cleaned = _SRC_BARE_FILE_RE.sub(" ", cleaned)
+    cleaned = _SRC_BARE_FILE_RE.sub(_strip_bare_file_noise, cleaned)
     cleaned = _LEAF_REF_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\(\s*\)|（\s*）", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"([|;/；，,、])\s*(?:[|;/；，,、]\s*)+", r"\1 ", cleaned)
+    cleaned = re.sub(r"^[\s|;/：:，,、-]+|[\s|;/：:，,、-]+$", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _sanitize_projected_mechanism_text(text: str) -> str:
+    """剥离自动投影机制文案中的编码噪音、状态枚举箭头/常量、三态标签与内部规则码。"""
+    cleaned = strip_coding_noise(text)
+    if not cleaned:
+        return ""
+    cleaned = _PROJ_PAREN_RULE_CODE_RE.sub(" ", cleaned)
+    cleaned = _PROJ_RULE_CODE_RE.sub(" ", cleaned)
+    cleaned = _PROJ_STATE_ARROW_RE.sub(" ", cleaned)
+    cleaned = _PROJ_UPPER_CONST_RE.sub(" ", cleaned)
+    cleaned = _PROJ_EXACT_STATE_RE.sub(" ", cleaned)
+    cleaned = _PROJ_MACHINE_TAG_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\(\s*\)|（\s*）", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned)
     cleaned = re.sub(r"([|;/；，,、])\s*(?:[|;/；，,、]\s*)+", r"\1 ", cleaned)
@@ -1964,12 +2044,17 @@ def _check_brief_coding_noise(node, path: str, lines: list[str]) -> int:
             bad += _check_brief_coding_noise(item, f"{path}[{idx}]", lines)
     elif isinstance(node, str):
         for label, pattern in _BRIEF_NOISE_PATTERNS:
-            match = pattern.search(node)
-            if match:
+            matched_hit = ""
+            for match in pattern.finditer(node):
                 hit = match.group(0).strip()
+                if label == "源码文件路径" and _is_allowed_tech_proper_noun(hit):
+                    continue
+                matched_hit = hit
+                break
+            if matched_hit:
                 bad += fail(
                     lines,
-                    f"plan:高层简报 {path} 混入编码噪音（{label}: {hit}）",
+                    f"plan:高层简报 {path} 混入编码噪音（{label}: {matched_hit}）",
                     "plan:高层混入编码噪音",
                 )
                 break
@@ -3496,9 +3581,14 @@ def _humanize_state_label(raw_state: str, transitions: list[dict] | None = None,
             if not isinstance(tr, dict):
                 continue
             if str(tr.get("to_state") or "").strip() == raw:
-                ev = _extract_semantic_title(str(tr.get("event") or ""), kind_hint="mechanic")
+                ev = _extract_semantic_title(
+                    _sanitize_projected_mechanism_text(str(tr.get("event") or "")),
+                    kind_hint="mechanic",
+                )
                 if ev:
                     return (ev[: max(1, limit - 1)] + "态")[:limit]
+    if re.fullmatch(r"[A-Z0-9_]+", raw):
+        return "受控状态"
     return _clamp_label(raw, limit, "受控状态")
 
 
@@ -3561,22 +3651,33 @@ def _build_decision_flow_graph_model(
     branch_after = fork.get("branch_after") if isinstance(fork.get("branch_after"), list) else []
     branch_before = fork.get("branch_before") if isinstance(fork.get("branch_before"), list) else []
 
-    pre_src = str(alg.get("preconditions") or "").strip()
-    if prefix_list and isinstance(prefix_list[0], dict) and _clean_text(prefix_list[0].get("action")):
-        entry_raw = _clean_text(prefix_list[0].get("action"))
+    pre_src = _sanitize_projected_mechanism_text(str(alg.get("preconditions") or "").strip())
+    prefix_act = (
+        _sanitize_projected_mechanism_text(_clean_text(prefix_list[0].get("action")))
+        if prefix_list and isinstance(prefix_list[0], dict)
+        else ""
+    )
+    if prefix_act:
+        entry_raw = prefix_act
         entry_ptr = f"{source_ptr}.shared_prefix[0]"
     else:
         entry_raw = pre_src
         entry_ptr = f"{source_ptr}.preconditions"
     entry_label = _compact_node_phrase(entry_raw, max_chars=8, is_question=False) or "接收变更输入"
 
-    div_raw = _clean_text(fork.get("divergence_point"))
-    mechs = [str(m).strip() for m in (alg.get("core_mechanics") or []) if str(m).strip()]
+    div_raw = _sanitize_projected_mechanism_text(_clean_text(fork.get("divergence_point")))
+    title_clean = _sanitize_projected_mechanism_text(str(alg.get("title") or ""))
+    mechs = [
+        cleaned_m
+        for m in (alg.get("core_mechanics") or [])
+        for cleaned_m in (_sanitize_projected_mechanism_text(str(m).strip()),)
+        if cleaned_m
+    ]
     if div_raw:
         gate_base = div_raw
         gate_ptr = f"{source_ptr}.fork.divergence_point"
     else:
-        gate_base = mechs[0] if mechs else str(alg.get("title") or "")
+        gate_base = mechs[0] if mechs else title_clean
         gate_ptr = f"{source_ptr}.core_mechanics[0]"
     gate_label = _compact_node_phrase(gate_base, max_chars=8, is_question=True)
     gate_core = gate_label.rstrip("？?")
@@ -3585,9 +3686,10 @@ def _build_decision_flow_graph_model(
     if branch_after:
         for idx, b_step in enumerate(branch_after[:2]):
             if isinstance(b_step, dict):
-                act = _clean_text(b_step.get("action"))
+                act = _sanitize_projected_mechanism_text(_clean_text(b_step.get("action")))
                 if act:
-                    action_sources.append((act, f"{source_ptr}.fork.branch_after[{idx}]", _clean_text(b_step.get("note")) or act))
+                    note = _sanitize_projected_mechanism_text(_clean_text(b_step.get("note"))) or act
+                    action_sources.append((act, f"{source_ptr}.fork.branch_after[{idx}]", note))
     if not action_sources and mechs:
         non_fork_mechs = [
             (idx, m_txt)
@@ -3598,7 +3700,7 @@ def _build_decision_flow_graph_model(
         for idx, m_txt in chosen_mechs:
             action_sources.append((m_txt, f"{source_ptr}.core_mechanics[{idx}]", m_txt))
     if not action_sources:
-        action_sources.append(("执行新路径核心裁决", f"{source_ptr}.core_mechanics[0]", str(alg.get("title") or "")))
+        action_sources.append(("执行新路径核心裁决", f"{source_ptr}.core_mechanics[0]", title_clean))
 
     new_actions: list[dict] = []
     for idx, (act_txt, act_ptr, act_detail) in enumerate(action_sources[:2]):
@@ -3610,9 +3712,13 @@ def _build_decision_flow_graph_model(
             "source_ptr": act_ptr,
         })
 
-    inv_raw = str(alg.get("invariants") or "").strip()
-    merge_raw = _clean_text(fork.get("merge_point"))
-    suffix_raw = _clean_text(suffix_list[0].get("action")) if suffix_list and isinstance(suffix_list[0], dict) else ""
+    inv_raw = _sanitize_projected_mechanism_text(str(alg.get("invariants") or "").strip())
+    merge_raw = _sanitize_projected_mechanism_text(_clean_text(fork.get("merge_point")))
+    suffix_raw = (
+        _sanitize_projected_mechanism_text(_clean_text(suffix_list[0].get("action")))
+        if suffix_list and isinstance(suffix_list[0], dict)
+        else ""
+    )
     goal_src = merge_raw or suffix_raw or inv_raw
     goal_ptr = f"{source_ptr}.fork.merge_point" if merge_raw else (f"{source_ptr}.shared_suffix[0]" if suffix_raw else f"{source_ptr}.invariants")
     invariant_goal = {
@@ -3623,13 +3729,16 @@ def _build_decision_flow_graph_model(
         "source_ptr": goal_ptr,
     }
 
+    guard_before_clean = _sanitize_projected_mechanism_text(_clean_text(fork.get("guard_before")))
     if branch_before and isinstance(branch_before[0], dict):
-        legacy_act = _clean_text(branch_before[0].get("action")) or _clean_text(fork.get("guard_before")) or "阻断违例与双源失步"
-        legacy_note = _clean_text(branch_before[0].get("note")) or _clean_text(fork.get("guard_before")) or "旧路径失步风险"
+        b_act = _sanitize_projected_mechanism_text(_clean_text(branch_before[0].get("action")))
+        b_note = _sanitize_projected_mechanism_text(_clean_text(branch_before[0].get("note")))
+        legacy_act = b_act or guard_before_clean or "阻断违例与双源失步"
+        legacy_note = b_note or guard_before_clean or "旧路径失步风险"
         legacy_ptr = f"{source_ptr}.fork.branch_before[0]"
     else:
-        legacy_act = _clean_text(fork.get("guard_before")) or "阻断违例与双源失步"
-        legacy_note = _clean_text(fork.get("guard_before")) or "旧路径失步风险"
+        legacy_act = guard_before_clean or "阻断违例与双源失步"
+        legacy_note = guard_before_clean or "旧路径失步风险"
         legacy_ptr = f"{source_ptr}.fork.guard_before" if fork.get("guard_before") else source_ptr
 
     blocked_legacy = {
@@ -3794,16 +3903,18 @@ def _build_state_lifecycle_graph_model(
         op = str(tr.get("op") or "keep")
         variant = "dashed" if (op == "remove" or sid_type.get(to_id) == "failure") else ("emphasis" if op == "add" else "default")
         change = {"add": "added", "modify": "modified", "remove": "removed"}.get(op, "unchanged")
-        ev_label = _clamp_label(_extract_semantic_title(str(tr.get("event") or ""), "mechanic"), 8, "状态迁移")
+        ev_clean = _sanitize_projected_mechanism_text(_clean_text(tr.get("event") or ""))
+        act_clean = _sanitize_projected_mechanism_text(_clean_text(tr.get("action") or ""))
+        ev_label = _clamp_label(_extract_semantic_title(ev_clean, "mechanic"), 8, "状态迁移")
         if ev_label.startswith("状态跃迁："):
             ev_label = ev_label[5:][:8]
         fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
         detail_lines = [
-            f"事件: {_clip_brief_text(strip_coding_noise(_clean_text(tr.get('event') or '')), 28)}",
-            f"动作: {_clip_brief_text(strip_coding_noise(_clean_text(tr.get('action') or '')), 36)}",
+            f"事件: {_clip_brief_text(ev_clean or '触发事件', 28)}",
+            f"动作: {_clip_brief_text(act_clean or '执行状态转移', 36)}",
         ]
         if any(_clean_text(fp.get(k)) for k in ("disk", "memory", "retry")):
-            detail_lines.append("含失败后置三态保护（明细见页尾契约附录）")
+            detail_lines.append("含失败后置异常保护（明细见页尾契约附录）")
         transitions_out.append({
             "id": tid,
             "from": fr_id,
@@ -4105,18 +4216,21 @@ def _build_arch_subgraph_and_topo_walkthrough(
 
 def _purify_sequence_mechanism(seq: dict, unit_id: str, seq_idx: int = 0) -> dict:
     seq_id = str(seq.get("id") or "")
-    title = _clip_brief_text(_clean_text(seq.get("title")), 60) or f"核心控制流分叉 {seq_id}"
+    title = (
+        _clip_brief_text(_sanitize_projected_mechanism_text(_clean_text(seq.get("title"))), 60)
+        or "核心控制流分叉"
+    )
     prefix_parts = [
-        strip_coding_noise(_clean_text(p.get("action")))
+        _sanitize_projected_mechanism_text(_clean_text(p.get("action")))
         for p in (seq.get("shared_prefix") or [])
         if isinstance(p, dict)
     ]
     prefix_parts = [p for p in prefix_parts if p]
     pre = "；".join(prefix_parts) if prefix_parts else f"触发流程「{title}」"
     fork = seq.get("fork") if isinstance(seq.get("fork"), dict) else {}
-    div_pt = strip_coding_noise(_clean_text(fork.get("divergence_point")))
-    g_before = strip_coding_noise(_clean_text(fork.get("guard_before")))
-    g_after = strip_coding_noise(_clean_text(fork.get("guard_after")))
+    div_pt = _sanitize_projected_mechanism_text(_clean_text(fork.get("divergence_point")))
+    g_before = _sanitize_projected_mechanism_text(_clean_text(fork.get("guard_before")))
+    g_after = _sanitize_projected_mechanism_text(_clean_text(fork.get("guard_after")))
     mechs: list[str] = []
     if div_pt:
         mechs.append(f"围绕关键分叉点「{div_pt}」隔离新旧路径")
@@ -4126,19 +4240,19 @@ def _purify_sequence_mechanism(seq: dict, unit_id: str, seq_idx: int = 0) -> dic
         if len(mechs) >= 4:
             break
         if isinstance(step, dict):
-            action = strip_coding_noise(_clean_text(step.get("action")))
+            action = _sanitize_projected_mechanism_text(_clean_text(step.get("action")))
             if action:
                 mechs.append(action)
     if not mechs:
         mechs.append(f"按新设计执行「{title}」核心控制流")
     suffix_parts = [
-        strip_coding_noise(_clean_text(s.get("action")))
+        _sanitize_projected_mechanism_text(_clean_text(s.get("action")))
         for s in (seq.get("shared_suffix") or [])
         if isinstance(s, dict)
     ]
     suffix_parts = [s for s in suffix_parts if s]
     eq_raw = _clean_text(fork.get("equivalence"))
-    eq_zh = _EQUIV_LABELS.get(eq_raw, strip_coding_noise(eq_raw)) if eq_raw else ""
+    eq_zh = _EQUIV_LABELS.get(eq_raw, _sanitize_projected_mechanism_text(eq_raw)) if eq_raw else ""
     inv_parts = []
     if suffix_parts:
         inv_parts.append("；".join(suffix_parts))
@@ -4167,14 +4281,17 @@ def _purify_sequence_mechanism(seq: dict, unit_id: str, seq_idx: int = 0) -> dic
 
 def _purify_state_machine_mechanism(sm: dict, unit_id: str, sm_idx: int = 0) -> dict:
     sm_id = str(sm.get("id") or "")
-    title = _clip_brief_text(_clean_text(sm.get("title")), 60) or f"状态转移与异常恢复 {sm_id}"
+    title = (
+        _clip_brief_text(_sanitize_projected_mechanism_text(_clean_text(sm.get("title"))), 60)
+        or "状态转移与异常恢复"
+    )
     all_trs = [t for t in (sm.get("transitions") or []) if isinstance(t, dict)]
     active_trs = [t for t in all_trs if t.get("op") != "keep"] or all_trs
     if active_trs:
         first = active_trs[0]
         f_state = _humanize_state_label(str(first.get("from_state") or ""), active_trs, limit=9)
-        f_event = strip_coding_noise(_clean_text(first.get("event"))) or "关键事件"
-        f_guard = strip_coding_noise(_clean_text(first.get("guard")))
+        f_event = _sanitize_projected_mechanism_text(_clean_text(first.get("event"))) or "关键事件"
+        f_guard = _sanitize_projected_mechanism_text(_clean_text(first.get("guard")))
         guard_clause = f"且满足「{f_guard}」" if f_guard else ""
         pre = f"处于「{f_state}」并收到「{f_event}」{guard_clause}"
     else:
@@ -4191,25 +4308,18 @@ def _purify_state_machine_mechanism(sm: dict, unit_id: str, sm_idx: int = 0) -> 
             continue
         f_state = _humanize_state_label(str(tr.get("from_state") or ""), active_trs, limit=9)
         t_state = _humanize_state_label(str(tr.get("to_state") or ""), active_trs, limit=9)
-        ev = strip_coding_noise(_clean_text(tr.get("event"))) or "触发事件"
-        action = strip_coding_noise(_clean_text(tr.get("action"))) or "执行状态转移"
+        ev = _sanitize_projected_mechanism_text(_clean_text(tr.get("event"))) or "触发事件"
+        action = _sanitize_projected_mechanism_text(_clean_text(tr.get("action"))) or "执行状态转移"
         fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
-        disk_txt = strip_coding_noise(_clean_text(fp.get("disk")))
-        mem_txt = strip_coding_noise(_clean_text(fp.get("memory")))
-        retry_txt = strip_coding_noise(_clean_text(fp.get("retry")))
-        fp_parts = []
-        if disk_txt:
-            fp_parts.append(f"磁盘{disk_txt}")
-        if mem_txt:
-            fp_parts.append(f"内存{mem_txt}")
-        if retry_txt:
-            fp_parts.append(f"重试{retry_txt}")
-        fp_clause = f"；失败时{'，'.join(fp_parts)}" if fp_parts else ""
+        if any(_clean_text(fp.get(k)) for k in ("disk", "memory", "retry")):
+            fp_clause = "；失败时触发异常保护并保持可恢复（明细见页尾契约附录）"
+        else:
+            fp_clause = ""
         mechs.append(f"由 {f_state} 经「{ev}」迁至 {t_state}：{action}{fp_clause}")
     if not mechs:
         mechs.append(f"维持状态机「{title}」合法转移与失败后置保障")
     inv_items = [
-        strip_coding_noise(_clean_text(inv_s))
+        _sanitize_projected_mechanism_text(_clean_text(inv_s))
         for inv_s in (sm.get("invariants") or [])
         if _clean_text(inv_s)
     ]
@@ -4444,10 +4554,15 @@ def build_executive_brief_projection(plan: dict) -> dict:
             "change": op_val if op_val in _VALID_OPS else "keep",
         })
     mech_titles = [
-        _compact_node_phrase(str(x.get("title") or ""), max_chars=12, is_question=False)
+        _compact_node_phrase(
+            _sanitize_projected_mechanism_text(str(x.get("title") or "")),
+            max_chars=12,
+            is_question=False,
+        )
         for x in (*sequences, *[s for s in state_machines if str(s.get("id") or "") in active_sm_ids])
         if _is_nonempty_str(x.get("title"))
     ]
+    mech_titles = [t for t in mech_titles if t]
     if changed_mods_count > 0 and mech_titles:
         tech_overview = _ensure_complete_period(
             f"调整 {changed_mods_count} 个核心模块，落地{'与'.join(mech_titles[:2])}等 {len(mech_titles)} 项核心机制"

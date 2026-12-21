@@ -1,0 +1,287 @@
+{
+  "forbidden_edges": [
+    [
+      "logical_view",
+      "osmp"
+    ],
+    [
+      "plan_ir",
+      "osmp"
+    ]
+  ],
+  "laws": [],
+  "modules": [
+    {
+      "id": "antipattern",
+      "path_prefix": "scripts/antipattern.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "antipattern_diagnose",
+          "op": "keep",
+          "signature": "diagnose_lines(verdict_lines) -> list[str] / check_coverage(...) -> tuple",
+          "symbols": [
+            "diagnose_lines",
+            "check_coverage",
+            "report"
+          ]
+        }
+      ],
+      "role": "反模式处方注册表覆盖校验与四要素诊断富化器",
+      "symbol_count": 15
+    },
+    {
+      "id": "claims",
+      "path_prefix": "scripts/claims.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "01-repo-hygiene#01.4"
+          ],
+          "name": "claims_gate",
+          "op": "modify",
+          "signature": "check(change, stage, repo) -> tuple[int, list[str]] / has_runner_segment(command) -> bool",
+          "symbols": [
+            "check",
+            "has_runner_segment",
+            "main"
+          ]
+        }
+      ],
+      "role": "承诺登记表运行器核验与上下文安全文件读取器",
+      "symbol_count": 6
+    },
+    {
+      "id": "comments",
+      "path_prefix": "scripts/comments.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "comments_gate",
+          "op": "keep",
+          "signature": "check_change(change_dir, root=None, files=None) -> tuple[int, list[str]]",
+          "symbols": [
+            "check_change"
+          ]
+        }
+      ],
+      "role": "约束性注释见证登记门",
+      "symbol_count": 11
+    },
+    {
+      "id": "ephemeral_engine",
+      "path_prefix": "scripts/ephemeral_engine.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "03-v3-isolation-and-fold#03.1"
+          ],
+          "name": "ephemeral_v3_feedback_and_ruling_api",
+          "op": "modify",
+          "signature": "ephemeral_root_of(repo, change_name) -> Path / derive_v3_step_state(change_dir, repo_root=None) -> tuple / cmd_synth(change_dir, repo_root=None) -> tuple / cmd_fold(change_dir, repo_root=None) -> tuple",
+          "symbols": [
+            "ephemeral_root_of",
+            "derive_v3_step_state",
+            "sign_v3",
+            "done_v3",
+            "cmd_probe",
+            "cmd_synth",
+            "apply_rulings",
+            "cmd_rule",
+            "cmd_fold",
+            "compute_cand_tree_sha256"
+          ]
+        }
+      ],
+      "role": "仓外脱树隔离沙箱、相对路径越界阻断与新增差异行铁律折叠复验引擎",
+      "symbol_count": 102
+    },
+    {
+      "id": "leaf",
+      "path_prefix": "scripts/leaf.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "ledger_reader",
+          "op": "keep",
+          "signature": "read_ledger(change_dir) -> list",
+          "symbols": [
+            "read_ledger"
+          ]
+        }
+      ],
+      "role": "叶任务运行器核验与执行台账底座",
+      "symbol_count": 20
+    },
+    {
+      "id": "logical_view",
+      "path_prefix": "scripts/logical_view.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "02-native-archify-view#02.2"
+          ],
+          "name": "archify_console_compiler_api",
+          "op": "modify",
+          "signature": "resolve_archify_cli() -> tuple / render_html(change_dir, output_path=None) -> tuple / check_view_drift(change_dir) -> tuple / build_cli_commands(change_dir, sha, ack_token) -> dict",
+          "symbols": [
+            "resolve_archify_cli",
+            "render_html",
+            "check_view_drift",
+            "compute_work_orders",
+            "ready_work_orders",
+            "batch_by_wave_concurrency",
+            "lock_status_of",
+            "build_cli_commands",
+            "normalize_touch",
+            "group_touch_components"
+          ]
+        }
+      ],
+      "role": "纯正单次 Archify 原生四幕全亮审阅编译器、满宽方案取舍对比表与折叠契约附录生成器",
+      "symbol_count": 90
+    },
+    {
+      "id": "osmp",
+      "path_prefix": "scripts/osmp.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "03-v3-isolation-and-fold#03.2"
+          ],
+          "name": "osmp_cas_review_and_feedback_api",
+          "op": "modify",
+          "signature": "cmd_step(change_dir, ...) / cmd_doctor(repo_root=None) -> tuple / cmd_sign(change_dir, ...) / cmd_feedback(change_dir, feedback_input, ...) / create_review_http_server(change_dir, ...)",
+          "symbols": [
+            "cmd_step",
+            "cmd_doctor",
+            "cmd_sign",
+            "cmd_feedback",
+            "cmd_done",
+            "cmd_review_server",
+            "create_review_http_server",
+            "active_feedback_of"
+          ]
+        }
+      ],
+      "role": "无状态步进门面、只读基线盲审工作根路由与运行时依赖自检入口",
+      "symbol_count": 62
+    },
+    {
+      "id": "plan_compile",
+      "path_prefix": "scripts/plan_compile.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "plan_compiler_api",
+          "op": "keep",
+          "signature": "compile_change(change_dir, repo_root=None) -> tuple / check_drift(change_dir) -> tuple",
+          "symbols": [
+            "compile_change",
+            "check_drift"
+          ]
+        }
+      ],
+      "role": "物理层 OpenSpec 四件套与防漂移清单编译器",
+      "symbol_count": 28
+    },
+    {
+      "id": "plan_ir",
+      "path_prefix": "scripts/plan_ir.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "02-native-archify-view#02.1"
+          ],
+          "name": "plan_ir_projection_and_envelope_api",
+          "op": "modify",
+          "signature": "strip_coding_noise(text) -> str / build_executive_brief_projection(plan) -> dict / build_canonical_review_projection(plan, probe=None, git_diff=None, counterexamples=None) -> dict",
+          "symbols": [
+            "load_plan",
+            "validate_plan",
+            "semantic_hash",
+            "derive_review_checkpoints",
+            "derive_review_units",
+            "review_ack_digest",
+            "safe_archify_id",
+            "compute_truth_envelope",
+            "strip_coding_noise",
+            "build_executive_brief_projection",
+            "build_canonical_review_projection"
+          ]
+        }
+      ],
+      "role": "计划真源校验、生态技术专名豁免反编码噪音门控与四幕规范化投影底座",
+      "symbol_count": 90
+    },
+    {
+      "id": "verdict",
+      "path_prefix": "scripts/verdict.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "verdict_exit",
+          "op": "keep",
+          "signature": "fail(lines, msg, rule) -> int / ok(lines, msg, rule) -> int",
+          "symbols": [
+            "fail",
+            "ok"
+          ]
+        }
+      ],
+      "role": "统一判决出口与降级变异钩子",
+      "symbol_count": 4
+    },
+    {
+      "id": "witness",
+      "path_prefix": "scripts/witness.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "witness_gate",
+          "op": "keep",
+          "signature": "check_change(change_dir) -> tuple[int, list[str]]",
+          "symbols": [
+            "check_change"
+          ]
+        }
+      ],
+      "role": "承诺见证三分类校验门",
+      "symbol_count": 3
+    }
+  ],
+  "schema_version": 3,
+  "state_ownership": [
+    {
+      "carrier": "openspec/changes/<top>/LOGICAL_PLAN.html",
+      "derived_from": "plan_source",
+      "id": "logical_plan_html",
+      "invalidated_by": "计划真源语义哈希、签字锁或反例哈希变化",
+      "kind": "projection",
+      "op": "modify",
+      "owner_module": "logical_view",
+      "rebuilt_by": "单次调用 Archify 原生渲染全亮四幕审阅页且禁止入库"
+    },
+    {
+      "carrier": "openspec/changes/<top>/plan.json",
+      "derived_from": "-",
+      "id": "plan_source",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "op": "keep",
+      "owner_module": "plan_ir",
+      "rebuilt_by": "-"
+    }
+  ]
+}

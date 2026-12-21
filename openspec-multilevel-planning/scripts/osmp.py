@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -98,7 +99,7 @@ STEP_TASK_ROUTING = {
     "SUBAGENT_BLIND_ADVERSARY": (
         "SUBAGENT",
         "blind-adversary",
-        "主代理仅履行 Ω 职责：按视野隔离包络并发分派 ① blind-adversary 子代理（仅准读 tree-base + plan.json 契约 + probe.json 基线不变量，严禁挂载或读取 Tree_cand ✗R47）写 harness/blind_pbt，② diff-mutator 子代理对 git diff 写 harness/diff_mutator，随后运行 osmp synth <change-dir>。",
+        "主代理仅履行 Ω 职责：按视野隔离包络并发分派 ① blind-adversary 子代理（须以只读 tree-base（BLIND_WORKTREE_ROOT）作为唯一工作根，仅准读 tree-base + plan.json 契约 + probe.json 基线不变量，严禁挂载或读取候选树源码 Tree_cand ✗R47）写 harness/blind_pbt，② diff-mutator 子代理对 git diff 写 harness/diff_mutator，随后运行 osmp synth <change-dir>。",
     ),
     "HUMAN_RULING_CHECKPOINT": (
         "HUMAN_VIA_OMEGA",
@@ -861,6 +862,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
             *header,
             *common_meta,
             f"TREE_BASE: {meta['tree_base']}",
+            f"BLIND_WORKTREE_ROOT: {meta['tree_base']}",
             "BLIND_ENVELOPE: tree-base + plan.json(contracts/ports/core_logic) + .osmp/probe.json(trace) [FORBID reading Tree_cand]",
             f"MUTATOR_TARGET: git diff {meta.get('base_commit', '')}..Tree_cand",
         ]
@@ -2892,15 +2894,149 @@ def cmd_done(change_dir, order_id: str, repo_root=None) -> tuple:
     return 0, lines, out
 
 
+_OPENSPEC_FALLBACK_CANDIDATES = (
+    "/opt/homebrew/opt/node@24/bin/openspec",
+    "/opt/homebrew/opt/node@22/bin/openspec",
+    "/opt/homebrew/opt/node@20/bin/openspec",
+    "/opt/homebrew/bin/openspec",
+    "/usr/local/bin/openspec",
+)
+
+
+def cmd_doctor(repo_root=None) -> tuple[int, list[str], str]:
+    """自检 python3/git/node&archify/openspec 运行时依赖，不登记也不调用 verdict fail/ok。"""
+    rc = 0
+    lines: list[str] = []
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if sys.version_info >= (3, 9):
+        lines.append(f"PASS doctor:python {sys.executable} ({py_ver})")
+    else:
+        lines.append(f"FAIL doctor:python 需要 Python >= 3.9，当前 {sys.executable} ({py_ver})")
+        rc = 1
+
+    try:
+        git_proc = subprocess.run(
+            ["git", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if git_proc.returncode == 0:
+            git_out = (git_proc.stdout or git_proc.stderr).strip().splitlines()
+            lines.append(f"PASS doctor:git {git_out[0] if git_out else 'ok'}")
+        else:
+            git_err = (git_proc.stderr or git_proc.stdout).strip().splitlines()
+            detail = git_err[0] if git_err else f"exit {git_proc.returncode}"
+            lines.append(f"FAIL doctor:git 不可用: {detail}（请安装 git 并确保在 PATH 中）")
+            rc = 1
+    except (OSError, subprocess.SubprocessError) as exc:
+        lines.append(f"FAIL doctor:git 不可用: {exc}（请安装 git 并确保在 PATH 中）")
+        rc = 1
+
+    cli_cmd, cli_err = logical_view.resolve_archify_cli()
+    if not cli_cmd:
+        reason = cli_err or "未找到可用 Node>=18 或 Archify CLI"
+        lines.append(
+            f"FAIL doctor:archify {reason}（请安装 Node>=18 与 tt-a1i/archify v3.4+，或设置 OSMP_ARCHIFY_BIN 指向 archify 可执行文件或 archify.mjs）"
+        )
+        rc = 1
+    else:
+        archify_ver = logical_view._archify_version_salt(cli_cmd)
+        try:
+            doc_proc = subprocess.run(
+                [*cli_cmd, "doctor"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=logical_view._archify_env(),
+            )
+            if doc_proc.returncode == 0:
+                node_match = re.search(r"Node\.js\s+(v?\d+(?:\.\d+)*)", doc_proc.stdout or "")
+                ver_info = f"{archify_ver}, node={node_match.group(1)}" if node_match else archify_ver
+                lines.append(f"PASS doctor:archify {' '.join(cli_cmd)} ({ver_info})")
+            else:
+                doc_err = (doc_proc.stderr or doc_proc.stdout).strip().splitlines()
+                detail = doc_err[0] if doc_err else f"exit {doc_proc.returncode}"
+                lines.append(
+                    f"FAIL doctor:archify {' '.join(cli_cmd)} 运行自检失败: {detail}"
+                    "（请检查 Node>=18 与 Archify 安装，或设置 OSMP_ARCHIFY_BIN）"
+                )
+                rc = 1
+        except (OSError, subprocess.SubprocessError) as exc:
+            lines.append(
+                f"FAIL doctor:archify {' '.join(cli_cmd)} 运行自检失败: {exc}"
+                "（请检查 Node>=18 与 Archify 安装，或设置 OSMP_ARCHIFY_BIN）"
+            )
+            rc = 1
+
+    openspec_bin = shutil.which("openspec")
+    if not openspec_bin:
+        for cand in _OPENSPEC_FALLBACK_CANDIDATES:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                openspec_bin = cand
+                break
+    if not openspec_bin:
+        lines.append("WARN doctor:openspec 未检测到 openspec CLI（v3 osmp fold 不强依赖，v2 archive 需安装）")
+    else:
+        try:
+            os_proc = subprocess.run(
+                [openspec_bin, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if os_proc.returncode == 0:
+                os_out = (os_proc.stdout or os_proc.stderr).strip().splitlines()
+                ver_label = os_out[0] if os_out else "ok"
+                lines.append(f"PASS doctor:openspec {openspec_bin} ({ver_label})")
+            else:
+                os_err = (os_proc.stderr or os_proc.stdout).strip().splitlines()
+                detail = os_err[0] if os_err else f"exit {os_proc.returncode}"
+                lines.append(
+                    f"WARN doctor:openspec 检测到 {openspec_bin} 但不可运行: {detail}"
+                    "（v3 osmp fold 不强依赖，v2 archive 需修复或安装）"
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            lines.append(
+                f"WARN doctor:openspec 检测到 {openspec_bin} 但不可运行: {exc}"
+                "（v3 osmp fold 不强依赖，v2 archive 需修复或安装）"
+            )
+
+    out_lines = ["DOCTOR: OK" if rc == 0 else "DOCTOR: FAIL"]
+    if repo_root is not None:
+        out_lines.append(f"REPO_ROOT: {Path(repo_root).resolve()}")
+    out_lines.extend(lines)
+    return rc, lines, "\n".join(out_lines) + "\n"
+
+
 def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
+    if args and args[0] == "doctor":
+        repo = None
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok in ("--repo", "--repo-root"):
+                if idx + 1 >= len(args):
+                    print("usage: osmp.py doctor [--repo DIR]", file=sys.stderr)
+                    return 2
+                repo = args[idx + 1]
+                idx += 2
+            else:
+                print("usage: osmp.py doctor [--repo DIR]", file=sys.stderr)
+                return 2
+        rc, _lines, out = cmd_doctor(repo_root=repo)
+        sys.stdout.write(out)
+        return rc
+
     valid_subcmds = (
-        "probe", "step", "sign", "feedback", "done", "synth", "rule", "fold",
+        "doctor", "probe", "step", "sign", "feedback", "done", "synth", "rule", "fold",
         "compile", "view", "status", "review",
     )
     if len(args) < 2 or args[0] not in valid_subcmds:
         print(
-            "usage: osmp.py <probe|step|sign|feedback|done|synth|rule|fold|compile|view|status|review> <change-dir> "
+            "usage: osmp.py <doctor|probe|step|sign|feedback|done|synth|rule|fold|compile|view|status|review> [change-dir] "
             "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] "
             "[--feedback-json JSON] [--rulings-json JSON | --rulings-file PATH] [--repo DIR] "
             "[--host HOST] [--port PORT] [--no-browser] [--once]"

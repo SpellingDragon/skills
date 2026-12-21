@@ -13,15 +13,19 @@
 """
 import inspect
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -1809,6 +1813,923 @@ print(json.dumps({"executed_cases": cases, "findings": findings}, ensure_ascii=F
         r2_inv = next(c for c in r2_ce["counterexamples"] if c["kind"] == "INVARIANT_DRIFT")
         self.assertEqual(r2_inv["invariant_id"], "rejects_non_positive_amount")
         self.assertTrue(r2_eph.exists())
+
+    def _prepare_s3_vip_change(self, change: str) -> tuple[Path, Path, dict[str, Path], str]:
+        """推进最小合法 v3 变更通过 probe -> sign_v3 -> done_v3 至 S3_BLIND_ADVERSARY_SYNTH。"""
+        plan = _make_v3_plan(change, include_ledger_leaf=False, include_audit_keep=True)
+        cdir, eph_root, dirs = self._write_plan(change, plan)
+        harness = dirs["harness"]
+
+        _write_exec(
+            harness / "probe_slice.py",
+            _make_ast_probe_slice_script('["src.ledger:record_payment"]'),
+        )
+        _write_exec(
+            harness / "probe_trace.py",
+            """import json, os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+vals = [charge(a, tier="standard") for a in (10, 50, 100)]
+ok_fee = all(v["fee"] >= 0 and v["net"] == v["amount"] - v["fee"] for v in vals)
+print(json.dumps({
+    "executed_cases": len(vals),
+    "invariants": [
+        {"id": "std_fee_non_negative", "holds": ok_fee, "file": "src/billing.py", "line": 8, "sample_input": "charge(10..100, 'standard')"}
+    ],
+}))
+""",
+        )
+        _write_exec(
+            harness / "symptom_witness.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+res = charge(100, tier="vip")
+if res["fee"] != 5:
+    print(f"SYMPTOM_RED: expected vip fee=5, got {res['fee']}")
+    sys.exit(1)
+print(f"SYMPTOM_GREEN: vip fee={res['fee']}")
+sys.exit(0)
+""",
+        )
+
+        p_rc, p_lines, _ = ephemeral_engine.cmd_probe(cdir, repo_root=self.repo)
+        self.assertEqual(p_rc, 0, f"probe 应通过: {p_lines}")
+
+        sha = plan_ir.semantic_hash(plan)
+        ack = plan_ir.review_ack_digest(plan)
+        s_rc, s_lines = ephemeral_engine.sign_v3(str(cdir), sha, ack, repo_root=str(self.repo))
+        self.assertEqual(s_rc, 0, f"sign_v3 应通过: {s_lines}")
+
+        (self.repo / "src" / "billing.py").write_text(
+            """import os
+
+
+def _base_fee(amount: int) -> int:
+    return max(0, amount // 10)
+
+
+def charge(amount: int, tier: str = "standard") -> dict:
+    if tier == "vip":
+        fee = amount // 20
+    else:
+        fee = _base_fee(amount)
+    return {"amount": amount, "fee": fee, "net": amount - fee, "tier": tier}
+""",
+            encoding="utf-8",
+        )
+        ready = logical_view.ready_work_orders(plan, proven_set=set())
+        self.assertEqual(len(ready), 1)
+        wo_id = ready[0]["wo_id"]
+        _write_exec(
+            harness / f"wo_{wo_id}_verify.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+assert charge(100, tier="vip")["fee"] == 5
+assert charge(100, tier="standard")["fee"] == 10
+print("wo verify ok")
+""",
+        )
+        d_rc, d_lines, _ = ephemeral_engine.done_v3(cdir, wo_id, repo_root=self.repo)
+        self.assertEqual(d_rc, 0, f"done_v3 应通过: {d_lines}")
+        return cdir, eph_root, dirs, wo_id
+
+    def test_default_offtree_sandbox_and_r47_relative_leak_guard(self):
+        """默认沙箱根脱树落入系统临时目录，S3 暴露 BLIND_WORKTREE_ROOT，R47 阻断相对路径越界。"""
+        saved_eph = os.environ.pop("OSMP_EPHEMERAL_ROOT", None)
+        try:
+            default_root = ephemeral_engine.ephemeral_root_of(self.repo, "x")
+        finally:
+            if saved_eph is not None:
+                os.environ["OSMP_EPHEMERAL_ROOT"] = saved_eph
+
+        sys_tmp = Path(tempfile.gettempdir()).resolve()
+        repo_resolved = self.repo.resolve()
+        self.assertTrue(default_root.is_relative_to(sys_tmp), f"默认沙箱根不在系统临时目录内: {default_root} vs {sys_tmp}")
+        self.assertTrue(default_root.parent.name.startswith("osmp-ephemeral-"), f"默认沙箱父目录命名不符: {default_root}")
+        self.assertFalse(default_root.is_relative_to(repo_resolved), f"默认沙箱根不应位于 repo 内: {default_root}")
+        self.assertNotIn(default_root, {repo_resolved, *repo_resolved.parents})
+
+        self._seed_base_repo(include_app=False, include_legacy_test=False)
+        cdir, _, dirs, _ = self._prepare_s3_vip_change("r47-relative-leak")
+        harness = dirs["harness"]
+
+        st_rc, _, st_out = osmp.cmd_step(str(cdir), repo_root=str(self.repo))
+        self.assertEqual(st_rc, 0)
+        self.assertIn("S3_BLIND_ADVERSARY_SYNTH", st_out)
+        self.assertIn(f"BLIND_WORKTREE_ROOT: {dirs['tree_base']}", st_out)
+
+        leak_cases = (
+            (
+                "dotdot_slash",
+                """import json, sys
+target = "../outside_probe"
+print(json.dumps({"executed_cases": 1, "findings": [], "target": target}))
+""",
+            ),
+            (
+                "pathlib_parents",
+                """import json
+from pathlib import Path
+root = Path(__file__).parents[2]
+print(json.dumps({"executed_cases": 1, "findings": [], "root": str(root)}))
+""",
+            ),
+        )
+        for label, script_body in leak_cases:
+            with self.subTest(case=label):
+                _write_exec(harness / "blind_pbt.py", script_body)
+                sy_rc, sy_lines, _ = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo)
+                self.assertNotEqual(sy_rc, 0, f"{label} 应被 R47 阻断")
+                self.assertIn("[osmp:盲对抗视野泄露]", "\n".join(sy_lines))
+                ce = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+                hb_ids = {hb.get("id") for hb in ce.get("hard_blocks", []) if isinstance(hb, dict)}
+                self.assertIn("HB-BLIND-LEAK-001", hb_ids)
+
+    def test_fold_diff_only_law_wo_verify_regression_and_orchestration_spec_guard(self):
+        """S5 仅追加注释不可满足既有返回类型标注，wo_*_verify 回归拒折不焚毁，顶层 orchestration spec 受保护。"""
+        env, _ = self._seed_base_repo(include_app=False, include_legacy_test=False)
+        top_orch_spec = self.repo / "openspec" / "specs" / "orchestration" / "spec.md"
+        top_orch_spec.parent.mkdir(parents=True, exist_ok=True)
+        canonical_orch_text = "# Canonical Top-Level Orchestration Spec\n"
+        top_orch_spec.write_text(canonical_orch_text, encoding="utf-8")
+        _commit_all(self.repo, env, "seed top-level orchestration spec")
+
+        cdir, eph_root, dirs, wo_id = self._prepare_s3_vip_change("fold-hardening-guard")
+        harness = dirs["harness"]
+        _write_exec(
+            harness / "blind_pbt.py",
+            """import importlib.util, json, os, sys
+cand_dir = sys.argv[sys.argv.index("--cand") + 1]
+spec = importlib.util.spec_from_file_location("cand_b", os.path.join(cand_dir, "src", "billing.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+findings = []
+try:
+    bad_res = mod.charge(-10, tier="vip")
+    findings.append({
+        "file": "src/billing.py",
+        "line": 8,
+        "summary": "charge(-10, tier='vip') 未拒绝非正数金额",
+        "shrunk_sequence": [{"op": "charge", "amount": -10, "tier": "vip"}],
+        "base_output": "expected ValueError on amount <= 0",
+        "cand_output": json.dumps(bad_res, sort_keys=True),
+    })
+except ValueError:
+    pass
+print(json.dumps({"executed_cases": 1, "findings": findings}, ensure_ascii=False))
+""",
+        )
+        _write_exec(harness / "diff_mutator.py", _make_diff_mutator_script("real"))
+
+        sy_rc, sy_lines, _ = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo)
+        self.assertEqual(sy_rc, 0, f"synth 应成功: {sy_lines}")
+        ce_data = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+        ce_pbt = next(c for c in ce_data["counterexamples"] if c["kind"] == "STATE_FAULT_SEQ")
+        rulings = []
+        for ce_item in ce_data["counterexamples"]:
+            if ce_item["id"] == ce_pbt["id"]:
+                rulings.append({
+                    "counterexample_id": ce_item["id"],
+                    "decision": "fold_as_law",
+                    "law_kind": "type_or_visibility",
+                    "law_target": "src/billing.py#charge",
+                })
+            else:
+                rulings.append({
+                    "counterexample_id": ce_item["id"],
+                    "decision": "waive",
+                    "reason": "本测试仅核验 billing#charge 铁律落盘，非目标软反例预期豁免",
+                })
+        r_rc, r_lines, _ = ephemeral_engine.cmd_rule(cdir, rulings, repo_root=self.repo)
+        self.assertEqual(r_rc, 0, f"cmd_rule 应通过: {r_lines}")
+
+        # 1) synth-snapshot 中 charge 已带 `-> dict`；S5 仅追加注释必须被拒
+        billing_path = self.repo / "src" / "billing.py"
+        billing_path.write_text(
+            """import os
+
+
+def _base_fee(amount: int) -> int:
+    return max(0, amount // 10)
+
+
+def charge(amount: int, tier: str = "standard") -> dict:
+    # comment only: must not satisfy diff-only law check via existing -> dict
+    if tier == "vip":
+        fee = amount // 20
+    else:
+        fee = _base_fee(amount)
+    return {"amount": amount, "fee": fee, "net": amount - fee, "tier": tier}
+""",
+            encoding="utf-8",
+        )
+        law_ok_cmt, law_reason_cmt = ephemeral_engine._check_code_law_in_file(
+            self.repo,
+            dirs["tree_base"],
+            "type_or_visibility",
+            "src/billing.py#charge",
+            ce_data["cand_file_hashes"],
+            eph_root=eph_root,
+        )
+        self.assertFalse(law_ok_cmt, "仅追加注释不应通过 diff-only 铁律核验")
+        self.assertTrue(law_reason_cmt)
+        f_cmt_rc, f_cmt_lines, _ = ephemeral_engine.cmd_fold(cdir, repo_root=self.repo)
+        self.assertNotEqual(f_cmt_rc, 0, "仅追加注释时 cmd_fold 必须拒绝")
+        self.assertIn("osmp:铁律未内化落盘", "\n".join(f_cmt_lines))
+        self.assertTrue(eph_root.exists())
+        self.assertTrue(cdir.exists())
+
+        # 2) 新增真实断言/类型守卫行后通过 _check_code_law_in_file
+        billing_path.write_text(
+            """import os
+
+
+def _base_fee(amount: int) -> int:
+    return max(0, amount // 10)
+
+
+def charge(amount: int, tier: str = "standard") -> dict:
+    if not isinstance(amount, int) or amount <= 0:
+        raise ValueError("law: positive int amount")
+    if tier == "vip":
+        fee = amount // 20
+    else:
+        fee = _base_fee(amount)
+    return {"amount": amount, "fee": fee, "net": amount - fee, "tier": tier}
+""",
+            encoding="utf-8",
+        )
+        law_ok_real, law_reason_real = ephemeral_engine._check_code_law_in_file(
+            self.repo,
+            dirs["tree_base"],
+            "type_or_visibility",
+            "src/billing.py#charge",
+            ce_data["cand_file_hashes"],
+            eph_root=eph_root,
+        )
+        self.assertTrue(law_ok_real, f"真实新增类型守卫应通过核验: {law_reason_real}")
+
+        # 3) wo_*_verify 回归失败时 cmd_fold 拒绝且不焚毁目录
+        wo_verify_path = harness / f"wo_{wo_id}_verify.py"
+        orig_wo_verify = wo_verify_path.read_text(encoding="utf-8")
+        _write_exec(wo_verify_path, 'import sys\nprint("WO_REGRESSION_RED")\nsys.exit(1)\n')
+        f_reg_rc, f_reg_lines, _ = ephemeral_engine.cmd_fold(cdir, repo_root=self.repo)
+        self.assertNotEqual(f_reg_rc, 0, "wo_*_verify 回归失败时 cmd_fold 必须拒绝")
+        reg_joined = "\n".join(f_reg_lines)
+        self.assertIn("osmp:铁律未内化落盘", reg_joined)
+        self.assertIn(wo_verify_path.name, reg_joined)
+        self.assertTrue(eph_root.exists(), "回归失败拒折时不得焚毁沙箱")
+        self.assertTrue(cdir.exists(), "回归失败拒折时不得焚毁变更目录")
+
+        # 4) 复原 wo_*_verify 并验证 _merge_change_specs 保护顶层 orchestration/spec.md
+        _write_exec(wo_verify_path, orig_wo_verify)
+        (cdir / "specs" / "orchestration").mkdir(parents=True, exist_ok=True)
+        (cdir / "specs" / "orchestration" / "spec.md").write_text("# Draft Must Not Overwrite\n", encoding="utf-8")
+        (cdir / "specs" / "billing").mkdir(parents=True, exist_ok=True)
+        (cdir / "specs" / "billing" / "spec.md").write_text("# Billing Folded Spec\n", encoding="utf-8")
+        f_ok_rc, f_ok_lines, f_ok_out = ephemeral_engine.cmd_fold(cdir, repo_root=self.repo)
+        self.assertEqual(f_ok_rc, 0, f"复原后 cmd_fold 应通过: {f_ok_lines}")
+        self.assertIn("FOLD_RECEIPT: OK", f_ok_out)
+        self.assertEqual(top_orch_spec.read_text(encoding="utf-8"), canonical_orch_text)
+        billing_spec = self.repo / "openspec" / "specs" / "billing" / "spec.md"
+        self.assertTrue(billing_spec.is_file())
+        self.assertEqual(billing_spec.read_text(encoding="utf-8"), "# Billing Folded Spec\n")
+
+        # 直接调用 _merge_change_specs 亦不得覆盖既有顶层 orchestration/spec.md
+        fake_cdir = self.eph_base / "direct-merge-check"
+        (fake_cdir / "specs" / "orchestration").mkdir(parents=True, exist_ok=True)
+        (fake_cdir / "specs" / "orchestration" / "spec.md").write_text("# Direct Overwrite Attempt\n", encoding="utf-8")
+        ephemeral_engine._merge_change_specs(fake_cdir, self.repo)
+        self.assertEqual(top_orch_spec.read_text(encoding="utf-8"), canonical_orch_text)
+
+    def test_tech_proper_noun_allowlist_and_validate_doctor(self):
+        """生态专名 Node.js/Next.js 免误报，scripts/node.js 仍阻断，validate.sh doctor 通过。"""
+        def _plan_with_goal(goal_text: str) -> dict:
+            plan = _make_v3_plan("tech-noun-allowlist", include_ledger_leaf=False, include_audit_keep=True)
+            plan["design_brief"] = {
+                "background_and_goals": {
+                    "pain_point": "审阅页需要准确区分生态专名与实际源码路径。",
+                    "goal": goal_text,
+                    "scope_boundary": "仅验证高层简报噪音校验规则，不修改运行时主干。",
+                },
+                "conceptual_architecture": {
+                    "overview": "由账务入口委托计费模块完成分级费率计算。",
+                    "components": [
+                        {
+                            "id": "billing",
+                            "name": "计费核心模块",
+                            "responsibility": "按用户等级计算费率与净额",
+                            "change": "modify",
+                        },
+                        {
+                            "id": "ledger",
+                            "name": "账务入口模块",
+                            "responsibility": "委托计费核心并返回结算记录",
+                            "change": "keep",
+                        },
+                    ],
+                    "walkthrough": [
+                        {
+                            "title": "接收结算请求并委托计费",
+                            "explanation": "账务入口将金额与等级转发给计费核心模块。",
+                            "focus_id": "ledger",
+                        },
+                        {
+                            "title": "按等级分派费率计算",
+                            "explanation": "计费核心模块依据分级规则计算费用与净额。",
+                            "focus_id": "billing",
+                        },
+                    ],
+                },
+                "core_algorithms": [
+                    {
+                        "id": "ALG-TIER-FEE",
+                        "title": "分级费率结算计算机制",
+                        "diagram_ref": "SEQ-CHARGE-TIER",
+                        "preconditions": "输入为正整数金额与合法用户等级。",
+                        "core_mechanics": [
+                            "标准等级按默认费率比例扣减费用。",
+                            "会员等级按专属折扣比例计算费用与净额。",
+                        ],
+                        "invariants": "正金额场景恒满足费用非负且净额等于金额减费用。",
+                        "leaves": ["01-billing#01.1"],
+                    }
+                ],
+                "tradeoffs": [
+                    {
+                        "adr_id": "ADR-1",
+                        "topic": "集中维护分级费率逻辑",
+                        "chosen": "在计费权威模块内集中收敛费率分支",
+                        "rejected": "通过全局环境变量隐式传递费率状态",
+                        "impact": "避免污染下游审计消费方，保持边界清晰",
+                    }
+                ],
+            }
+            return plan_ir.normalize_plan(plan)
+
+        ok_rc, ok_lines = plan_ir.validate_plan(
+            _plan_with_goal("基于 Node.js 与 Next.js 构建高层审阅与校验能力")
+        )
+        self.assertEqual(ok_rc, 0, f"生态专名不应被误报为编码噪音: {ok_lines}")
+        self.assertNotIn("plan:高层混入编码噪音", "\n".join(ok_lines))
+
+        bad_rc, bad_lines = plan_ir.validate_plan(
+            _plan_with_goal("修改 scripts/node.js 实现高层审阅与校验能力")
+        )
+        self.assertNotEqual(bad_rc, 0, "源码路径 scripts/node.js 必须被拦截")
+        self.assertIn("[plan:高层混入编码噪音]", "\n".join(bad_lines))
+
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        doc_proc = subprocess.run(
+            ["bash", str(SCRIPTS / "validate.sh"), "doctor"],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(doc_proc.returncode, 0, f"validate.sh doctor 失败:\n{doc_proc.stdout}\n{doc_proc.stderr}")
+        self.assertIn("DOCTOR: OK", doc_proc.stdout)
+
+    def test_programmatic_verify_budget_touch_routing_and_parallel_synth(self):
+        """端到端实测三重效率保障：done_v3 硬预算阻断与计时、touches 优先耗时升序短路、多 worktree 并发 synth 与零残留清理。"""
+        self._seed_base_repo(include_app=False, include_legacy_test=False)
+        change = "perf-triple-guard"
+        plan = _make_v3_plan(change, include_ledger_leaf=False, include_audit_keep=True)
+        cdir, eph_root, dirs = self._write_plan(change, plan)
+        harness = dirs["harness"]
+
+        _write_exec(
+            harness / "probe_slice.py",
+            _make_ast_probe_slice_script('["src.ledger:record_payment"]'),
+        )
+        _write_exec(
+            harness / "probe_trace.py",
+            """import json, os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+vals = [charge(a, tier="standard") for a in (10, 50, 100)]
+ok_fee = all(v["fee"] >= 0 and v["net"] == v["amount"] - v["fee"] for v in vals)
+print(json.dumps({
+    "executed_cases": len(vals),
+    "invariants": [
+        {"id": "std_fee_non_negative", "holds": ok_fee, "file": "src/billing.py", "line": 8, "sample_input": "charge(10..100, 'standard')"}
+    ],
+}))
+""",
+        )
+        _write_exec(
+            harness / "symptom_witness.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+res = charge(100, tier="vip")
+if res["fee"] != 5:
+    print(f"SYMPTOM_RED: expected vip fee=5, got {res['fee']}")
+    sys.exit(1)
+print(f"SYMPTOM_GREEN: vip fee={res['fee']}")
+sys.exit(0)
+""",
+        )
+
+        p_rc, p_lines, _ = ephemeral_engine.cmd_probe(cdir, repo_root=self.repo)
+        self.assertEqual(p_rc, 0, f"probe 应通过: {p_lines}")
+        s_rc, s_lines = ephemeral_engine.sign_v3(
+            str(cdir),
+            plan_ir.semantic_hash(plan),
+            plan_ir.review_ack_digest(plan),
+            repo_root=str(self.repo),
+        )
+        self.assertEqual(s_rc, 0, f"sign_v3 应通过: {s_lines}")
+
+        # 构造 2 个分离的实质 Diff Hunk（_base_fee 与 charge），兼供 ③ 触发真实并发变异击杀
+        (self.repo / "src" / "billing.py").write_text(
+            """import os
+
+
+def _base_fee(amount: int) -> int:
+    return max(1, amount // 10) if amount > 0 else 0
+
+
+def charge(amount: int, tier: str = "standard") -> dict:
+    if tier == "vip":
+        fee = amount // 20
+    else:
+        fee = _base_fee(amount)
+    return {"amount": amount, "fee": fee, "net": amount - fee, "tier": tier}
+""",
+            encoding="utf-8",
+        )
+        ready = logical_view.ready_work_orders(plan, proven_set=set())
+        self.assertEqual(len(ready), 1)
+        wo_id = ready[0]["wo_id"]
+        wo_verify = harness / f"wo_{wo_id}_verify.py"
+        proven_path = cdir / ".osmp" / "proven" / f"{wo_id}.json"
+
+        # ① done_v3 单脚本耗时硬预算阻断与 verify_elapsed_sec 落盘
+        _write_exec(wo_verify, 'import time\ntime.sleep(0.3)\nprint("slow ok")\n')
+        saved_budget = os.environ.get("OSMP_WO_VERIFY_MAX_SEC")
+        try:
+            os.environ["OSMP_WO_VERIFY_MAX_SEC"] = "0.2"
+            slow_rc, slow_lines, _ = ephemeral_engine.done_v3(cdir, wo_id, repo_root=self.repo)
+        finally:
+            if saved_budget is None:
+                os.environ.pop("OSMP_WO_VERIFY_MAX_SEC", None)
+            else:
+                os.environ["OSMP_WO_VERIFY_MAX_SEC"] = saved_budget
+        slow_joined = "\n".join(slow_lines)
+        self.assertNotEqual(slow_rc, 0, f"超预算 wo_*_verify 必须被 done_v3 拒绝: {slow_joined}")
+        self.assertIn("[osmp:探针脚本失格]", slow_joined)
+        self.assertIn("耗时超预算", slow_joined)
+        self.assertFalse(proven_path.exists(), "超预算失败时不得写出 proven 收据")
+
+        _write_exec(
+            wo_verify,
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+assert charge(10, tier="standard")["fee"] == 1
+assert charge(100, tier="standard")["fee"] == 10
+assert charge(100, tier="vip")["fee"] == 5
+print("wo verify ok")
+""",
+        )
+        d_rc, d_lines, _ = ephemeral_engine.done_v3(cdir, wo_id, repo_root=self.repo)
+        self.assertEqual(d_rc, 0, f"恢复快速 wo_*_verify 后 done_v3 应通过: {d_lines}")
+        self.assertTrue(proven_path.is_file())
+        receipt = json.loads(proven_path.read_text(encoding="utf-8"))
+        elapsed_val = receipt.get("verify_elapsed_sec")
+        self.assertIsInstance(elapsed_val, float)
+        self.assertFalse(isinstance(elapsed_val, bool))
+        self.assertTrue(math.isfinite(elapsed_val) and elapsed_val > 0, f"verify_elapsed_sec 必须为正浮点数: {receipt}")
+
+        # ② touches 命中优先 + 耗时升序排列与 matched_scripts 快速判败短路
+        route_dir = self.eph_base / "routing-check"
+        route_dir.mkdir(parents=True, exist_ok=True)
+        marker_sym = route_dir / "sym_ran.marker"
+        marker_unmatched = route_dir / "unmatched_ran.marker"
+        marker_pbt = route_dir / "pbt_ran.marker"
+
+        _write_exec(route_dir / "wo_match_slow_verify.py", 'print("match slow ok")\n')
+        _write_exec(route_dir / "wo_match_fast_verify.py", 'import sys\nprint("MATCHED_FAIL")\nsys.exit(1)\n')
+        _write_exec(
+            route_dir / "wo_other_slow_verify.py",
+            f'from pathlib import Path\nPath({str(marker_unmatched)!r}).write_text("ran")\nprint("other slow ok")\n',
+        )
+        _write_exec(
+            route_dir / "wo_other_fast_verify.py",
+            f'from pathlib import Path\nPath({str(marker_unmatched)!r}).write_text("ran")\nprint("other fast ok")\n',
+        )
+        sym_route = _write_exec(
+            route_dir / "symptom_route.py",
+            f'from pathlib import Path\nPath({str(marker_sym)!r}).write_text("ran")\nprint("sym ok")\n',
+        )
+        pbt_route = _write_exec(
+            route_dir / "pbt_route.py",
+            f'import json\nfrom pathlib import Path\nPath({str(marker_pbt)!r}).write_text("ran")\nprint(json.dumps({{"executed_cases": 1, "findings": []}}))\n',
+        )
+        proven_orders = {
+            "match_slow": {"leaves": [], "touches": ["src/billing.py"], "verify_elapsed_sec": 0.8},
+            "match_fast": {"leaves": [], "touches": ["src/billing.py"], "verify_elapsed_sec": 0.1},
+            "other_slow": {"leaves": [], "touches": ["src/ledger.py"], "verify_elapsed_sec": 0.9},
+            "other_fast": {"leaves": [], "touches": ["src/ledger.py"], "verify_elapsed_sec": 0.05},
+        }
+        verify_entries = ephemeral_engine._collect_proven_verify_entries(route_dir, proven_orders)
+        matched_s, unmatched_s = ephemeral_engine._order_verify_scripts_for_mutant(verify_entries, "src/billing.py")
+        self.assertEqual([p.name for p in matched_s], ["wo_match_fast_verify.py", "wo_match_slow_verify.py"])
+        self.assertEqual([p.name for p in unmatched_s], ["wo_other_fast_verify.py", "wo_other_slow_verify.py"])
+
+        suite_ok, suite_reason = ephemeral_engine._run_mutation_suite_on_scratch(
+            self.repo,
+            dirs["tree_base"],
+            eph_root,
+            route_dir,
+            sym_route,
+            [*matched_s, *unmatched_s],
+            pbt_route,
+            0,
+            timeout=10,
+            matched_scripts=matched_s,
+            unmatched_scripts=unmatched_s,
+        )
+        self.assertFalse(suite_ok, f"matched_scripts 判败时应立即返回 False: {suite_reason}")
+        self.assertIn("wo_match_fast_verify.py", suite_reason)
+        self.assertFalse(marker_sym.exists(), "matched_scripts 判败后不应再执行 symptom_witness")
+        self.assertFalse(marker_unmatched.exists(), "matched_scripts 判败后不应再执行 unmatched_scripts")
+        self.assertFalse(marker_pbt.exists(), "matched_scripts 判败后不应再执行 blind_pbt")
+
+        # ③ 多 tree-scratch 并发工作池（OSMP_SYNTH_WORKERS=2）与零残留清理
+        _write_exec(
+            harness / "blind_pbt.py",
+            """import importlib.util, json, os, sys
+
+def _load(root, name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(root, "src", "billing.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+b_mod = _load(sys.argv[sys.argv.index("--base") + 1], "perf_base_billing")
+c_mod = _load(sys.argv[sys.argv.index("--cand") + 1], "perf_cand_billing")
+findings = []
+cases = 0
+for amt in (10, 50, 100):
+    cases += 1
+    if b_mod.charge(amt, tier="standard") != c_mod.charge(amt, tier="standard"):
+        findings.append({"file": "src/billing.py", "line": 5, "summary": f"drift at {amt}"})
+print(json.dumps({"executed_cases": cases, "findings": findings}, ensure_ascii=False))
+""",
+        )
+        _write_exec(harness / "diff_mutator.py", _make_diff_mutator_script("real"))
+
+        saved_workers = os.environ.get("OSMP_SYNTH_WORKERS")
+        try:
+            os.environ["OSMP_SYNTH_WORKERS"] = "2"
+            sy_rc, sy_lines, _ = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo)
+        finally:
+            if saved_workers is None:
+                os.environ.pop("OSMP_SYNTH_WORKERS", None)
+            else:
+                os.environ["OSMP_SYNTH_WORKERS"] = saved_workers
+
+        self.assertEqual(sy_rc, 0, f"OSMP_SYNTH_WORKERS=2 时 cmd_synth 应成功: {sy_lines}")
+        ce_path = cdir / ".osmp" / "counterexamples.json"
+        self.assertTrue(ce_path.is_file(), "counterexamples.json 必须正常落盘")
+        ce_data = json.loads(ce_path.read_text(encoding="utf-8"))
+        self.assertEqual(ce_data["hard_blocks"], [])
+        cal = ce_data["calibration"]
+        self.assertEqual(cal["synth_workers"], 2)
+        self.assertGreaterEqual(cal["mutants_killed"], 2)
+        self.assertEqual(cal["mutants_survived"], 0)
+        self.assertIsInstance(cal["synth_elapsed_sec"], (int, float))
+        self.assertFalse(isinstance(cal["synth_elapsed_sec"], bool))
+        self.assertTrue(math.isfinite(cal["synth_elapsed_sec"]) and cal["synth_elapsed_sec"] >= 0)
+
+        self.assertFalse((eph_root / "tree-scratch-1").exists(), "tree-scratch-1 必须被 finally 清理无残留")
+        leftover_pbt = sorted(p.name for p in dirs["cache"].glob("pbt-worker-*"))
+        self.assertEqual(leftover_pbt, [], f"pbt-worker-* 必须被 finally 清理无残留: {leftover_pbt}")
+        wt_proc = subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertNotIn("tree-scratch-1", wt_proc.stdout, "git worktree 列表不应残留 tree-scratch-1")
+
+        # ④ sandbox_env 默认注入 OSMP_SKIP_AUTO_VIEW_RENDER=1 且 _try_render_html 短路跳过渲染
+        self.assertTrue((cdir / "plan.json").is_file(), "plan.json 必须存在以验证 _try_render_html 短路")
+        env_without_skip = dict(os.environ)
+        env_without_skip.pop("OSMP_SKIP_AUTO_VIEW_RENDER", None)
+        with mock.patch.dict(os.environ, env_without_skip, clear=True):
+            self.assertEqual(
+                ephemeral_engine.sandbox_env(eph_root).get("OSMP_SKIP_AUTO_VIEW_RENDER"),
+                "1",
+            )
+            with mock.patch.object(logical_view, "render_html") as mock_render_enabled:
+                ephemeral_engine._try_render_html(cdir)
+                mock_render_enabled.assert_called_once_with(str(cdir))
+        with mock.patch.dict(os.environ, {"OSMP_SKIP_AUTO_VIEW_RENDER": "1"}):
+            with mock.patch.object(logical_view, "render_html") as mock_render_skipped:
+                ephemeral_engine._try_render_html(cdir)
+                mock_render_skipped.assert_not_called()
+
+        # ⑤ run_harness_script 超时整组回收：派生后台 sleep 30 孙进程不得残留
+        pid_file = route_dir / "grandchild.pid"
+        if pid_file.exists():
+            pid_file.unlink()
+        timeout_script = _write_exec(
+            route_dir / "wo_timeout_grandchild.py",
+            f"""import subprocess, time
+from pathlib import Path
+child = subprocess.Popen(["sleep", "30"])
+pid_file = Path({str(pid_file)!r})
+tmp_file = pid_file.with_suffix(".tmp")
+tmp_file.write_text(str(child.pid), encoding="utf-8")
+tmp_file.replace(pid_file)
+print(f"spawned {{child.pid}}", flush=True)
+time.sleep(30)
+""",
+        )
+        t_rc, _t_out, t_err = ephemeral_engine.run_harness_script(
+            timeout_script, [], cwd=self.repo, eph_root=eph_root, timeout=1
+        )
+        self.assertEqual(t_rc, 124, f"超时必须返回 124，实际={t_rc}, stderr={t_err}")
+        self.assertTrue(pid_file.is_file(), "超时前后台 sleep 30 子进程 PID 必须已落盘")
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        try:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        finally:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        # ⑥ _build_reverse_file_impact_map + _order_verify_scripts_for_mutant 反向闭包剪枝
+        impact_map = ephemeral_engine._build_reverse_file_impact_map({}, repo=self.repo)
+        impacted_billing = impact_map["src/billing.py"]
+        self.assertIn("src/billing.py", impacted_billing)
+        self.assertIn("src/ledger.py", impacted_billing)
+        self.assertNotIn("src/audit_consumer.py", impacted_billing)
+        prune_dir = route_dir / "prune-check"
+        _write_exec(prune_dir / "wo_direct_verify.py", 'print("direct")\n')
+        _write_exec(prune_dir / "wo_downstream_verify.py", 'print("downstream")\n')
+        _write_exec(prune_dir / "wo_unrelated_code_verify.py", 'print("unrelated")\n')
+        _write_exec(prune_dir / "wo_doc_verify.py", 'print("doc")\n')
+        prune_orders = {
+            "direct": {"leaves": [], "touches": ["src/billing.py"], "verify_elapsed_sec": 0.1},
+            "downstream": {"leaves": [], "touches": ["src/ledger.py"], "verify_elapsed_sec": 0.2},
+            "unrelated_code": {"leaves": [], "touches": ["src/audit_consumer.py"], "verify_elapsed_sec": 0.05},
+            "doc": {"leaves": [], "touches": ["SKILL.md", ".gitignore"], "verify_elapsed_sec": 0.01},
+        }
+        prune_entries = ephemeral_engine._collect_proven_verify_entries(prune_dir, prune_orders)
+        p_matched, p_unmatched = ephemeral_engine._order_verify_scripts_for_mutant(
+            prune_entries, "src/billing.py", impacted_files=impacted_billing
+        )
+        self.assertEqual([p.name for p in p_matched], ["wo_direct_verify.py"])
+        self.assertEqual([p.name for p in p_unmatched], ["wo_downstream_verify.py"])
+        # 即便纯文档/配置路径误入 impacted_files，仍须被 _order_verify_scripts_for_mutant 剪除
+        p_matched_doc, p_unmatched_doc = ephemeral_engine._order_verify_scripts_for_mutant(
+            prune_entries, "src/billing.py", impacted_files=impacted_billing | {"SKILL.md", ".gitignore"}
+        )
+        self.assertEqual([p.name for p in p_matched_doc], ["wo_direct_verify.py"])
+        self.assertEqual([p.name for p in p_unmatched_doc], ["wo_downstream_verify.py"])
+
+    def test_ast_fake_mutant_filter_nonbreaking_blast_and_zero_human_direct_s5(self):
+        """AST 去 docstring/类型注解归一化过滤伪实质 hunk，breaking:false 端口免报波及且仅含工程反例时零打扰直通 S5 并无 rulings 折叠。"""
+        # ① AST 去 docstring 与类型注解归一化哈希
+        norm_base = """\"\"\"模块旧说明。\"\"\"
+
+COUNT: int = 1
+EMPTY_SLOT: int
+
+
+def compute(x: int) -> int:
+    \"\"\"函数旧说明。\"\"\"
+    val: int = x + COUNT
+    return val
+"""
+        norm_meta_changed = """\"\"\"模块新说明（仅改文档）。\"\"\"
+
+COUNT: float = 1
+EMPTY_SLOT: str
+
+
+def compute(x: float) -> object:
+    \"\"\"函数新说明（仅改文档与注解）。\"\"\"
+    val: object = x + COUNT
+    return val
+"""
+        norm_logic_changed = """\"\"\"模块新说明（仅改文档）。\"\"\"
+
+COUNT: float = 1
+EMPTY_SLOT: str
+
+
+def compute(x: float) -> object:
+    \"\"\"函数新说明（仅改文档与注解）。\"\"\"
+    val: object = x + COUNT + 1
+    return val
+"""
+        base_hash = ephemeral_engine._normalized_code_sha256(norm_base.encode("utf-8"), "src/sample.py")
+        meta_hash = ephemeral_engine._normalized_code_sha256(norm_meta_changed.encode("utf-8"), "src/sample.py")
+        logic_hash = ephemeral_engine._normalized_code_sha256(norm_logic_changed.encode("utf-8"), "src/sample.py")
+        self.assertEqual(base_hash, meta_hash, "仅修改 docstring/参数与返回类型注解/AnnAssign 标注时归一化哈希须不变")
+        self.assertNotEqual(base_hash, logic_hash, "修改真实可执行表达式时归一化哈希须改变")
+
+        # git diff --unified=0 逐 hunk AST 回退：仅改 docstring / 类型注解标为 substantive=False，真实逻辑 hunk 仍为 True
+        _env, base_commit = self._seed_base_repo(include_app=False, include_legacy_test=False)
+        billing_path = self.repo / "src" / "billing.py"
+        billing_path.write_text(
+            """import os
+
+
+def _base_fee(amount: int) -> int:
+    \"\"\"计算标准基础手续费。\"\"\"
+    return max(0, amount // 10)
+
+
+def charge(amount: float, tier: str = "standard") -> object:
+    fee = _base_fee(amount)
+    return {"amount": amount, "fee": fee, "net": amount - fee, "tier": tier}
+
+
+def _substantive_check(v):
+    return v + 1
+""",
+            encoding="utf-8",
+        )
+        hunks_by_file, _new_files = ephemeral_engine._parse_unified0_diff(self.repo, base_commit)
+        billing_hunks = hunks_by_file.get("src/billing.py", [])
+        self.assertEqual(len(billing_hunks), 3, f"预期 3 个独立 hunk，实际={billing_hunks}")
+        doc_hunk = next(h for h in billing_hunks if any("计算标准基础手续费" in ln for ln in h["added_lines"]))
+        ann_hunk = next(h for h in billing_hunks if any("-> object:" in ln for ln in h["added_lines"]))
+        real_hunk = next(h for h in billing_hunks if any("_substantive_check" in ln for ln in h["added_lines"]))
+        self.assertFalse(doc_hunk["substantive"], f"仅新增函数 docstring 的 hunk 须为 substantive=False: {doc_hunk}")
+        self.assertFalse(ann_hunk["substantive"], f"仅修改类型注解的 hunk 须为 substantive=False: {ann_hunk}")
+        self.assertTrue(real_hunk["substantive"], f"新增可执行函数的 hunk 须为 substantive=True: {real_hunk}")
+        billing_path.write_text(BILLING_S0, encoding="utf-8")
+
+        # ② breaking: false 公开端口免报 UNDECLARED_BLAST，仅产出 engineering 反例时直通 S5 且无 rulings.json 直接 fold
+        change = "zero-human-direct-s5"
+        plan = _make_v3_plan(change, include_ledger_leaf=False, include_audit_keep=True)
+        billing_mod = next(m for m in plan["architecture"]["modules"] if m["id"] == "billing")
+        charge_port = next(p for p in billing_mod["ports"] if "charge" in p.get("symbols", []))
+        self.assertIs(charge_port.get("breaking"), False)
+        self.assertNotEqual(charge_port.get("op"), "remove")
+
+        cdir, eph_root, dirs = self._write_plan(change, plan)
+        harness = dirs["harness"]
+
+        _write_exec(
+            harness / "probe_slice.py",
+            _make_ast_probe_slice_script('["src.ledger:record_payment"]'),
+        )
+        _write_exec(
+            harness / "probe_trace.py",
+            """import json, os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+vals = [charge(a, tier="standard") for a in (10, 50, 100)]
+ok_fee = all(v["fee"] >= 0 and v["net"] == v["amount"] - v["fee"] for v in vals)
+print(json.dumps({
+    "executed_cases": len(vals),
+    "invariants": [
+        {"id": "std_fee_non_negative", "holds": ok_fee, "file": "src/billing.py", "line": 8, "sample_input": "charge(10..100, 'standard')"}
+    ],
+}))
+""",
+        )
+        _write_exec(
+            harness / "symptom_witness.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+res = charge(100, tier="vip")
+if res["fee"] != 5:
+    print(f"SYMPTOM_RED: expected vip fee=5, got {res['fee']}")
+    sys.exit(1)
+print(f"SYMPTOM_GREEN: vip fee={res['fee']}")
+sys.exit(0)
+""",
+        )
+
+        p_rc, p_lines, _ = ephemeral_engine.cmd_probe(cdir, repo_root=self.repo)
+        self.assertEqual(p_rc, 0, f"probe 应通过: {p_lines}")
+
+        sha = plan_ir.semantic_hash(plan)
+        ack = plan_ir.review_ack_digest(plan)
+        s_rc, s_lines = ephemeral_engine.sign_v3(str(cdir), sha, ack, repo_root=str(self.repo))
+        self.assertEqual(s_rc, 0, f"sign_v3 应通过: {s_lines}")
+
+        billing_path.write_text(
+            """import os
+
+
+def _base_fee(amount: int) -> int:
+    return max(0, amount // 10)
+
+
+def _unused_helper(x: int) -> int:
+    return x + 1
+
+
+def charge(amount: int, tier: str = "standard") -> dict:
+    if tier == "vip":
+        fee = amount // 20
+    else:
+        fee = _base_fee(amount)
+    return {"amount": amount, "fee": fee, "net": amount - fee, "tier": tier}
+""",
+            encoding="utf-8",
+        )
+        ready = logical_view.ready_work_orders(plan, proven_set=set())
+        self.assertEqual(len(ready), 1)
+        wo_id = ready[0]["wo_id"]
+        _write_exec(
+            harness / f"wo_{wo_id}_verify.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+assert charge(100, tier="vip")["fee"] == 5
+assert charge(100, tier="standard")["fee"] == 10
+print("wo verify ok")
+""",
+        )
+        d_rc, d_lines, _ = ephemeral_engine.done_v3(cdir, wo_id, repo_root=self.repo)
+        self.assertEqual(d_rc, 0, f"done_v3 应通过: {d_lines}")
+
+        _write_exec(
+            harness / "blind_pbt.py",
+            """import importlib.util, json, os, sys
+
+def _load(root, name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(root, "src", "billing.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+b_mod = _load(sys.argv[sys.argv.index("--base") + 1], "zh_base_billing")
+c_mod = _load(sys.argv[sys.argv.index("--cand") + 1], "zh_cand_billing")
+findings = []
+if b_mod.charge(100, tier="standard") != c_mod.charge(100, tier="standard"):
+    findings.append({"file": "src/billing.py", "line": 12, "summary": "standard fee drift"})
+print(json.dumps({"executed_cases": 1, "findings": findings}, ensure_ascii=False))
+""",
+        )
+        _write_exec(harness / "diff_mutator.py", _make_diff_mutator_script("real"))
+
+        sy_rc, sy_lines, _ = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo)
+        self.assertEqual(sy_rc, 0, f"cmd_synth 应成功: {sy_lines}")
+        ce_data = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+        self.assertEqual(ce_data["hard_blocks"], [])
+        ces = ce_data["counterexamples"]
+        self.assertTrue(ces, "植入未调用辅助函数后应至少产出 1 条 engineering 反例")
+        self.assertEqual(
+            [c for c in ces if c.get("kind") == "UNDECLARED_BLAST"],
+            [],
+            f"breaking: false 公开端口正常调用不应误报 UNDECLARED_BLAST: {ces}",
+        )
+        self.assertTrue(
+            all(c.get("escalation") == "engineering" for c in ces),
+            f"所有产出的反例均应为 escalation=engineering: {ces}",
+        )
+        self.assertTrue(
+            any(c.get("kind") == "ORPHAN_SYMBOL" for c in ces),
+            f"未调用辅助函数 _unused_helper 应产出 ORPHAN_SYMBOL: {ces}",
+        )
+
+        st_rc, st_lines, step_meta = ephemeral_engine.derive_v3_step_state(cdir, repo_root=self.repo)
+        self.assertEqual(st_rc, 0, f"derive_v3_step_state 应成功: {st_lines}")
+        self.assertEqual(step_meta["state"], "S5_READY_TO_FOLD")
+        self.assertEqual(step_meta["substate"], "READY")
+        self.assertTrue(step_meta["laws_ready"])
+        self.assertGreaterEqual(step_meta["auto_closed_engineering_count"], 1)
+        self.assertEqual(step_meta["auto_closed_engineering_count"], len(ces))
+
+        cmd_rc, cmd_lines, cmd_out = osmp.cmd_step(str(cdir), repo_root=str(self.repo))
+        self.assertEqual(cmd_rc, 0, f"osmp.cmd_step 应成功: {cmd_lines}")
+        self.assertIn("S5_READY_TO_FOLD", cmd_out)
+        self.assertNotIn("S4_COUNTEREXAMPLE_RULING", cmd_out)
+        self.assertIn("LAWS_READY: true", cmd_out)
+
+        self.assertFalse((cdir / ".osmp" / "rulings.json").exists(), "human==0 场景不应创建 rulings.json")
+        fold_rc, fold_lines, fold_out = ephemeral_engine.cmd_fold(cdir, repo_root=self.repo)
+        self.assertEqual(fold_rc, 0, f"无 rulings.json 时 cmd_fold 应直接成功: {fold_lines}")
+        self.assertIn("FOLD_RECEIPT: OK", fold_out)
+        self.assertFalse(eph_root.exists(), "fold 后即焚沙箱必须被物理焚毁")
+        self.assertFalse(cdir.exists(), "fold 后变更目录必须被物理焚毁")
 
 
 if __name__ == "__main__":
