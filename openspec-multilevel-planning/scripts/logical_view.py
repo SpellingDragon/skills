@@ -1142,7 +1142,7 @@ def _load_stage_b(cdir: Path, plan: dict) -> dict:
             if cx.get("candidate_output") is not None
             else (cx.get("cand_output") if cx.get("cand_output") is not None else cx.get("st1_output", cx.get("actual")))
         )
-        escalation = str(cx.get("escalation") or "human").strip().lower() or "human"
+        escalation = _normalize_stage_b_escalation(cx)
         raw_law_kind = str(cx.get("default_law_kind") or "").strip()
         default_law_kind = raw_law_kind if raw_law_kind in _STAGE_B_LAW_KINDS else "entry_assertion"
         counterexamples.append({
@@ -1175,14 +1175,25 @@ def _load_stage_b(cdir: Path, plan: dict) -> dict:
     }
 
 
+def _normalize_stage_b_escalation(cx: dict) -> str:
+    """归一化 Stage-B 反例升级层级：显式值优先；缺省时静态波及/变异/孤岛归入 engineering。"""
+    raw = str(cx.get("escalation") or "").strip().lower()
+    if raw in ("engineering", "agent_repair", "human"):
+        return raw
+    kind = str(cx.get("kind") or "").strip().upper()
+    if kind in ("UNDECLARED_BLAST", "SURVIVING_MUTANT", "ORPHAN_SYMBOL"):
+        return "engineering"
+    return "human"
+
+
 def _split_stage_b_ces(stage_b: dict) -> tuple[list[dict], list[dict]]:
-    """按 escalation 将软反例单源划分为人类决策项与工程自闭环项（缺省视作 human）。"""
+    """按 escalation 将软反例单源划分为显式人类拍板项与代理/工程闭环项。"""
     human_ces: list[dict] = []
     engineering_ces: list[dict] = []
     for ce in stage_b.get("counterexamples") or []:
         if not isinstance(ce, dict):
             continue
-        esc = str(ce.get("escalation") or "human").strip().lower() or "human"
+        esc = _normalize_stage_b_escalation(ce)
         if esc == "human":
             human_ces.append(ce)
         else:

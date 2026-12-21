@@ -2731,6 +2731,167 @@ print(json.dumps({"executed_cases": 1, "findings": findings}, ensure_ascii=False
         self.assertFalse(eph_root.exists(), "fold 后即焚沙箱必须被物理焚毁")
         self.assertFalse(cdir.exists(), "fold 后变更目录必须被物理焚毁")
 
+    def test_breaking_port_blast_auto_closed_forbidden_edge_blocked_and_drift_routes_to_subagent_repair(self):
+        """粗粒度 breaking:true 端口既有调用者波及免审直通 S5、禁边触犯硬阻断且真实回归默认打回子代理修代码而不惊动人类。"""
+        env, _ = self._seed_base_repo(include_app=True, include_legacy_test=False)
+        topo_dir = self.repo / "openspec"
+        topo_dir.mkdir(parents=True, exist_ok=True)
+        (topo_dir / "topology.json").write_text(
+            json.dumps({
+                "modules": [
+                    {"id": "billing", "path_prefix": "src/billing.py"},
+                    {"id": "audit", "path_prefix": "src/audit_consumer.py"},
+                ],
+                "forbidden_edges": [["billing", "audit"]],
+                "laws": [],
+            }),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "openspec/topology.json"], cwd=str(self.repo), env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "seed topology forbidden edge"], cwd=str(self.repo), env=env, check=True)
+
+        # 场景 1：模块端口粗标 breaking: true（如移除了其他私有后门），既有未触碰消费者 src/app.py 调用 charge 编译测试全绿
+        plan = _make_v3_plan("zero-human-exec-detail", include_ledger_leaf=False, include_audit_keep=True)
+        for mod in plan["architecture"]["modules"]:
+            if mod["id"] == "billing":
+                for port in mod["ports"]:
+                    port["breaking"] = True
+        cdir, eph_root, dirs = self._write_plan("zero-human-exec-detail", plan)
+        harness = dirs["harness"]
+
+        _write_exec(harness / "probe_slice.py", _make_ast_probe_slice_script('["src.app:checkout"]'))
+        _write_exec(
+            harness / "probe_trace.py",
+            """import json, os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+vals = [charge(a, tier="standard") for a in (10, 50, 100)]
+ok_fee = all(v["fee"] == v["amount"] // 10 for v in vals)
+print(json.dumps({
+    "executed_cases": len(vals),
+    "invariants": [{"id": "std_fee_formula", "holds": ok_fee, "file": "src/billing.py", "line": 8, "sample_input": "10..100"}],
+}))
+""",
+        )
+        _write_exec(
+            harness / "symptom_witness.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+fee = charge(100, tier="vip")["fee"]
+if fee != 5:
+    print(f"SYMPTOM_RED: vip fee={fee}")
+    sys.exit(1)
+print("SYMPTOM_GREEN")
+sys.exit(0)
+""",
+        )
+        self.assertEqual(ephemeral_engine.cmd_probe(cdir, repo_root=self.repo)[0], 0)
+        self.assertEqual(
+            ephemeral_engine.sign_v3(str(cdir), plan_ir.semantic_hash(plan), plan_ir.review_ack_digest(plan), repo_root=str(self.repo))[0],
+            0,
+        )
+
+        (self.repo / "src" / "billing.py").write_text(
+            """def _base_fee(amount: int) -> int:
+    return max(0, amount // 10)
+
+
+def charge(amount: int, tier: str = "standard") -> dict:
+    fee = (amount // 20) if tier == "vip" else _base_fee(amount)
+    return {"amount": amount, "fee": fee, "net": amount - fee, "tier": tier}
+""",
+            encoding="utf-8",
+        )
+        wo_id = logical_view.ready_work_orders(plan, proven_set=set())[0]["wo_id"]
+        _write_exec(
+            harness / f"wo_{wo_id}_verify.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+assert charge(100, tier="vip")["fee"] == 5
+assert charge(100, tier="standard")["fee"] == 10
+print("wo verify ok")
+""",
+        )
+        d1_rc, d1_lines, _ = ephemeral_engine.done_v3(cdir, wo_id, repo_root=self.repo)
+        self.assertEqual(d1_rc, 0, f"done_v3 失败: {d1_lines}")
+        _write_exec(
+            harness / "blind_pbt.py",
+            """import json
+print(json.dumps({"executed_cases": 1, "findings": []}, ensure_ascii=False))
+""",
+        )
+        _write_exec(harness / "diff_mutator.py", _make_diff_mutator_script("real"))
+
+        sy_rc, sy_lines, _ = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo)
+        self.assertEqual(sy_rc, 0, f"synth 应通过: {sy_lines}")
+        ce_data = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+        blasts = [c for c in ce_data["counterexamples"] if c["kind"] == "UNDECLARED_BLAST"]
+        self.assertTrue(blasts, "粗标 breaking:true 时既有消费者 src/app.py 应记录入静态波及工程台账")
+        self.assertTrue(all(c["escalation"] == "engineering" for c in blasts), f"UNDECLARED_BLAST 必须归为 engineering: {blasts}")
+
+        st_rc, _, st_out = osmp.cmd_step(str(cdir), repo_root=str(self.repo))
+        self.assertEqual(st_rc, 0)
+        self.assertIn("STATE: S5_READY_TO_FOLD", st_out)
+        self.assertIn("SUBSTATE: READY", st_out)
+        self.assertNotIn("HUMAN_RULING_CHECKPOINT", st_out)
+
+        # 场景 2：出现真实契约/不变量回归时默认 escalation=agent_repair，打回 SUBAGENT 自修而非推给人类
+        _write_exec(
+            harness / "blind_pbt.py",
+            """import json
+print(json.dumps({
+    "executed_cases": 1,
+    "findings": [{"file": "src/billing.py", "line": 6, "summary": "vip 边界舍入缺陷"}],
+}, ensure_ascii=False))
+""",
+        )
+        sy2_rc, sy2_lines, _ = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo)
+        self.assertEqual(sy2_rc, 0, sy2_lines)
+        ce2 = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+        pbt_ces = [c for c in ce2["counterexamples"] if c["kind"] == "STATE_FAULT_SEQ"]
+        self.assertEqual(len(pbt_ces), 1)
+        self.assertEqual(pbt_ces[0]["escalation"], "agent_repair")
+
+        st2_rc, _, st2_out = osmp.cmd_step(str(cdir), repo_root=str(self.repo))
+        self.assertEqual(st2_rc, 0)
+        self.assertIn("NEXT_TASK_TYPE: SUBAGENT_COUNTEREXAMPLE_REPAIR", st2_out)
+        self.assertIn("EXECUTOR_ROLE: SUBAGENT", st2_out)
+        self.assertIn("SUBSTATE: AGENT_REPAIR_REQUIRED", st2_out)
+        self.assertNotIn("HUMAN_RULING_CHECKPOINT", st2_out)
+        self.assertNotIn("REVIEW_SERVER_ACTION", st2_out)
+
+        # 场景 3：候选代码新增触犯基线 topology.json 架构 forbidden_edges（billing -> audit）时直接硬阻断打回子代理修代码
+        (cdir / ".osmp" / "proven" / f"{wo_id}.json").unlink(missing_ok=True)
+        (self.repo / "src" / "billing.py").write_text(
+            """from src.audit_consumer import read_audit_mode
+
+
+def _base_fee(amount: int) -> int:
+    return max(0, amount // 10)
+
+
+def charge(amount: int, tier: str = "standard") -> dict:
+    _ = read_audit_mode()
+    fee = (amount // 20) if tier == "vip" else _base_fee(amount)
+    return {"amount": amount, "fee": fee, "net": amount - fee, "tier": tier}
+""",
+            encoding="utf-8",
+        )
+        d3_rc, d3_lines, _ = ephemeral_engine.done_v3(cdir, wo_id, repo_root=self.repo)
+        self.assertEqual(d3_rc, 0, f"场景 3 done_v3 失败: {d3_lines}")
+        sy3_rc, sy3_lines, _ = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo)
+        self.assertNotEqual(sy3_rc, 0, f"触犯架构禁边应硬阻断: {sy3_lines}")
+        ce3 = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+        self.assertTrue(
+            any(hb.get("code") == "CALIBRATION_FAIL:FORBIDDEN_EDGE" for hb in ce3["hard_blocks"]),
+            f"应写入 CALIBRATION_FAIL:FORBIDDEN_EDGE 硬阻断: {ce3['hard_blocks']}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

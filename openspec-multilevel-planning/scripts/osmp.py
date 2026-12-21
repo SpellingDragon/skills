@@ -101,6 +101,11 @@ STEP_TASK_ROUTING = {
         "blind-adversary",
         "主代理仅履行 Ω 职责：按视野隔离包络并发分派 ① blind-adversary 子代理（须以只读 tree-base（BLIND_WORKTREE_ROOT）作为唯一工作根，仅准读 tree-base + plan.json 契约 + probe.json 基线不变量，严禁挂载或读取候选树源码 Tree_cand ✗R47）写 harness/blind_pbt，② diff-mutator 子代理对 git diff 写 harness/diff_mutator，随后运行 osmp synth <change-dir>。",
     ),
+    "SUBAGENT_COUNTEREXAMPLE_REPAIR": (
+        "SUBAGENT",
+        "implement",
+        "严禁将代码级调用链、文件行号或执行期反例推给人类审阅！主代理仅履行 Ω 职责：请定位违规叶工单重开修复代码（osmp done -> osmp synth 直至反例清零）；仅当确需变更原签字高层设计边界（如新增 expected_breaks 或修改 ADR）时，方可回退修订 plan.json 重走规划期高层设计审阅。",
+    ),
     "HUMAN_RULING_CHECKPOINT": (
         "HUMAN_VIA_OMEGA",
         None,
@@ -879,6 +884,23 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
 
     if state == "S4_COUNTEREXAMPLE_RULING":
         _safe_render_html(cdir)
+        if meta.get("next_task_type") == "SUBAGENT_COUNTEREXAMPLE_REPAIR":
+            repair_items = meta.get("counterexamples") or []
+            repair_summary = ", ".join(
+                f"{item.get('id', '?')}:{item.get('kind', '?')}@{item.get('file', '?')}:{item.get('line', 1)}"
+                for item in repair_items[:8]
+            )
+            out_lines = [
+                *header,
+                *common_meta,
+                f"SUBSTATE: {meta.get('substate', 'AGENT_REPAIR_REQUIRED')}",
+                f"COUNTEREXAMPLES_COUNT: {meta.get('counterexamples_count', 0)}",
+                f"REPAIR_ITEMS: {repair_summary or 'none'}",
+                f"NEXT: 重开对应叶工单修复代码后运行 bash {vq} osmp done {cq} --order <WORK_ORDER> 与 bash {vq} osmp synth {cq}",
+            ]
+            if meta.get("rulings_error") and (cdir / ".osmp" / "rulings.json").is_file():
+                out_lines.append(f"RULINGS_STATUS: {meta['rulings_error']}")
+            return rc, v3_lines, "\n".join(out_lines) + "\n"
         out_lines = [
             *header,
             *common_meta,

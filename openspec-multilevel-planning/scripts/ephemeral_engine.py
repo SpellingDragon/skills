@@ -1929,9 +1929,28 @@ def _collect_non_breaking_port_symbols(plan: dict) -> list[tuple[str, set[str]]]
     return result
 
 
+def _ce_escalation(ce: dict) -> str:
+    """返回反例升级层级：'engineering' | 'agent_repair' | 'human'。
+    兼容历史无 escalation 字段的账本：UNDECLARED_BLAST/SURVIVING_MUTANT/ORPHAN_SYMBOL 归入 engineering，其余归入 agent_repair。"""
+    if not isinstance(ce, dict):
+        return "engineering"
+    raw = str(ce.get("escalation") or "").strip().lower()
+    if raw in ("engineering", "agent_repair", "human"):
+        return raw
+    kind = str(ce.get("kind") or "").strip().upper()
+    if kind in ("UNDECLARED_BLAST", "SURVIVING_MUTANT", "ORPHAN_SYMBOL"):
+        return "engineering"
+    return "agent_repair"
+
+
+def _requires_blocking_closure(ce: dict) -> bool:
+    """判断反例是否阻断直通 S5_READY_TO_FOLD（agent_repair 与显式 human 均须闭环；engineering 免审直通）。"""
+    return _ce_escalation(ce) in ("agent_repair", "human")
+
+
 def _requires_human_ruling(ce: dict) -> bool:
-    """判断反例是否需要人工拍板裁决（缺省视为 human 以兼容既有夹具）。"""
-    return isinstance(ce, dict) and str(ce.get("escalation") or "human").strip().lower() == "human"
+    """判断反例是否属于显式人工高层拍板项（仅 escalation == 'human'）。"""
+    return _ce_escalation(ce) == "human"
 
 
 def _derive_symbol_law_target(rel_file: str, line_no: int, cand_syms_by_file: dict) -> str:
@@ -2527,6 +2546,48 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         _write_counterexamples(cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes, hard_blocks, counterexamples, calibration)
         record_attempt(cdir, "synth", False, "; ".join(lines))
         return 1, lines, "\n".join(lines) + "\n"
+
+    topo_file_for_fe = repo / "openspec" / "topology.json"
+    existing_topo_for_fe: dict = {}
+    if topo_file_for_fe.is_file():
+        try:
+            loaded_t = json.loads(topo_file_for_fe.read_text(encoding="utf-8"))
+            if isinstance(loaded_t, dict):
+                existing_topo_for_fe = loaded_t
+        except (OSError, ValueError):
+            existing_topo_for_fe = {}
+    plan_fes = list((plan.get("architecture") or {}).get("forbidden_edges") or [])
+    merged_topo_for_fe = {
+        "modules": list(existing_topo_for_fe.get("modules") or []),
+        "forbidden_edges": [*(existing_topo_for_fe.get("forbidden_edges") or []), *plan_fes],
+    }
+    base_fe_viols = set(_check_topology_graph_violations(merged_topo_for_fe, plan, graphs["base"], []))
+    cand_fe_viols = set(_check_topology_graph_violations(merged_topo_for_fe, plan, cand_graph, []))
+    plan_only_viols = set(
+        _check_topology_graph_violations(
+            {"modules": merged_topo_for_fe["modules"], "forbidden_edges": plan_fes},
+            plan,
+            cand_graph,
+            [],
+        )
+    )
+    new_fe_viols = sorted((cand_fe_viols - base_fe_viols) | plan_only_viols)
+    if new_fe_viols:
+        for fe_v in new_fe_viols:
+            hard_blocks.append({
+                "id": f"HB-TOPO-{len(hard_blocks) + 1:03d}",
+                "code": "CALIBRATION_FAIL:FORBIDDEN_EDGE",
+                "file": "openspec/topology.json",
+                "message": f"候选代码触犯架构禁边: {fe_v}",
+            })
+            slicer_bad += fail(
+                lines,
+                f"osmp:存在未闭合反例 CALIBRATION_FAIL:FORBIDDEN_EDGE — 候选代码触犯架构禁边 {fe_v} (✗R48)",
+                "osmp:存在未闭合反例",
+            )
+        _write_counterexamples(cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes, hard_blocks, counterexamples, calibration)
+        record_attempt(cdir, "synth", False, "; ".join(lines))
+        return 1, lines, "\n".join(lines) + "\n"
     calibration["slicer_ok"] = True
 
     # 确定性集合裁决：changed_syms -> 反向传播(UNDECLARED_BLAST) & 正向未可达(ORPHAN_SYMBOL)
@@ -2643,8 +2704,9 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
             "id": f"CE-BLAST-{len(counterexamples) + 1:03d}",
             "kind": "UNDECLARED_BLAST",
             "severity": "soft",
-            "escalation": "human",
-            "default_waive_reason": "确认该跨模块影响属于受控预期范围，予以放行",
+            "escalation": "engineering",
+            "auto_disposition": "compatible_static_reachability",
+            "default_waive_reason": "未触犯架构禁边且全量探针与构建全绿的静态波及，已自动归入工程附录台账",
             "default_law_kind": "topology_rule",
             "default_law_target": blast_law_target,
             "file": sym["file"],
@@ -2809,11 +2871,16 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
             cand_out = c_item.get("output", c_item.get("value", c_item.get("holds"))) if c_item is not None else "<MISSING>"
             inv_rel_f = _normalize_repo_rel(src_item.get("file", ""), repo)
             inv_line_no = int(src_item.get("line", 1) or 1)
+            inv_esc = (
+                "human"
+                if str(src_item.get("escalation") or b_item.get("escalation") or "").strip().lower() == "human"
+                else "agent_repair"
+            )
             counterexamples.append({
                 "id": f"CE-INV-{len(counterexamples) + 1:03d}",
                 "kind": "INVARIANT_DRIFT",
                 "severity": "soft",
-                "escalation": "human",
+                "escalation": inv_esc,
                 "default_waive_reason": "确认该行为演进符合本轮设计预期，予以放行",
                 "default_law_kind": "entry_assertion",
                 "default_law_target": _derive_symbol_law_target(inv_rel_f, inv_line_no, cand_syms_by_file),
@@ -2880,8 +2947,9 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                 "default_waive_reason": "版本忽略通配规则已实际覆盖目标编译态产物，已自动闭环",
             })
         else:
+            pbt_esc = "human" if str(fnd.get("escalation") or "").strip().lower() == "human" else "agent_repair"
             ce_item.update({
-                "escalation": "human",
+                "escalation": pbt_esc,
                 "default_waive_reason": "确认当前业务边界表现符合本轮设计预期，予以放行",
                 "default_law_kind": "entry_assertion",
                 "default_law_target": _derive_symbol_law_target(rel_f, line_no, cand_syms_by_file),
@@ -3362,7 +3430,7 @@ def apply_rulings(change_dir, rulings_input, repo_root=None) -> tuple[int, list[
 
     ce_list = ce_data.get("counterexamples") or []
     ce_by_id = {str(c["id"]): c for c in ce_list if isinstance(c, dict) and c.get("id")}
-    human_ce_ids = {cid for cid, ce in ce_by_id.items() if _requires_human_ruling(ce)}
+    human_ce_ids = {cid for cid, ce in ce_by_id.items() if _requires_blocking_closure(ce)}
     bad = 0
     seen_ids: set[str] = set()
     normalized_rulings: list[dict] = []
@@ -3847,7 +3915,7 @@ def check_fold_laws_ready(cdir: Path, repo: Path, plan: dict) -> tuple[bool, lis
         return False, [".osmp/counterexamples.json 损坏"]
 
     plan_sha = plan_ir.semantic_hash(plan)
-    human_ces = [c for c in (ce_data.get("counterexamples") or []) if _requires_human_ruling(c)]
+    human_ces = [c for c in (ce_data.get("counterexamples") or []) if _requires_blocking_closure(c)]
     rulings_file = cdir_p / ".osmp" / "rulings.json"
     if not human_ces and not rulings_file.is_file():
         return True, []
@@ -4151,7 +4219,7 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
     human_ce_ids = {
         str(c["id"])
         for c in ce_list
-        if isinstance(c, dict) and c.get("id") and _requires_human_ruling(c)
+        if isinstance(c, dict) and c.get("id") and _requires_blocking_closure(c)
     }
     rulings: list[dict] = []
     if human_ce_ids:
@@ -4630,10 +4698,11 @@ def derive_v3_step_state(change_dir, repo_root=None) -> tuple[int, list[str], di
             "hard_blocks": hard_blocks,
         }
 
-    # 优先级 5：S4_COUNTEREXAMPLE_RULING（仅对需人工拍板的柔性反例拦阻；engineering 项零打扰直通）
+    # 优先级 5：S4_COUNTEREXAMPLE_RULING（engineering 项零打扰直通；agent_repair 项打回子代理修代码；仅显式 human 项停机请人类拍板）
     ce_list = ce_data.get("counterexamples") or []
-    human_ces = [c for c in ce_list if _requires_human_ruling(c)]
-    eng_ces = [c for c in ce_list if isinstance(c, dict) and not _requires_human_ruling(c)]
+    blocking_ces = [c for c in ce_list if _requires_blocking_closure(c)]
+    human_ces = [c for c in blocking_ces if _requires_human_ruling(c)]
+    eng_ces = [c for c in ce_list if isinstance(c, dict) and not _requires_blocking_closure(c)]
     ce_sha = _sha256_file(ce_file)
     rdata, rerr = _load_valid_rulings_for_ce(cdir, plan_sha, ce_file)
     has_reject = isinstance(rdata, dict) and any(
@@ -4641,20 +4710,38 @@ def derive_v3_step_state(change_dir, repo_root=None) -> tuple[int, list[str], di
     )
     rulings_file = cdir / ".osmp" / "rulings.json"
     rulings_valid = False
-    if not human_ces:
+    if not blocking_ces:
         if not rulings_file.is_file():
             rulings_valid = True
         elif isinstance(rdata, dict) and not has_reject:
             rulings_valid = True
     elif isinstance(rdata, dict) and not has_reject:
         by_cid = {str(r.get("counterexample_id")): r for r in (rdata.get("rulings") or [])}
-        human_ce_ids = {str(c["id"]) for c in human_ces if c.get("id")}
+        blocking_ce_ids = {str(c["id"]) for c in blocking_ces if c.get("id")}
         rulings_valid = all(
             cid in by_cid and by_cid[cid].get("decision") in ("waive", "fold_as_law")
-            for cid in human_ce_ids
+            for cid in blocking_ce_ids
         )
 
     if not rulings_valid:
+        if not human_ces:
+            return 0, lines, {
+                **base_meta,
+                "change": plan["change"],
+                "base_commit": base_commit,
+                "semantic_sha256": plan_sha,
+                "cand_tree_sha256": cur_cand_sha,
+                "counterexamples_sha256": ce_sha,
+                "state": "S4_COUNTEREXAMPLE_RULING",
+                "substate": "AGENT_REPAIR_REQUIRED",
+                "next_task_type": "SUBAGENT_COUNTEREXAMPLE_REPAIR",
+                "executor_role": "SUBAGENT",
+                "recommended_subagent": "implement",
+                "counterexamples_count": len(blocking_ces),
+                "counterexamples": blocking_ces,
+                "auto_closed_engineering_count": len(eng_ces),
+                "rulings_error": rerr if rulings_file.is_file() else "",
+            }
         return 0, lines, {
             **base_meta,
             "change": plan["change"],
@@ -4663,6 +4750,7 @@ def derive_v3_step_state(change_dir, repo_root=None) -> tuple[int, list[str], di
             "cand_tree_sha256": cur_cand_sha,
             "counterexamples_sha256": ce_sha,
             "state": "S4_COUNTEREXAMPLE_RULING",
+            "substate": "HUMAN_DECISION_REQUIRED",
             "next_task_type": "HUMAN_RULING_CHECKPOINT",
             "executor_role": "HUMAN_VIA_OMEGA",
             "recommended_subagent": None,
