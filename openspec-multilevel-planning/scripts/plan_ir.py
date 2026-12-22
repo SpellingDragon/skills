@@ -1439,6 +1439,7 @@ def _check_adrs_and_architecture(adrs, arch, lines: list[str]) -> int:
                 for req in ("path_prefix", "role"):
                     if not _is_nonempty_str(mod.get(req)):
                         errs.append(f"{mlabel}.{req} 为空")
+                _check_short_label(mod, "label", mlabel, errs)
                 mop = mod.get("op")
                 if mop not in _VALID_OPS:
                     errs.append(f"{mlabel}.op 非法({mop})")
@@ -1557,6 +1558,21 @@ def _check_flow_steps(steps, label: str, require_nonempty: bool, errs: list[str]
             or not _is_nonempty_str(step.get("action"))
         ):
             errs.append(f"{label}[{idx}] 缺 from/to/action")
+        else:
+            _check_short_label(step, "label", f"{label}[{idx}]", errs)
+
+
+NODE_LABEL_MAX_WIDTH = 8
+
+
+def _check_short_label(obj: dict, key: str, ptr: str, errs: list[str], max_width: int = NODE_LABEL_MAX_WIDTH) -> None:
+    if key not in obj:
+        return
+    val = obj.get(key)
+    if not _is_nonempty_str(val):
+        errs.append(f"{ptr}.{key} 须为非空字符串")
+    elif display_width(val.strip().rstrip("？?")) > max_width:
+        errs.append(f"{ptr}.{key} 显示宽度超过 {max_width} 个中文字宽（英文按半宽计）: {val}")
 
 
 def _check_core_logic(core_logic, lines: list[str]) -> int:
@@ -1601,6 +1617,8 @@ def _check_core_logic(core_logic, lines: list[str]) -> int:
             for key in ("divergence_point", "guard_before", "guard_after", "equivalence"):
                 if not _is_nonempty_str(fork.get(key)):
                     errs.append(f"{qlabel}.fork.{key} 为空")
+            _check_short_label(fork, "divergence_label", f"{qlabel}.fork", errs, NODE_LABEL_MAX_WIDTH - 1)
+            _check_short_label(fork, "merge_label", f"{qlabel}.fork", errs)
             _check_flow_steps(fork.get("branch_before"), f"{qlabel}.fork.branch_before", True, errs)
             _check_flow_steps(fork.get("branch_after"), f"{qlabel}.fork.branch_after", True, errs)
 
@@ -3259,6 +3277,74 @@ def _split_non_bigram_sep(text: str, seps: str) -> list[str]:
     return parts
 
 
+_DISPLAY_WORD_RE = re.compile(r"[A-Za-z0-9_$.{}\-]+|.", re.S)
+_DISPLAY_EDGE_JUNK = " \t=:：,，;；、/|-"
+
+
+def display_width(text: str, ascii_w: float = 0.55) -> float:
+    return sum(ascii_w if ord(ch) < 128 else 1.0 for ch in text)
+
+
+def fit_display_width(text: str, budget: float, ascii_w: float = 0.55, skip_words: bool = True) -> str:
+    """按显示宽度（中文=1）收束，英文标识符整词保留或整词舍弃，绝不劈成半截。"""
+    out: list[str] = []
+    acc = 0.0
+    skipped = False
+    drop_ws = False
+    for tok in _DISPLAY_WORD_RE.findall(text):
+        if drop_ws and tok.isspace():
+            continue
+        drop_ws = False
+        w = display_width(tok, ascii_w)
+        if acc + w <= budget + 1e-9:
+            out.append(tok)
+            acc += w
+            continue
+        if len(tok) > 1 and skip_words and not skipped and out:
+            skipped = True
+            drop_ws = True
+            while out and out[-1].isspace():
+                acc -= display_width(out.pop(), ascii_w)
+            continue
+        tail = 0
+        while tail < len(out) and "\u4e00" <= out[-1 - tail] <= "\u9fff":
+            tail += 1
+        if 0 < tail <= 3 and tail < len(out) and "\u4e00" <= tok[0] <= "\u9fff":
+            del out[-tail:]
+        break
+    res = "".join(out).strip(_DISPLAY_EDGE_JUNK)
+    if res:
+        return res
+    out = []
+    acc = 0.0
+    for ch in text:
+        acc += display_width(ch, ascii_w)
+        if acc > budget + 1e-9:
+            break
+        out.append(ch)
+    head = "".join(out)
+    if len(head) < len(text) and re.match(r"[A-Za-z0-9_]", text[len(head)]):
+        cuts = [m.start() for m in re.finditer(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[_.\-])", head) if m.start() >= 3]
+        if cuts:
+            head = head[: cuts[-1]]
+    return head.strip(_DISPLAY_EDGE_JUNK)
+
+
+def clip_display(text: str, budget: float, ellipsis: str = "…") -> str:
+    if display_width(text) <= budget:
+        return text
+    head = fit_display_width(text, max(1.0, budget - 1), skip_words=False)
+    return (head.rstrip() + ellipsis) if head else text[: max(1, int(budget))] + ellipsis
+
+
+def _node_label(obj, key: str, raw: str, max_chars: int, is_question: bool = False) -> str:
+    authored = obj.get(key) if isinstance(obj, dict) else None
+    if _is_nonempty_str(authored):
+        lbl = authored.strip().rstrip("？?")
+        return (lbl + "?") if is_question else lbl
+    return _compact_node_phrase(raw, max_chars=max_chars, is_question=is_question)
+
+
 def _compact_node_phrase(
     text: str,
     max_chars: int = 8,
@@ -3319,7 +3405,7 @@ def _compact_node_phrase(
             break
         cleaned = nxt
 
-    if len(cleaned) <= eff_max:
+    if display_width(cleaned) <= eff_max:
         res = cleaned.rstrip("的与和及并或、")
         res = res or cleaned[:eff_max]
         return (res + "?") if is_question else res
@@ -3401,8 +3487,12 @@ def _compact_node_phrase(
     for pref in ("源头校验", "规划源头", "单轴同序", "规划", "源头", "网页", "高层", "默认", "自动", "静态", "继续", "直接", "将", "在"):
         if len(cleaned) > eff_max and cleaned.startswith(pref) and len(cleaned) - len(pref) >= 4:
             cleaned = cleaned[len(pref):]
-    if len(cleaned) <= eff_max:
+    if display_width(cleaned) <= eff_max:
         res = cleaned.rstrip("的与和及并或、")
+        return (res + "?") if is_question else res
+
+    if re.search(r"[A-Za-z]{3}", cleaned):
+        res = fit_display_width(cleaned, eff_max).rstrip("的与和及并或、") or cleaned[:eff_max]
         return (res + "?") if is_question else res
 
     cut = eff_max
@@ -3448,8 +3538,10 @@ def _smart_trim_zh(text: str, max_len: int) -> str:
         if p_idx >= 3 and (p_idx <= max_len or close_p not in s[p_idx + 1:]):
             s = s[:p_idx].strip(" \t。；;，,、：:？?")
             break
-    if len(s) <= max_len:
+    if display_width(s) <= max_len:
         return s
+    if re.search(r"[A-Za-z]{3}", s):
+        return clip_display(s, max_len)
 
     min_break = 4 if max_len > 7 else 2
     best_break = -1
@@ -3663,7 +3755,8 @@ def _build_decision_flow_graph_model(
     else:
         entry_raw = pre_src
         entry_ptr = f"{source_ptr}.preconditions"
-    entry_label = _compact_node_phrase(entry_raw, max_chars=8, is_question=False) or "接收变更输入"
+    entry_obj = prefix_list[0] if prefix_act else None
+    entry_label = _node_label(entry_obj, "label", entry_raw, 8) or "接收变更输入"
 
     div_raw = _sanitize_projected_mechanism_text(_clean_text(fork.get("divergence_point")))
     title_clean = _sanitize_projected_mechanism_text(str(alg.get("title") or ""))
@@ -3679,17 +3772,17 @@ def _build_decision_flow_graph_model(
     else:
         gate_base = mechs[0] if mechs else title_clean
         gate_ptr = f"{source_ptr}.core_mechanics[0]"
-    gate_label = _compact_node_phrase(gate_base, max_chars=8, is_question=True)
+    gate_label = _node_label(fork if div_raw else None, "divergence_label", gate_base, 8, is_question=True)
     gate_core = gate_label.rstrip("？?")
 
-    action_sources: list[tuple[str, str, str]] = []
+    action_sources: list[tuple[str, str, str, dict | None]] = []
     if branch_after:
         for idx, b_step in enumerate(branch_after[:2]):
             if isinstance(b_step, dict):
                 act = _sanitize_projected_mechanism_text(_clean_text(b_step.get("action")))
                 if act:
                     note = _sanitize_projected_mechanism_text(_clean_text(b_step.get("note"))) or act
-                    action_sources.append((act, f"{source_ptr}.fork.branch_after[{idx}]", note))
+                    action_sources.append((act, f"{source_ptr}.fork.branch_after[{idx}]", note, b_step))
     if not action_sources and mechs:
         non_fork_mechs = [
             (idx, m_txt)
@@ -3698,15 +3791,15 @@ def _build_decision_flow_graph_model(
         ]
         chosen_mechs = non_fork_mechs[:2] if non_fork_mechs else list(enumerate(mechs[:2]))
         for idx, m_txt in chosen_mechs:
-            action_sources.append((m_txt, f"{source_ptr}.core_mechanics[{idx}]", m_txt))
+            action_sources.append((m_txt, f"{source_ptr}.core_mechanics[{idx}]", m_txt, None))
     if not action_sources:
-        action_sources.append(("执行新路径核心裁决", f"{source_ptr}.core_mechanics[0]", title_clean))
+        action_sources.append(("执行新路径核心裁决", f"{source_ptr}.core_mechanics[0]", title_clean, None))
 
     new_actions: list[dict] = []
-    for idx, (act_txt, act_ptr, act_detail) in enumerate(action_sources[:2]):
+    for idx, (act_txt, act_ptr, act_detail, act_obj) in enumerate(action_sources[:2]):
         new_actions.append({
             "id": f"new_act_{idx + 1}",
-            "label": _compact_node_phrase(act_txt, max_chars=8, is_question=False) or "执行新主路径",
+            "label": _node_label(act_obj, "label", act_txt, 8) or "执行新主路径",
             "detail": _clip_brief_text(act_detail, 90),
             "change": "added",
             "source_ptr": act_ptr,
@@ -3720,10 +3813,11 @@ def _build_decision_flow_graph_model(
         else ""
     )
     goal_src = merge_raw or suffix_raw or inv_raw
+    goal_obj, goal_key = (fork, "merge_label") if merge_raw else ((suffix_list[0], "label") if suffix_raw else (None, "label"))
     goal_ptr = f"{source_ptr}.fork.merge_point" if merge_raw else (f"{source_ptr}.shared_suffix[0]" if suffix_raw else f"{source_ptr}.invariants")
     invariant_goal = {
         "id": "invariant_goal",
-        "label": _compact_node_phrase(goal_src, max_chars=8, is_question=False) or "契约守恒收口",
+        "label": _node_label(goal_obj, goal_key, goal_src, 8) or "契约守恒收口",
         "detail": _clip_brief_text(inv_raw or goal_src, 90),
         "change": "modified",
         "source_ptr": goal_ptr,
@@ -3736,14 +3830,16 @@ def _build_decision_flow_graph_model(
         legacy_act = b_act or guard_before_clean or "阻断违例与双源失步"
         legacy_note = b_note or guard_before_clean or "旧路径失步风险"
         legacy_ptr = f"{source_ptr}.fork.branch_before[0]"
+        legacy_obj = branch_before[0] if b_act else None
     else:
+        legacy_obj = None
         legacy_act = guard_before_clean or "阻断违例与双源失步"
         legacy_note = guard_before_clean or "旧路径失步风险"
         legacy_ptr = f"{source_ptr}.fork.guard_before" if fork.get("guard_before") else source_ptr
 
     blocked_legacy = {
         "id": "blocked_legacy",
-        "label": _compact_node_phrase(legacy_act, max_chars=8, is_question=False) or "阻断旧路径",
+        "label": _node_label(legacy_obj, "label", legacy_act, 8) or "阻断旧路径",
         "sublabel": _compact_node_phrase(legacy_note, max_chars=7, is_question=False) or "旧路径风险",
         "detail": _clip_brief_text(legacy_note, 90),
         "change": "removed",
@@ -4139,7 +4235,7 @@ def _build_arch_subgraph_and_topo_walkthrough(
             role_clean = strip_coding_noise(_clean_text(mod.get("role"))) or mid
             op_val = str(mod.get("op") or "keep")
             op_zh = _OP_LABELS.get(op_val, "调整")
-            short_role = _extract_semantic_title(role_clean, "mechanic")
+            short_role = str(mod.get("label") or "").strip() or _extract_semantic_title(role_clean, "mechanic")
             walk_steps.append({
                 "title": _clip_brief_text(f"{op_zh}{short_role}", 40),
                 "explanation": _clip_brief_text(f"该节点{op_zh}职责：{role_clean}。", 200),
@@ -4175,7 +4271,7 @@ def _build_arch_subgraph_and_topo_walkthrough(
             role_clean = strip_coding_noise(_clean_text(mod.get("role"))) or mid
             op_val = str(mod.get("op") or "keep")
             op_zh = _OP_LABELS.get(op_val, "保留")
-            short_role = _extract_semantic_title(role_clean, "mechanic")
+            short_role = str(mod.get("label") or "").strip() or _extract_semantic_title(role_clean, "mechanic")
             walk_steps.append({
                 "title": _clip_brief_text(f"{op_zh}{short_role}", 40),
                 "explanation": _clip_brief_text(f"该节点{op_zh}职责：{role_clean}。", 200),
@@ -4549,7 +4645,7 @@ def build_executive_brief_projection(plan: dict) -> dict:
         op_val = str(mod.get("op") or "keep")
         components.append({
             "id": mod_id,
-            "name": _compact_node_phrase(role_clean or mod_id, max_chars=8, is_question=False),
+            "name": _node_label(mod, "label", role_clean or mod_id, 8),
             "responsibility": _clip_brief_text(role_clean or f"承担 {mod_id} 核心职责", 140),
             "change": op_val if op_val in _VALID_OPS else "keep",
         })

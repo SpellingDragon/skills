@@ -1317,5 +1317,47 @@ class TestPlanIR(unittest.TestCase):
         )
 
 
+class TestDisplayLabels(unittest.TestCase):
+    def test_fit_never_splits_identifiers(self):
+        self.assertEqual(plan_ir.fit_display_width("北向多 local_mcp_{plane} 回环会话池", 8), "北向多回环会话池")
+        self.assertEqual(plan_ir.fit_display_width("网关 CLI 入口：新增子命令", 8), "网关 CLI 入口")
+        self.assertEqual(plan_ir.fit_display_width("McpPoolManager 派生回环", 12), "McpPoolManager")
+        self.assertEqual(plan_ir.fit_display_width("McpPoolManager", 7), "McpPool")
+        clipped = plan_ir.clip_display("标准参数锁定注入与双切面 SyscallInterceptor 扩展链", 14)
+        self.assertTrue(clipped.endswith("…"))
+        self.assertNotIn("Sysc", clipped)
+
+    def test_authored_label_width_is_validated(self):
+        errs: list[str] = []
+        steps = [
+            {"from": "A", "to": "B", "action": "长描述", "label": "挂载多个 local_mcp"},
+            {"from": "A", "to": "B", "action": "长描述", "label": "挂载多执行面"},
+        ]
+        plan_ir._check_flow_steps(steps, "SEQ-1.shared_prefix", False, errs)
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("SEQ-1.shared_prefix[0].label", errs[0])
+
+    def test_authored_labels_override_compaction(self):
+        seq = {
+            "shared_prefix": [{"from": "C", "to": "M", "action": "经 molten control-mcp 注册执行面模板", "label": "注册执行面"}],
+            "fork": {
+                "divergence_point": "McpPoolManager 派生回环 MCP Server 实例",
+                "divergence_label": "多面开启",
+                "guard_before": "仅挂单一匿名池",
+                "branch_before": [{"from": "P", "to": "R", "action": "挂载单一匿名 local_mcp_{hash}", "label": "单一匿名池"}],
+                "branch_after": [{"from": "P", "to": "R", "action": "挂载多个 local_mcp_{plane}", "label": "挂载多执行面"}],
+            },
+            "shared_suffix": [{"from": "T", "to": "C", "action": "tool_suspend 交回控制客户端", "label": "交回客户端"}],
+        }
+        gm = plan_ir._build_decision_flow_graph_model({"title": "t", "invariants": "x"}, seq, "SEQ-1")
+        labels = {key: gm[key]["label"] for key in ("entry", "decision_gate", "invariant_goal", "blocked_legacy")}
+        labels["new_act_1"] = gm["new_actions"][0]["label"]
+        self.assertEqual(labels.get("entry"), "注册执行面")
+        self.assertEqual(labels.get("decision_gate"), "多面开启?")
+        self.assertEqual(labels.get("new_act_1"), "挂载多执行面")
+        self.assertEqual(labels.get("invariant_goal"), "交回客户端")
+        self.assertEqual(labels.get("blocked_legacy"), "单一匿名池")
+
+
 if __name__ == "__main__":
     unittest.main()

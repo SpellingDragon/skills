@@ -1263,16 +1263,19 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
                 "osmp:沙箱写面越界",
             )
 
+    # 同轮就绪单写面按连通分量互斥，同仓并发时兄弟单未落账的脏文件归其自身交单围栏裁决
+    sibling_touches = [rel for item in ready if item["wo_id"] != order_id for rel in item["touches"]]
     for rel in changed:
         cur_hash = _file_hash_or_absent(repo / rel)
         if prev_hashes.get(rel) == cur_hash:
             continue
-        if not _matches_whitelist(rel, wo["touches"]):
-            bad += fail(
-                lines,
-                f"osmp:沙箱写面越界 文件 {rel} 不属于工单 {order_id} 白名单 {wo['touches']} (✗R17)",
-                "osmp:沙箱写面越界",
-            )
+        if _matches_whitelist(rel, wo["touches"]) or _matches_whitelist(rel, sibling_touches):
+            continue
+        bad += fail(
+            lines,
+            f"osmp:沙箱写面越界 文件 {rel} 不属于工单 {order_id} 或同轮就绪兄弟单白名单 {wo['touches']} (✗R17)",
+            "osmp:沙箱写面越界",
+        )
 
     verify_scripts = _resolve_wo_verify_scripts(dirs["harness"], order_id, wo["leaves"])
     total_verify_elapsed = 0.0

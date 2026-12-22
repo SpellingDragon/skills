@@ -2893,5 +2893,84 @@ def charge(amount: int, tier: str = "standard") -> dict:
         )
 
 
+class TestV3SiblingWriteRelease(_V3E2EBase):
+    def test_ready_siblings_editing_main_tree_concurrently_do_not_deadlock(self):
+        self._seed_base_repo()
+        change = "sibling-release"
+        plan = _make_v3_plan(change, include_ledger_leaf=True, include_audit_keep=True)
+        plan["concurrency"] = {"min_batch_weight": 0.1, "min_parallel_floor": 1}
+        cdir, _, dirs = self._write_plan(change, plan)
+        harness = dirs["harness"]
+        _write_exec(harness / "probe_slice.py", _make_ast_probe_slice_script('["src.ledger:record_payment"]'))
+        _write_exec(
+            harness / "probe_trace.py",
+            """import json, os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+v = charge(100, tier="standard")
+print(json.dumps({"executed_cases": 1, "invariants": [
+    {"id": "std_fee_non_negative", "holds": v["fee"] >= 0, "file": "src/billing.py", "line": 8, "sample_input": "charge(100)"}
+]}))
+""",
+        )
+        _write_exec(
+            harness / "symptom_witness.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.billing import charge
+fee = charge(100, tier="vip")["fee"]
+print(f"vip fee={fee}")
+sys.exit(0 if fee == 5 else 1)
+""",
+        )
+        p_rc, p_lines, _ = ephemeral_engine.cmd_probe(cdir, repo_root=self.repo)
+        self.assertEqual(p_rc, 0, f"probe 应通过: {p_lines}")
+        s_rc, s_lines = ephemeral_engine.sign_v3(
+            str(cdir), plan_ir.semantic_hash(plan), plan_ir.review_ack_digest(plan), repo_root=str(self.repo)
+        )
+        self.assertEqual(s_rc, 0, f"sign_v3 应通过: {s_lines}")
+
+        ready = logical_view.ready_work_orders(plan, proven_set=set())
+        self.assertEqual(len(ready), 2, f"两叶应为同轮就绪兄弟单: {ready}")
+        by_file = {wo["touches"][0]: wo["wo_id"] for wo in ready}
+
+        billing_src = (self.repo / "src" / "billing.py").read_text(encoding="utf-8")
+        (self.repo / "src" / "billing.py").write_text(
+            billing_src.replace("def charge(amount: int, tier: str = \"standard\") -> dict:\n",
+                                "def charge(amount: int, tier: str = \"standard\") -> dict:\n    if tier == \"vip\":\n        return {\"amount\": amount, \"fee\": amount // 20, \"net\": amount - amount // 20, \"tier\": tier}\n"),
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "ledger.py").write_text(
+            LEDGER_S0.replace('"channel": "default"', '"channel": "vip_lane" if tier == "vip" else "default"'),
+            encoding="utf-8",
+        )
+        verify_checks = {
+            "src/billing.py": "from src.billing import charge\nassert charge(100, tier='vip')['fee'] == 5\n",
+            "src/ledger.py": "from src.ledger import record_payment\nassert record_payment(100, tier='vip')['channel'] == 'vip_lane'\n",
+        }
+        for rel, wo_id in by_file.items():
+            _write_exec(
+                harness / f"wo_{wo_id}_verify.py",
+                "import os, sys\nrepo = os.path.realpath(sys.argv[sys.argv.index('--repo') + 1])\nsys.path.insert(0, repo)\n"
+                + verify_checks[rel] + "print('wo verify ok')\n",
+            )
+
+        rogue = self.repo / "src" / "app.py"
+        rogue_orig = rogue.read_text(encoding="utf-8")
+        rogue.write_text(rogue_orig + "\n# rogue\n", encoding="utf-8")
+        r_rc, r_lines, _ = ephemeral_engine.done_v3(cdir, by_file["src/billing.py"], repo_root=self.repo)
+        self.assertNotEqual(r_rc, 0)
+        self.assertTrue(any("src/app.py" in ln and "沙箱写面越界" in ln for ln in r_lines), r_lines)
+        self.assertFalse(any("src/ledger.py" in ln and "沙箱写面越界" in ln for ln in r_lines), r_lines)
+        rogue.write_text(rogue_orig, encoding="utf-8")
+
+        b_rc, b_lines, _ = ephemeral_engine.done_v3(cdir, by_file["src/billing.py"], repo_root=self.repo)
+        self.assertEqual(b_rc, 0, f"兄弟单脏文件应放行: {b_lines}")
+        l_rc, l_lines, _ = ephemeral_engine.done_v3(cdir, by_file["src/ledger.py"], repo_root=self.repo)
+        self.assertEqual(l_rc, 0, f"后交兄弟单应通过: {l_lines}")
+
+
 if __name__ == "__main__":
     unittest.main()

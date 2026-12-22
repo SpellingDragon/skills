@@ -1,6 +1,8 @@
 """文档接线（spec gates [C26], [C36], [C41], [C45] & [C49]）：SKILL / apply / review-checklist / validate.sh 接线契约校验。"""
 from __future__ import annotations
 
+import importlib
+import sys
 import unittest
 from pathlib import Path
 
@@ -9,6 +11,16 @@ SKILL = ROOT / "SKILL.md"
 APPLY = ROOT / "apply-orchestration.md"
 REVIEW = ROOT / "review-checklist.md"
 VALIDATE = ROOT / "scripts" / "validate.sh"
+COMMANDS = ROOT / "references" / "commands.md"
+COMMANDS_LINK = "](references/commands.md)"
+
+# 文档中的行为承诺必须绑定一条在册回归测试，防止文档与引擎漂移。
+DOC_CLAIMS = (
+    (
+        "同轮就绪兄弟单写面放行",
+        "test_v3_ephemeral_e2e.TestV3SiblingWriteRelease.test_ready_siblings_editing_main_tree_concurrently_do_not_deadlock",
+    ),
+)
 WAVE = "validate.sh wave"
 SENTENCE = "apply-orchestration.md §九 缺「回收后先跑 %s，就绪 ≥2 并发派发」一句" % WAVE
 
@@ -235,29 +247,51 @@ def read(path):
     return path.read_text(encoding="utf-8")
 
 
+def read_skill():
+    """SKILL.md 及其必读的命令参考；未链接则只计 SKILL.md，细节不得绕过入口。"""
+    text = read(SKILL)
+    if COMMANDS_LINK in text:
+        text += "\n" + read(COMMANDS)
+    return text
+
+
 def drop_lines(text, needle):
     """删掉含 needle 的行，模拟文档漏写该接线。"""
     return "\n".join(line for line in text.splitlines() if needle not in line)
 
 
 class TestDocsWiring(unittest.TestCase):
+    def test_doc_claims_are_bound_to_existing_tests(self):
+        docs = read_skill() + read(APPLY) + read(REVIEW)
+        for phrase, test_id in DOC_CLAIMS:
+            self.assertIn(phrase, docs, f"承诺已从文档删除，请同步删除 DOC_CLAIMS 条目: {phrase}")
+            mod_name, cls_name, meth = test_id.rsplit(".", 2)
+            if str(Path(__file__).resolve().parent) not in sys.path:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+            mod = importlib.import_module(mod_name)
+            self.assertTrue(hasattr(getattr(mod, cls_name, None), meth), f"文档承诺「{phrase}」缺绑定测试 {test_id}")
+
+    def test_skill_links_command_reference(self):
+        self.assertIn(COMMANDS_LINK, read(SKILL))
+        self.assertTrue(COMMANDS.is_file())
+
     def test_skill_and_apply_wire_wave(self):
-        self.assertEqual([], check_docs(read(SKILL), read(APPLY)))
+        self.assertEqual([], check_docs(read_skill(), read(APPLY)))
 
     def test_skill_wires_osmp_single_button_and_question_cards(self):
         self.assertEqual(
             [],
-            check_osmp_and_question_card_docs(read(SKILL), read(APPLY), read(REVIEW)),
+            check_osmp_and_question_card_docs(read_skill(), read(APPLY), read(REVIEW)),
         )
 
     def test_docs_wiring_rejects_missing_mention(self):
-        missing = check_docs(drop_lines(read(SKILL), WAVE), drop_lines(read(APPLY), WAVE))
+        missing = check_docs(drop_lines(read_skill(), WAVE), drop_lines(read(APPLY), WAVE))
         self.assertIn("SKILL.md ⚙ 列表缺 %s 行" % WAVE, missing)
         self.assertIn("apply-orchestration.md 缺 %s 命令" % WAVE, missing)
         self.assertIn(SENTENCE, missing)
 
         missing_osmp = check_osmp_and_question_card_docs(
-            drop_lines(drop_lines(drop_lines(read(SKILL), OSMP_STEP), "追问卡"), "一般情况下"),
+            drop_lines(drop_lines(drop_lines(read_skill(), OSMP_STEP), "追问卡"), "一般情况下"),
             drop_lines(drop_lines(read(APPLY), OSMP_DONE), "一般情况下"),
             drop_lines(read(REVIEW), LOGICAL_HTML),
         )
@@ -272,7 +306,7 @@ class TestDocsWiring(unittest.TestCase):
         self.assertEqual(
             [],
             check_arch_logic_delta_and_ack_docs(
-                read(SKILL),
+                read_skill(),
                 read(APPLY),
                 read(REVIEW),
                 read(VALIDATE),
@@ -281,7 +315,7 @@ class TestDocsWiring(unittest.TestCase):
 
     def test_docs_wiring_rejects_missing_arch_delta_or_ack_mention(self):
         missing = check_arch_logic_delta_and_ack_docs(
-            drop_lines(drop_lines(drop_lines(drop_lines(read(SKILL), "state_ownership"), "failure_post"), "--ack"), "R43"),
+            drop_lines(drop_lines(drop_lines(drop_lines(read_skill(), "state_ownership"), "failure_post"), "--ack"), "R43"),
             drop_lines(drop_lines(read(APPLY), "--ack"), "strict_edges"),
             drop_lines(drop_lines(read(REVIEW), "同构叠加"), "--ack"),
             drop_lines(drop_lines(read(VALIDATE), "--ack"), "R01-R43"),
@@ -302,7 +336,7 @@ class TestDocsWiring(unittest.TestCase):
         self.assertEqual(
             [],
             check_diagram_review_and_direct_sign_docs(
-                read(SKILL),
+                read_skill(),
                 read(APPLY),
                 read(REVIEW),
                 read(VALIDATE),
@@ -311,7 +345,7 @@ class TestDocsWiring(unittest.TestCase):
 
     def test_docs_wiring_rejects_missing_osmp_review_or_svg_inplace_approval(self):
         missing = check_diagram_review_and_direct_sign_docs(
-            drop_lines(drop_lines(drop_lines(drop_lines(read(SKILL), "osmp review"), "127.0.0.1"), "原位"), "file://"),
+            drop_lines(drop_lines(drop_lines(drop_lines(read_skill(), "osmp review"), "127.0.0.1"), "原位"), "file://"),
             drop_lines(drop_lines(drop_lines(read(APPLY), "osmp review"), "127.0.0.1"), "原位"),
             drop_lines(drop_lines(drop_lines(read(REVIEW), "osmp review"), "127.0.0.1"), "原位"),
             drop_lines(read(VALIDATE), "osmp review"),
@@ -331,7 +365,7 @@ class TestDocsWiring(unittest.TestCase):
         partial_validate = read(VALIDATE).replace("osmp review <change-dir>", "osmp_removed", 1)
         if "osmp <step|sign|done|compile|view|status>" in partial_validate:
             missing_partial = check_diagram_review_and_direct_sign_docs(
-                read(SKILL),
+                read_skill(),
                 read(APPLY),
                 read(REVIEW),
                 partial_validate,
@@ -345,7 +379,7 @@ class TestDocsWiring(unittest.TestCase):
         self.assertEqual(
             [],
             check_archify_evidence_console_docs(
-                read(SKILL),
+                read_skill(),
                 read(APPLY),
                 read(REVIEW),
                 read(VALIDATE),
@@ -354,7 +388,7 @@ class TestDocsWiring(unittest.TestCase):
 
     def test_docs_wiring_rejects_missing_archify_or_feedback_protocol(self):
         missing = check_archify_evidence_console_docs(
-            drop_lines(drop_lines(drop_lines(read(SKILL), "archify"), "osmp feedback"), "VIEW_STALE"),
+            drop_lines(drop_lines(drop_lines(read_skill(), "archify"), "osmp feedback"), "VIEW_STALE"),
             drop_lines(drop_lines(drop_lines(read(APPLY), "archify"), "osmp feedback"), "6-Hash"),
             drop_lines(drop_lines(drop_lines(read(REVIEW), "archify"), "osmp feedback"), "6-Hash"),
             drop_lines(drop_lines(drop_lines(read(VALIDATE), "archify"), "osmp feedback"), "VIEW_STALE"),
@@ -374,7 +408,7 @@ class TestDocsWiring(unittest.TestCase):
 
         partial_validate = read(VALIDATE).replace("osmp feedback", "osmp_fb_removed", 1)
         missing_partial = check_archify_evidence_console_docs(
-            read(SKILL),
+            read_skill(),
             read(APPLY),
             read(REVIEW),
             partial_validate,
@@ -385,7 +419,7 @@ class TestDocsWiring(unittest.TestCase):
         self.assertEqual(
             [],
             check_executive_algorithm_brief_docs(
-                read(SKILL),
+                read_skill(),
                 read(APPLY),
                 read(REVIEW),
             ),
@@ -393,7 +427,7 @@ class TestDocsWiring(unittest.TestCase):
 
     def test_docs_wiring_rejects_missing_executive_algorithm_brief_protocol(self):
         missing = check_executive_algorithm_brief_docs(
-            drop_lines(read(SKILL), "design_brief"),
+            drop_lines(read_skill(), "design_brief"),
             drop_lines(read(APPLY), "osmp-contract-appendix"),
             drop_lines(read(REVIEW), "plan:高层混入编码噪音"),
         )
@@ -402,7 +436,7 @@ class TestDocsWiring(unittest.TestCase):
         self.assertIn("review-checklist.md 缺 plan:高层混入编码噪音", missing)
 
         missing_single = check_executive_algorithm_brief_docs(
-            read(SKILL).replace("plan:高层简报失格", "removed_rule_a"),
+            read_skill().replace("plan:高层简报失格", "removed_rule_a"),
             read(APPLY).replace("plan:核心算法披露缺失", "removed_rule_b"),
             read(REVIEW).replace("核心算法", "removed_core_alg").replace("四幕", "removed_acts"),
         )

@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
 import html
 import json
@@ -1411,9 +1413,7 @@ def _short_msg_label(text: str, max_len: int = 38) -> str:
     clean = " ".join(_sanitize_display_text(text).split())
     if not clean:
         return "call"
-    if len(clean) <= max_len:
-        return clean
-    return clean[: max_len - 3] + "..."
+    return plan_ir.clip_display(clean, max_len, ellipsis="...")
 
 
 def _build_sequence_archify_spec(seq: dict, diag_id: str) -> tuple[dict | None, list[dict]]:
@@ -1757,8 +1757,8 @@ def _clean_brief_plain(text, limit: int | None = None, fallback: str = "") -> st
     cleaned = _strip_main_viewport_noise(cleaned, strip_transitions=True)
     if not cleaned:
         return fallback
-    if limit is not None and len(cleaned) > limit:
-        return cleaned[: max(1, limit - 1)].rstrip() + "…"
+    if limit is not None:
+        return plan_ir.clip_display(cleaned, limit)
     return cleaned
 
 
@@ -1842,7 +1842,8 @@ def _build_compact_arch_spec(
         if op_val not in _OP_ZH_LABELS:
             op_val = "keep"
         label_src = ca_item.get("name") or mod_item.get("role") or raw_id
-        label = plan_ir._compact_node_phrase(label_src, max_chars=8, is_question=False) or "核心模块"
+        authored = str(mod_item.get("label") or "").strip()
+        label = authored or plan_ir._compact_node_phrase(label_src, max_chars=8, is_question=False) or "核心模块"
         detail_src = ca_item.get("responsibility") or mod_item.get("role") or label
         detail = _clean_brief_plain(detail_src, limit=80, fallback=label)
         components.append({
@@ -1939,7 +1940,7 @@ def _short_clause(text, limit: int, fallback: str) -> str:
     cleaned = " ".join(cleaned.split()).strip(" 。；;，,、：:")
     if not cleaned:
         return fallback
-    return cleaned[:limit].rstrip("的与和及于至") or fallback
+    return plan_ir.fit_display_width(cleaned, limit).rstrip("的与和及于至") or fallback
 
 
 def _fit_archify_px(text, max_px: float, fallback: str) -> str:
@@ -1948,15 +1949,8 @@ def _fit_archify_px(text, max_px: float, fallback: str) -> str:
     cleaned = " ".join(cleaned.split()).strip(" 。；;，,、：:")
     if not cleaned:
         cleaned = fallback
-    acc = 0.0
-    out: list[str] = []
-    for ch in cleaned:
-        w = 13.8 if ord(ch) > 127 else 7.6
-        if acc + w > max_px and out:
-            break
-        out.append(ch)
-        acc += w
-    return "".join(out).rstrip("的与和及于至") or fallback
+    fitted = plan_ir.fit_display_width(cleaned, max_px / 13.8, ascii_w=7.6 / 13.8)
+    return fitted.rstrip("的与和及于至") or fallback
 
 
 def _build_algorithm_diagram_spec(
@@ -3322,6 +3316,23 @@ _DOCK_JS = r"""
     if (dlg.showModal) dlg.showModal();
   }
 
+  function loadDeltaFrame() {
+    var frame = document.getElementById("osmp-delta-frame");
+    var src = document.getElementById("osmp-delta-gz");
+    if (!frame || !src || frame.getAttribute("data-loaded")) return;
+    frame.setAttribute("data-loaded", "1");
+    if (typeof DecompressionStream !== "function") {
+      frame.srcdoc = "<p style='font:14px sans-serif;padding:16px'>当前浏览器不支持 DecompressionStream，请直接打开 .osmp/archify/ARCHITECTURE_DELTA.html</p>";
+      return;
+    }
+    var bin = atob(src.textContent.trim());
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text().then(function (html) {
+      frame.srcdoc = html;
+    });
+  }
+
   function handlePrimaryAction() {
     if (state.stale) return;
     if (isStageB()) {
@@ -3488,6 +3499,7 @@ _DOCK_JS = r"""
     if (t.id === "osmp-open-delta") {
       var dd = document.getElementById("osmp-delta-dialog");
       if (dd && dd.showModal) dd.showModal();
+      loadDeltaFrame();
       return;
     }
     if (t.id === "osmp-close-delta") {
@@ -4548,7 +4560,9 @@ def _inject_decision_dock(
         f'<dialog id="osmp-delta-dialog" aria-label="Architecture Delta">'
         f'<header><span>全量拓扑 Architecture Delta（Before / Delta / After）</span>'
         f'<button type="button" id="osmp-close-delta" class="osmp-bar-btn">关闭</button></header>'
-        f'<iframe id="osmp-delta-frame" title="Architecture Delta" srcdoc="{_esc(delta_html)}"></iframe>'
+        f'<iframe id="osmp-delta-frame" title="Architecture Delta"></iframe>'
+        f'<script type="application/octet-stream" id="osmp-delta-gz">'
+        f'{base64.b64encode(gzip.compress(delta_html.encode("utf-8"), 9, mtime=0)).decode("ascii")}</script>'
         f'</dialog>'
     )
     note_dialog = (

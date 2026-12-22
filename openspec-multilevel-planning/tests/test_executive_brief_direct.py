@@ -685,6 +685,8 @@ class TestExecutiveBriefDirect(unittest.TestCase):
         )
         for rel_doc in ("SKILL.md", "apply-orchestration.md", "review-checklist.md"):
             doc_text = (ROOT / rel_doc).read_text(encoding="utf-8")
+            if rel_doc == "SKILL.md" and "](references/commands.md)" in doc_text:
+                doc_text += (ROOT / "references" / "commands.md").read_text(encoding="utf-8")
             for tok in doc_tokens:
                 self.assertIn(tok, doc_text, f"{rel_doc} 未接线 {tok}")
 
