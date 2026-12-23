@@ -879,6 +879,30 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
                 for hb in hard_blocks
             )
             out_lines.append(f"HARD_BLOCKS: {hb_summary}")
+        mutant_count = 200
+        manifest_path = Path(meta["ephemeral_root"]) / "mutants" / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(manifest_data, dict) and isinstance(manifest_data.get("mutants"), list):
+                    mutant_count = max(1, len(manifest_data["mutants"]))
+                elif isinstance(manifest_data, list):
+                    mutant_count = max(1, len(manifest_data))
+            except (OSError, ValueError):
+                pass
+        workers = ephemeral_engine._resolve_synth_workers(mutant_count)
+        verify_elapsed = 0.0
+        for receipt in sorted((cdir / ".osmp" / "proven").glob("*.json")):
+            try:
+                verify_elapsed += float(json.loads(receipt.read_text(encoding="utf-8")).get("verify_elapsed_sec", 0.0))
+            except (OSError, ValueError, TypeError):
+                continue
+        estimated_sec = 60.0 + verify_elapsed + mutant_count * 5.0 / workers
+        timeout_ms = int(min(max(estimated_sec * 2.5, 900.0), 3600.0) * 1000)
+        out_lines.append(
+            f"EXEC_HINT: background=true, timeout_ms={timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS=auto ({workers})"
+        )
+        out_lines.append("EXEC_NOTE: timeout_ms is a caller-side watchdog, not an engine budget; do not override OSMP_SYNTH_WORKERS")
         out_lines.append(f"NEXT: bash {vq} osmp synth {cq}")
         return rc, v3_lines, "\n".join(out_lines) + "\n"
 
@@ -931,6 +955,8 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
             *common_meta,
             f"SUBSTATE: {meta.get('substate', 'READY')}",
             "LAWS_READY: true",
+            "FOLD_BRIEF_REQUIRED: before fold, Ω must present a plain-language change brief for human review (费曼式: 原问题、目标工作方式、改了什么、凭什么可用、剩余风险与边界)",
+            "FOLD_BRIEF_INPUT: plan.json why/adrs/contracts/domains + .osmp/counterexamples.json calibration + verified receipts; do not substitute gate counts for the explanation",
             f"FOLD_CMD: bash {vq} osmp fold {cq}",
         ]
         return rc, v3_lines, "\n".join(out_lines) + "\n"

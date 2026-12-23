@@ -2334,7 +2334,7 @@ def _run_mutation_suite_on_scratch(
                 return False, f"{vscript.name} failed (exit={vrc})"
         rc, out, err = run_harness_script(sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
         if rc != 0 or not ((out or "") + (err or "")).strip():
-            return False, f"symptom_witness failed (exit={rc})"
+            return False, f"symptom_witness failed (exit={rc}): {((out or '') + (err or ''))[-1200:]}"
         for vscript in (unmatched_scripts or []):
             vrc, vout, verr = run_harness_script(vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
             if vrc != 0 or not ((vout or "") + (verr or "")).strip():
@@ -2342,7 +2342,7 @@ def _run_mutation_suite_on_scratch(
     else:
         rc, out, err = run_harness_script(sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
         if rc != 0 or not ((out or "") + (err or "")).strip():
-            return False, f"symptom_witness failed (exit={rc})"
+            return False, f"symptom_witness failed (exit={rc}): {((out or '') + (err or ''))[-1200:]}"
         for vscript in verify_scripts:
             vrc, vout, verr = run_harness_script(vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
             if vrc != 0 or not ((vout or "") + (verr or "")).strip():
@@ -2368,6 +2368,7 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
     repo = _infer_repo_root(cdir, repo_root)
     rel_cdir = _rel_change(cdir, repo)
     lines: list[str] = []
+    print(f"SYNTH_PROGRESS phase=start change_dir={cdir}", flush=True)
 
     try:
         plan = plan_ir.load_plan(str(cdir))
@@ -2798,7 +2799,7 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                 "id": f"HB-SYMPTOM-{len(hard_blocks) + 1:03d}",
                 "code": "CALIBRATION_FAIL:SYMPTOM_WITNESS",
                 "file": sym_script.name,
-                "message": f"双树症状未闭合: base_exit={rc_b}(out={len(comb_b)}), cand_exit={rc_c}(out={len(comb_c)})",
+                "message": f"双树症状未闭合: base_exit={rc_b}(out={len(comb_b)}), cand_exit={rc_c}(out={len(comb_c)}); cand_tail={comb_c[-1500:]}",
             })
             sym_bad += fail(
                 lines,
@@ -3247,6 +3248,7 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
     workers = _resolve_synth_workers(len(sorted_mutants))
     actual_workers = workers
     t_synth0 = time.monotonic()
+    print(f"SYNTH_PROGRESS phase=kill mutants={len(sorted_mutants)} workers={workers}", flush=True)
 
     extra_worktrees: list[Path] = []
     extra_pbt_dirs: list[Path] = []
