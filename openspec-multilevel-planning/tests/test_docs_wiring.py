@@ -20,6 +20,10 @@ DOC_CLAIMS = (
         "同轮就绪兄弟单写面放行",
         "test_v3_ephemeral_e2e.TestV3SiblingWriteRelease.test_ready_siblings_editing_main_tree_concurrently_do_not_deadlock",
     ),
+    (
+        "常驻核心端到端套件受CI守护与受控路径定向放行",
+        "test_v3_core_suite_ci_guard.TestV3CoreSuiteCiGuard.test_e2e_core_suite_ci_wiring_r45_carveout_regression_and_fold_persistence",
+    ),
 )
 WAVE = "validate.sh wave"
 SENTENCE = "apply-orchestration.md §九 缺「回收后先跑 %s，就绪 ≥2 并发派发」一句" % WAVE
@@ -243,6 +247,33 @@ def check_executive_algorithm_brief_docs(
     return missing
 
 
+def check_core_suite_ci_guard_docs(
+    skill_text: str,
+    apply_text: str,
+    review_text: str,
+) -> list[str]:
+    """返回常驻核心端到端套件 CI 守护与变异门禁协议接线缺失项。"""
+    missing: list[str] = []
+    doc_tokens = (
+        "core_suite",
+        "常驻核心端到端套件",
+        "CORE_SUITE_REGRESSION",
+        "min_mutation_kill_rate",
+        "plan:核心套件契约非法",
+        "osmp:核心套件未接CI",
+        "osmp:核心套件回归未清",
+    )
+    for label, text in (
+        ("SKILL.md", skill_text),
+        ("apply-orchestration.md", apply_text),
+        ("review-checklist.md", review_text),
+    ):
+        for token in doc_tokens:
+            if token not in text:
+                missing.append(f"{label} 缺 {token}")
+    return missing
+
+
 def read(path):
     return path.read_text(encoding="utf-8")
 
@@ -444,6 +475,36 @@ class TestDocsWiring(unittest.TestCase):
         self.assertIn("apply-orchestration.md 缺 plan:核心算法披露缺失", missing_single)
         self.assertIn("review-checklist.md 缺 核心算法", missing_single)
         self.assertIn("review-checklist.md 缺 四幕", missing_single)
+
+    def test_skill_wires_core_suite_ci_guard_and_mutant_escalation(self):
+        self.assertEqual(
+            [],
+            check_core_suite_ci_guard_docs(
+                read_skill(),
+                read(APPLY),
+                read(REVIEW),
+            ),
+        )
+
+    def test_docs_wiring_rejects_missing_core_suite_ci_guard_protocol(self):
+        missing = check_core_suite_ci_guard_docs(
+            drop_lines(read_skill(), "core_suite"),
+            drop_lines(read(APPLY), "CORE_SUITE_REGRESSION"),
+            drop_lines(read(REVIEW), "core_suite"),
+        )
+        self.assertIn("SKILL.md 缺 core_suite", missing)
+        self.assertIn("apply-orchestration.md 缺 CORE_SUITE_REGRESSION", missing)
+        self.assertIn("review-checklist.md 缺 core_suite", missing)
+
+        missing_single = check_core_suite_ci_guard_docs(
+            read_skill().replace("plan:核心套件契约非法", "removed_rule_a"),
+            read(APPLY).replace("osmp:核心套件未接CI", "removed_rule_b"),
+            read(REVIEW).replace("osmp:核心套件回归未清", "removed_rule_c").replace("min_mutation_kill_rate", "removed_rate"),
+        )
+        self.assertIn("SKILL.md 缺 plan:核心套件契约非法", missing_single)
+        self.assertIn("apply-orchestration.md 缺 osmp:核心套件未接CI", missing_single)
+        self.assertIn("review-checklist.md 缺 osmp:核心套件回归未清", missing_single)
+        self.assertIn("review-checklist.md 缺 min_mutation_kill_rate", missing_single)
 
 
 if __name__ == "__main__":

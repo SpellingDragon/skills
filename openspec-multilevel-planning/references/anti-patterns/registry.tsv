@@ -73,10 +73,13 @@ R44	enforced	plan:单叶多文件未声明	单叶 touches 捆绑多个文件却�
 R44	enforced	plan:禁止整域粗依赖	叶任务 depends_on 引用整域而非具体 domain#leaf 叶号，制造跨域串行栅栏压扁并发度	将整域粗依赖下沉改写为真实依赖的具体 domain#leaf 叶号列表后重验	连续3轮零命中且对应负例降级回放仍被击杀
 R45	enforced	plan:生产树禁驻留测试	未声明 allow_test_touches: true 的计划在叶 touches 中包含测试路径，把一次性变更测试写入生产树制造永久验证债	从叶 touches 移除一次性测试路径并改用 Sandbox_ephemeral/harness/ 瞬时验证，仅测试框架仓显式开启 allow_test_touches	连续3轮零命中且对应负例降级回放仍被击杀
 R45	enforced	osmp:候选树驻留测试	实施期在未授权 allow_test_touches 的候选树 Tree_cand 中新增或改动测试文件，遗留 O(t) 一次性验证债	从 Tree_cand 移除一次性测试文件并迁移至 Sandbox_ephemeral/harness/，仅将永久不变量内化至生产代码	连续3轮零命中且对应负例降级回放仍被击杀
+R45	enforced	plan:核心套件契约非法	core_suite 缺少真实可执行 runner_command/受控 case_paths/ci_manifests 或仓库存在非空 golden/ 核心场景目录却未纳入 core_suite CI 守护，导致核心场景沦为无运行器看管的静态资产	在 plan.json（及折叠后 openspec/topology.json）补全合法的 core_suite 三元组并将 CI 清单接入端到端核心用例执行命令，或为非测试展示目录显式声明豁免理由	连续3轮零命中且对应负例降级回放仍被击杀
 R46	enforced	osmp:探针脚本失格	瞬时验证探针脚本结构非法或 probe_trace/blind_pbt 实际 executed_cases 为 0，以空跑零退出码制造假绿	修复探针脚本并确保 probe_trace 与 blind_pbt 真实执行用例数大于 0 后重跑校准	连续3轮零命中且对应负例降级回放仍被击杀
 R46	enforced	osmp:切片探针漏扫	probe_slice 漏报 Tree_cand 相对 tree-base 真实修改的源码文件，触发 CALIBRATION_FAIL:SLICER_INCOMPLETE	补齐 probe_slice 切片覆盖范围，确保全部 diff 变更源码文件均纳入切片与验证追踪后重跑	连续3轮零命中且对应负例降级回放仍被击杀
 R46	enforced	osmp:双树症状未闭合	symptom_witness 在未修复的 tree-base 基线树上直接通过或未在候选树闭合，触发 CALIBRATION_FAIL:SYMPTOM_WITNESS	修正 symptom_witness 使其在 tree-base 基线树实测必红、在 Tree_cand 候选树实测必绿后重跑双树校准	连续3轮零命中且对应负例降级回放仍被击杀
 R46	enforced	osmp:变异探针失格	diff_mutator 产出空补丁或纯注释改动导致去注释源码 SHA-256 不变，触发 CALIBRATION_FAIL:MUTATOR_FAKE	改写 diff_mutator 生成改变非注释生产逻辑且改变去注释 SHA-256 的真实变异补丁后重跑校准	连续3轮零命中且对应负例降级回放仍被击杀
+R46	enforced	osmp:核心套件未接CI	仓库声明的 ci_manifests 不存在或有效非注释步骤未调用 core_suite 执行锚点，导致端到端核心套件脱离持续集成真实守护	在声明的 CI 工作流文件中补齐执行 core_suite.runner_command（或匹配 ci_match_tokens）的真实测试步骤后重跑校准与折叠	连续3轮零命中且对应负例降级回放仍被击杀
+R46	enforced	osmp:核心套件回归未清	折叠归档前复跑常驻核心端到端套件返回非零退出码或超时，候选树破坏了受 CI 守护的核心业务场景	定位并修复候选树导致的端到端核心用例回归，复跑 osmp synth 与 osmp fold 确认核心套件全绿后再折叠	连续3轮零命中且对应负例降级回放仍被击杀
 R47	enforced	osmp:盲对抗视野泄露	blind-adversary 越权读取 Tree_cand 源码路径或 .osmp/ 产物，破坏基于 tree-base 与契约的盲对抗独立性	重派隔离视野的 blind-adversary，仅基于 tree-base 与 plan.json 契约重写 PBT 性质并清除一切越权引用	连续3轮零命中且对应负例降级回放仍被击杀
 R47	enforced	osmp:基线树被篡改	只读参照系 tree-base 在沙箱执行期间被写入、增删或篡改，摧毁双树症状对照与切片基准可信度	立即中止本轮校准并从只读基准重建干净 tree-base 快照，严禁任何子代理写入 tree-base	连续3轮零命中且对应负例降级回放仍被击杀
 R48	enforced	osmp:反例裁决非法	企图豁免硬校准阻断、提交无非空理由的 waive 或缺少合法 carrier/target 的 fold_as_law 裁决	禁止豁免校准硬阻断；为每条 Stage-B waive 补齐非空理由，为 fold_as_law 补全有效载体与生产落盘目标	连续3轮零命中且对应负例降级回放仍被击杀

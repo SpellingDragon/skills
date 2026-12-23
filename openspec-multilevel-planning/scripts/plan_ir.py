@@ -478,6 +478,31 @@ def normalize_plan(raw: dict) -> dict:
                         if leaf["anchors"].get("consumer") is None:
                             leaf["anchors"]["consumer"] = ""
 
+    if "core_suite" in plan and isinstance(plan.get("core_suite"), dict):
+        cs = plan["core_suite"]
+        raw_op = cs.get("op")
+        if raw_op is None or (isinstance(raw_op, str) and not raw_op.strip()):
+            cs["op"] = "add"
+        elif isinstance(raw_op, str):
+            cs["op"] = raw_op.strip()
+        if "runner_command" not in cs or cs.get("runner_command") is None:
+            cs["runner_command"] = ""
+        elif isinstance(cs.get("runner_command"), str):
+            cs["runner_command"] = cs["runner_command"].strip()
+        for list_key in ("case_paths", "ci_manifests", "ci_match_tokens", "leaves"):
+            if list_key not in cs or cs.get(list_key) is None:
+                cs[list_key] = []
+        if "waive_orphan_golden_reason" not in cs or cs.get("waive_orphan_golden_reason") is None:
+            cs["waive_orphan_golden_reason"] = ""
+        elif isinstance(cs.get("waive_orphan_golden_reason"), str):
+            cs["waive_orphan_golden_reason"] = cs["waive_orphan_golden_reason"].strip()
+        if "min_mutation_kill_rate" not in cs:
+            cs["min_mutation_kill_rate"] = None
+        else:
+            raw_rate = cs.get("min_mutation_kill_rate")
+            if not isinstance(raw_rate, bool) and isinstance(raw_rate, (int, float)):
+                cs["min_mutation_kill_rate"] = float(raw_rate)
+
     return plan
 
 
@@ -584,6 +609,8 @@ def semantic_hash(plan: dict) -> str:
         locked["allow_test_touches"] = bool(norm.get("allow_test_touches", False))
     if isinstance(norm.get("design_brief"), dict):
         locked["design_brief"] = norm["design_brief"]
+    if isinstance(norm.get("core_suite"), dict):
+        locked["core_suite"] = norm["core_suite"]
     encoded = json.dumps(locked, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -1745,6 +1772,10 @@ def _check_delta_leaf_mapping(plan: dict, all_leaf_ids: set[str], lines: list[st
                 tid = tr.get("id") or str(t_idx)
                 check_leaves(f"transition:{smid}.{tid}", tr, tr.get("op") != "keep")
 
+    cs = plan.get("core_suite")
+    if isinstance(cs, dict) and cs.get("op", "add") != "keep":
+        check_leaves("core_suite", cs, True)
+
     if missing:
         return fail(lines, f"plan:增量缺叶映射: {'; '.join(missing)} (✗R43)", "plan:增量缺叶映射")
     return 0
@@ -1822,6 +1853,7 @@ def _check_domains_and_leaves(
     is_v3: bool = False,
     root: Path | None = None,
     allow_test_touches: bool = False,
+    effective_core_suite: dict | None = None,
 ) -> tuple[int, set[str], set[str]]:
     bad = 0
     all_domain_ids: set[str] = set()
@@ -1927,7 +1959,11 @@ def _check_domains_and_leaves(
                             f"plan:叶 {full_id} touches 禁止目录前缀 {t}，须按具体单文件分叶 (✗R44)",
                             "plan:写面禁止目录前缀",
                         )
-                    if not allow_test_touches and _is_test_touch_path(t):
+                    if (
+                        not allow_test_touches
+                        and _is_test_touch_path(t)
+                        and not is_core_suite_case_path(t, effective_core_suite)
+                    ):
                         bad += fail(
                             lines,
                             f"plan:叶 {full_id} touches 含测试文件 {t}，v3 即焚验证须置于仓外 Sandbox_ephemeral/harness/ (✗R45)",
@@ -2342,6 +2378,349 @@ def _check_design_brief(
     return bad
 
 
+def _norm_str_list(raw) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
+def _norm_core_suite_paths(raw) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        norm = _norm_rel_path(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _parse_kill_rate(val) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+        return None
+    return fval
+
+
+def _is_safe_core_suite_rel_path(val) -> bool:
+    if not _is_nonempty_str(val):
+        return False
+    raw = val.strip().replace("\\", "/")
+    if raw.startswith("/") or PurePosixPath(raw).is_absolute():
+        return False
+    norm = _norm_rel_path(raw)
+    if not norm or norm == ".":
+        return False
+    parts = PurePosixPath(norm).parts
+    if ".." in parts or ":" in parts[0]:
+        return False
+    return True
+
+
+def _is_noop_core_suite_command(cmd: str) -> bool:
+    stripped = cmd.strip()
+    if not stripped or stripped in ("true", ":", "echo"):
+        return True
+    if stripped.startswith("echo ") and "&&" not in stripped and ";" not in stripped:
+        return True
+    return False
+
+
+def _load_base_core_suite(repo_root) -> dict | None:
+    if repo_root is None:
+        return None
+    topo_path = Path(repo_root) / "openspec" / "topology.json"
+    if not topo_path.is_file():
+        return None
+    try:
+        topo = json.loads(topo_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(topo, dict):
+        return None
+    base_cs = topo.get("core_suite")
+    return base_cs if isinstance(base_cs, dict) else None
+
+
+def resolve_effective_core_suite(plan: dict, repo_root=None) -> dict | None:
+    """结合 plan.core_suite 与可选 openspec/topology.json 基线推导有效常驻核心套件。"""
+    base_cs = _load_base_core_suite(repo_root)
+    cs = plan.get("core_suite") if isinstance(plan, dict) else None
+    if cs is not None and not isinstance(cs, dict):
+        return None
+
+    if isinstance(cs, dict):
+        raw_op = cs.get("op")
+        op = str(raw_op).strip() if _is_nonempty_str(raw_op) else ("modify" if base_cs else "add")
+        if op == "remove":
+            return None
+        inherit_base = op == "keep" and base_cs is not None
+        runner_cmd = str(cs.get("runner_command") or "").strip() if isinstance(cs.get("runner_command"), str) else ""
+        if not runner_cmd and inherit_base and isinstance(base_cs.get("runner_command"), str):
+            runner_cmd = base_cs["runner_command"].strip()
+        case_paths = _norm_core_suite_paths(cs.get("case_paths"))
+        if not case_paths and inherit_base:
+            case_paths = _norm_core_suite_paths(base_cs.get("case_paths"))
+        ci_manifests = _norm_core_suite_paths(cs.get("ci_manifests"))
+        if not ci_manifests and inherit_base:
+            ci_manifests = _norm_core_suite_paths(base_cs.get("ci_manifests"))
+        ci_match_tokens = _norm_str_list(cs.get("ci_match_tokens"))
+        if not ci_match_tokens and inherit_base:
+            ci_match_tokens = _norm_str_list(base_cs.get("ci_match_tokens"))
+        rate = _parse_kill_rate(cs.get("min_mutation_kill_rate"))
+        if rate is None and base_cs is not None:
+            rate = _parse_kill_rate(base_cs.get("min_mutation_kill_rate"))
+        waive_reason = (
+            cs.get("waive_orphan_golden_reason").strip()
+            if isinstance(cs.get("waive_orphan_golden_reason"), str)
+            else ""
+        )
+        return {
+            "op": op,
+            "runner_command": runner_cmd,
+            "case_paths": case_paths,
+            "ci_manifests": ci_manifests,
+            "ci_match_tokens": ci_match_tokens,
+            "min_mutation_kill_rate": rate,
+            "leaves": _norm_str_list(cs.get("leaves")),
+            "waive_orphan_golden_reason": waive_reason,
+        }
+
+    if base_cs is not None:
+        base_runner = base_cs.get("runner_command").strip() if isinstance(base_cs.get("runner_command"), str) else ""
+        if base_runner:
+            waive_reason = (
+                base_cs.get("waive_orphan_golden_reason").strip()
+                if isinstance(base_cs.get("waive_orphan_golden_reason"), str)
+                else ""
+            )
+            return {
+                "op": "keep",
+                "runner_command": base_runner,
+                "case_paths": _norm_core_suite_paths(base_cs.get("case_paths")),
+                "ci_manifests": _norm_core_suite_paths(base_cs.get("ci_manifests")),
+                "ci_match_tokens": _norm_str_list(base_cs.get("ci_match_tokens")),
+                "min_mutation_kill_rate": _parse_kill_rate(base_cs.get("min_mutation_kill_rate")),
+                "leaves": _norm_str_list(base_cs.get("leaves")),
+                "waive_orphan_golden_reason": waive_reason,
+            }
+    return None
+
+
+def is_core_suite_case_path(rel_path: str, core_suite: dict | None) -> bool:
+    """判断相对路径是否命中 core_suite.case_paths 受控目录前缀或精确文件。"""
+    if not isinstance(core_suite, dict) or core_suite.get("op") == "remove":
+        return False
+    if not _is_safe_core_suite_rel_path(rel_path):
+        return False
+    norm_rel = _norm_rel_path(rel_path)
+    raw_paths = core_suite.get("case_paths")
+    if not isinstance(raw_paths, list):
+        return False
+    for cp in raw_paths:
+        if not _is_safe_core_suite_rel_path(cp):
+            continue
+        norm_cp = _norm_rel_path(cp)
+        if norm_rel == norm_cp or norm_rel.startswith(norm_cp + "/"):
+            return True
+    return False
+
+
+def verify_core_suite_ci_wiring(core_suite: dict | None, repo_root) -> tuple[bool, str]:
+    """核验仓库（或父 Git 仓顶层）声明的 CI 清单是否真实调用核心套件执行锚点。"""
+    if not isinstance(core_suite, dict) or core_suite.get("op") == "remove":
+        return True, ""
+    runner_cmd = str(core_suite.get("runner_command") or "").strip()
+    ci_manifests = _norm_str_list(core_suite.get("ci_manifests"))
+    match_tokens = _norm_str_list(core_suite.get("ci_match_tokens"))
+    if not runner_cmd or not ci_manifests:
+        return False, "core_suite 缺少非空 runner_command 或 ci_manifests"
+    if repo_root is None:
+        return False, "缺少仓库根目录，无法核验 CI 清单"
+
+    root_path = Path(repo_root).resolve()
+    git_top_loaded = False
+    git_top: Path | None = None
+    effective_texts: list[str] = []
+
+    for manifest_rel in ci_manifests:
+        if not _is_safe_core_suite_rel_path(manifest_rel):
+            return False, f"CI 清单路径非法或越界: {manifest_rel}"
+        norm_manifest = _norm_rel_path(manifest_rel)
+        found_file: Path | None = None
+        cand = (root_path / norm_manifest).resolve()
+        try:
+            cand.relative_to(root_path)
+            if cand.is_file():
+                found_file = cand
+        except ValueError:
+            pass
+        if found_file is None:
+            if not git_top_loaded:
+                git_top_loaded = True
+                ok_top, out_top = _git_output(root_path, ["rev-parse", "--show-toplevel"])
+                if ok_top and out_top.strip():
+                    git_top = Path(out_top.strip()).resolve()
+            if git_top is not None:
+                top_cand = (git_top / norm_manifest).resolve()
+                try:
+                    top_cand.relative_to(git_top)
+                    if top_cand.is_file():
+                        found_file = top_cand
+                except ValueError:
+                    pass
+        if found_file is None:
+            return False, f"CI 清单文件不存在: {norm_manifest}"
+        try:
+            raw_text = found_file.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return False, f"CI 清单文件不可读: {norm_manifest} ({exc})"
+        effective_lines = [
+            line for line in raw_text.splitlines()
+            if not line.lstrip().startswith("#")
+        ]
+        effective_texts.append("\n".join(effective_lines))
+
+    expected_tokens = match_tokens if match_tokens else [runner_cmd]
+    missing_tokens = [
+        tok for tok in expected_tokens
+        if not any(tok in txt for txt in effective_texts)
+    ]
+    if missing_tokens:
+        return False, f"CI 清单 ({', '.join(ci_manifests)}) 未包含核心套件执行锚点 {expected_tokens}"
+    return True, ""
+
+
+def _check_core_suite_contract(plan: dict, lines: list[str]) -> int:
+    if "core_suite" not in plan or plan.get("core_suite") is None:
+        return 0
+    cs = plan.get("core_suite")
+    if not isinstance(cs, dict):
+        return fail(lines, "plan:core_suite 必须为对象", "plan:核心套件契约非法")
+
+    bad = 0
+    op = cs.get("op")
+    if op not in _VALID_OPS:
+        bad += fail(
+            lines,
+            f"plan:core_suite.op={op!r} 非法，须属于 {sorted(_VALID_OPS)}",
+            "plan:核心套件契约非法",
+        )
+    if op in ("add", "modify"):
+        runner_cmd = cs.get("runner_command")
+        if not _is_nonempty_str(runner_cmd) or _is_noop_core_suite_command(runner_cmd):
+            bad += fail(
+                lines,
+                f"plan:core_suite.runner_command={runner_cmd!r} 为空或空转假命令",
+                "plan:核心套件契约非法",
+            )
+        case_paths = cs.get("case_paths")
+        if not isinstance(case_paths, list) or len(case_paths) == 0:
+            bad += fail(lines, "plan:core_suite.case_paths 必须为非空相对路径列表", "plan:核心套件契约非法")
+        elif any(not _is_safe_core_suite_rel_path(p) for p in case_paths):
+            bad += fail(lines, "plan:core_suite.case_paths 含非法或越界路径", "plan:核心套件契约非法")
+        ci_manifests = cs.get("ci_manifests")
+        if not isinstance(ci_manifests, list) or len(ci_manifests) == 0:
+            bad += fail(lines, "plan:core_suite.ci_manifests 必须为非空相对路径列表", "plan:核心套件契约非法")
+        elif any(not _is_safe_core_suite_rel_path(p) for p in ci_manifests):
+            bad += fail(lines, "plan:core_suite.ci_manifests 含非法或越界路径", "plan:核心套件契约非法")
+        if "ci_match_tokens" in cs and cs.get("ci_match_tokens") is not None:
+            tokens = cs.get("ci_match_tokens")
+            if not isinstance(tokens, list) or any(not _is_nonempty_str(t) for t in tokens):
+                bad += fail(lines, "plan:core_suite.ci_match_tokens 须为非空字符串列表", "plan:核心套件契约非法")
+
+    if "min_mutation_kill_rate" in cs and cs.get("min_mutation_kill_rate") is not None:
+        if _parse_kill_rate(cs.get("min_mutation_kill_rate")) is None:
+            bad += fail(
+                lines,
+                f"plan:core_suite.min_mutation_kill_rate={cs.get('min_mutation_kill_rate')!r} 须为 0.0~1.0 数值",
+                "plan:核心套件契约非法",
+            )
+    return bad
+
+
+def _check_core_suite_repo_guards(
+    plan: dict,
+    eff_cs: dict | None,
+    cs_self_bad: int,
+    domains,
+    root: Path | None,
+    lines: list[str],
+    is_v3: bool,
+) -> int:
+    if not is_v3 or root is None:
+        return 0
+    bad = 0
+    golden_dir = root / "golden"
+    if golden_dir.is_dir() and eff_cs is None and cs_self_bad == 0:
+        has_golden_files = any(
+            p.is_file() and p.name != ".DS_Store"
+            for p in golden_dir.rglob("*")
+        )
+        if has_golden_files:
+            cs_raw = plan.get("core_suite")
+            cs_waive = cs_raw.get("waive_orphan_golden_reason") if isinstance(cs_raw, dict) else ""
+            plan_waive = plan.get("waive_orphan_golden_reason")
+            if not _is_nonempty_str(cs_waive) and not _is_nonempty_str(plan_waive):
+                bad += fail(
+                    lines,
+                    "plan:仓库存在非空 golden/ 核心场景目录但未声明 core_suite CI 守护契约 (✗R45)",
+                    "plan:核心套件契约非法",
+                )
+
+    if eff_cs is not None and cs_self_bad == 0:
+        all_touched_files: set[str] = set()
+        if isinstance(domains, list):
+            for dom in domains:
+                if not isinstance(dom, dict):
+                    continue
+                for leaf in dom.get("leaves") or []:
+                    if not isinstance(leaf, dict):
+                        continue
+                    for touch in leaf.get("touches") or []:
+                        if isinstance(touch, str):
+                            norm_t = _norm_rel_path(touch)
+                            if norm_t:
+                                all_touched_files.add(norm_t)
+        ci_manifests = [
+            _norm_rel_path(m)
+            for m in (eff_cs.get("ci_manifests") or [])
+            if isinstance(m, str) and _norm_rel_path(m)
+        ]
+        if not any(m in all_touched_files for m in ci_manifests):
+            ci_ok, ci_err = verify_core_suite_ci_wiring(eff_cs, root)
+            if not ci_ok:
+                bad += fail(
+                    lines,
+                    f"plan:核心套件 CI 守护未接线: {ci_err} (✗R45)",
+                    "plan:核心套件契约非法",
+                )
+    return bad
+
+
+def _format_core_suite_posture(norm: dict, eff_cs: dict | None) -> str:
+    if eff_cs is not None:
+        base = (
+            f"常驻核心端到端守护：已绑定持续集成核心套件"
+            f"（受控核心路径 {len(eff_cs['case_paths'])} 项，"
+            f"持续集成清单 {len(eff_cs['ci_manifests'])} 份"
+        )
+        rate = eff_cs.get("min_mutation_kill_rate")
+        if rate is not None:
+            base += f"，最低变异击杀门限 {int(round(rate * 100))}%"
+        return base + "）"
+    raw_cs = norm.get("core_suite")
+    if isinstance(raw_cs, dict) and str(raw_cs.get("op") or "").strip() == "remove":
+        return "常驻核心端到端守护：本次计划申请移除既有核心套件契约"
+    return ""
+
+
 def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, list[str]]:
     """对计划结构执行规划期静态校验，返回 (rc, verdict_lines)。"""
     lines: list[str] = []
@@ -2354,6 +2733,9 @@ def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, lis
 
     v3 = is_v3_plan(plan)
     root = _resolve_repo_root(repo_root, change_dir)
+    cs_self_bad = _check_core_suite_contract(plan, lines)
+    bad += cs_self_bad
+    eff_cs = resolve_effective_core_suite(plan, repo_root=root) if cs_self_bad == 0 else None
 
     declared_symptoms: set[str] = set()
     symptom = plan.get("symptom")
@@ -2372,8 +2754,11 @@ def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, lis
             is_v3=v3,
             root=root,
             allow_test_touches=bool(plan.get("allow_test_touches", False)),
+            effective_core_suite=eff_cs,
         )
         bad += d_bad
+
+    bad += _check_core_suite_repo_guards(plan, eff_cs, cs_self_bad, domains, root, lines, is_v3=v3)
 
     contracts = plan.get("contracts")
     if isinstance(contracts, list) and len(contracts) > 0:
@@ -4480,6 +4865,7 @@ def _synthesize_tradeoffs_from_adrs(adrs: list[dict], fallback_goal: str) -> lis
 def build_executive_brief_projection(plan: dict) -> dict:
     """构建面向四幕高层审阅台的纯净简报投影，显式简报直投、历史计划自动去噪合成。"""
     norm = normalize_plan(plan)
+    core_suite_posture = _format_core_suite_posture(norm, resolve_effective_core_suite(norm))
     adrs = [a for a in (norm.get("adrs") or []) if isinstance(a, dict)]
     adr_risk = {str(a.get("id") or ""): bool(a.get("high_risk")) for a in adrs}
     core_logic = norm.get("core_logic") if isinstance(norm.get("core_logic"), dict) else {}
@@ -4597,6 +4983,7 @@ def build_executive_brief_projection(plan: dict) -> dict:
             "core_algorithms": core_algorithms,
             "tradeoffs": tradeoffs,
             "supplementary_mechanisms": supplementary_mechanisms,
+            "core_suite_posture": core_suite_posture,
         }
 
     # purified_legacy：自动从历史字段经 strip_coding_noise + Pass 1 拓扑排序合成纯净四幕投影。
@@ -4714,6 +5101,7 @@ def build_executive_brief_projection(plan: dict) -> dict:
         "core_algorithms": core_algorithms,
         "tradeoffs": _synthesize_tradeoffs_from_adrs(adrs, goal_clean),
         "supplementary_mechanisms": {},
+        "core_suite_posture": core_suite_posture,
     }
 
 
@@ -4834,6 +5222,15 @@ def build_canonical_review_projection(
     hard_blocks = [hb for hb in (ce_doc.get("hard_blocks") or []) if isinstance(hb, dict)]
     soft_ces = [ce for ce in (ce_doc.get("counterexamples") or []) if isinstance(ce, dict)]
 
+    eff_cs = resolve_effective_core_suite(norm)
+    raw_cs = norm.get("core_suite")
+    if eff_cs is not None:
+        core_suite_proj = copy.deepcopy(eff_cs)
+    elif isinstance(raw_cs, dict) and str(raw_cs.get("op") or "").strip() == "remove":
+        core_suite_proj = copy.deepcopy(raw_cs)
+    else:
+        core_suite_proj = None
+
     summary_buckets = {
         "components": _count_ops(modules),
         "connections": _count_ops(declared_edges),
@@ -4845,6 +5242,7 @@ def build_canonical_review_projection(
         "leaves": len(all_leaves),
         "stage_b_hard_blocks": len(hard_blocks),
         "stage_b_soft_counterexamples": len(soft_ces),
+        "core_suite_guarded": 1 if eff_cs is not None else 0,
     }
 
     attention_slices: list[dict] = []
@@ -5000,6 +5398,7 @@ def build_canonical_review_projection(
         "implicit_edges": implicit_edges,
         "summary_buckets": summary_buckets,
         "attention_slices": attention_slices,
+        "core_suite": core_suite_proj,
         "executive_brief": build_executive_brief_projection(norm),
     }
 

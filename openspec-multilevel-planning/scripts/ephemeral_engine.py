@@ -38,6 +38,7 @@ from verdict import fail, ok  # noqa: E402
 
 MAX_RETRY = 2
 DEFAULT_WO_VERIFY_MAX_SEC = 15.0
+DEFAULT_CORE_SUITE_MAX_SEC = 120.0
 DEFAULT_SYNTH_MAX_WORKERS = 6
 
 _CODE_EXTS = frozenset({
@@ -1115,12 +1116,22 @@ def _candidate_changed_files(repo: Path, base_commit: str, rel_cdir: str = "") -
     return filtered
 
 
-def _check_resident_test_files(changed_files: list[str], plan: dict, lines: list[str]) -> int:
-    if plan.get("allow_test_touches", False):
-        return 0
+def _check_resident_test_files(changed_files: list[str], plan: dict, lines: list[str], repo: Path = None) -> int:
+    eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
     bad = 0
+    if repo is not None and eff_cs is not None and eff_cs.get("op") not in ("modify", "remove"):
+        repo_path = Path(repo)
+        for rel in changed_files:
+            if plan_ir.is_core_suite_case_path(rel, eff_cs) and not (repo_path / rel).exists():
+                bad += fail(
+                    lines,
+                    f"osmp:候选树驻留测试 禁止在未声明 core_suite modify/remove 时删除常驻核心用例文件 {rel} (✗R45)",
+                    "osmp:候选树驻留测试",
+                )
+    if plan.get("allow_test_touches", False):
+        return bad
     for rel in changed_files:
-        if _is_test_file(rel):
+        if _is_test_file(rel) and not plan_ir.is_core_suite_case_path(rel, eff_cs):
             bad += fail(
                 lines,
                 f"osmp:候选树驻留测试 禁止在候选生产树新增或修改测试文件 {rel}（请写入仓外 harness/） (✗R45)",
@@ -1192,6 +1203,111 @@ def _resolve_wo_verify_budget_sec() -> float:
     return DEFAULT_WO_VERIFY_MAX_SEC
 
 
+def _resolve_core_suite_budget_sec() -> float:
+    raw = os.environ.get("OSMP_CORE_SUITE_MAX_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_CORE_SUITE_MAX_SEC
+
+
+def _resolve_min_mutation_kill_rate(plan: dict, eff_cs: dict | None) -> float | None:
+    def _valid_rate(raw) -> float | None:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val) and 0.0 <= val <= 1.0:
+                return val
+        return None
+
+    if isinstance(eff_cs, dict):
+        rate = _valid_rate(eff_cs.get("min_mutation_kill_rate"))
+        if rate is not None:
+            return rate
+    if isinstance(plan, dict):
+        rate = _valid_rate(plan.get("min_mutation_kill_rate"))
+        if rate is not None:
+            return rate
+    raw_env = os.environ.get("OSMP_MIN_MUTATION_KILL_RATE", "").strip()
+    if raw_env:
+        try:
+            val = float(raw_env)
+            if math.isfinite(val) and 0.0 <= val <= 1.0:
+                return val
+        except ValueError:
+            pass
+    return None
+
+
+def _run_core_suite_command(
+    runner_command: str,
+    repo: Path,
+    eph_root: Path,
+    timeout: float = None,
+) -> tuple[int, str, str, float]:
+    """在候选树以独立预算实跑 core_suite.runner_command，返回 (rc, stdout, stderr, elapsed_sec)。"""
+    budget = timeout if (timeout is not None and timeout > 0) else _resolve_core_suite_budget_sec()
+    cmd_str = str(runner_command or "").strip()
+    if not cmd_str:
+        return 126, "", "empty core_suite runner_command", 0.0
+    if any(tok in cmd_str for tok in ("&&", "||", ";", "|", ">", "<", "$", "\n", "`")):
+        argv = ["/bin/sh", "-c", cmd_str]
+    else:
+        try:
+            argv = shlex.split(cmd_str)
+        except ValueError as exc:
+            return 126, "", f"invalid core_suite runner_command: {exc}", 0.0
+        if not argv:
+            return 126, "", "empty core_suite runner_command", 0.0
+    env = sandbox_env(eph_root, {"OSMP_REPO": str(repo), "OSMP_EPHEMERAL_DIR": str(eph_root)})
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=(os.name != "nt"),
+        )
+        try:
+            out, err = proc.communicate(timeout=budget)
+        except subprocess.TimeoutExpired as exc:
+            out_raw = exc.stdout
+            if isinstance(out_raw, bytes):
+                out_so_far = out_raw.decode("utf-8", errors="replace")
+            else:
+                out_so_far = out_raw or ""
+            if os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                drain_out, _ = proc.communicate(timeout=2)
+                if not out_so_far and drain_out:
+                    out_so_far = drain_out
+            except Exception:
+                pass
+            return 124, out_so_far, f"TIMEOUT after {budget}s running core_suite: {cmd_str}", time.monotonic() - t0
+        return proc.returncode, out, err, time.monotonic() - t0
+    except OSError as exc:
+        return 126, "", f"EXEC_ERROR running core_suite: {exc}", time.monotonic() - t0
+
+
 def _merged_proven_file_hashes(proven_orders: dict[str, dict], exclude_wo: str = "") -> dict[str, str]:
     ordered = sorted(
         (v for k, v in proven_orders.items() if k != exclude_wo),
@@ -1249,7 +1365,7 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
     bad += verify_tree_base_clean(dirs["tree_base"], base_commit, lines)
 
     changed = _candidate_changed_files(repo, base_commit, rel_cdir=rel_cdir)
-    bad += _check_resident_test_files(changed, plan, lines)
+    bad += _check_resident_test_files(changed, plan, lines, repo=repo)
 
     prev_hashes = _merged_proven_file_hashes(proven_orders, exclude_wo=order_id)
     for rel, expected_hash in sorted(prev_hashes.items()):
@@ -2416,7 +2532,7 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
 
     bad = 0
     bad += verify_tree_base_clean(dirs["tree_base"], base_commit, lines)
-    bad += _check_resident_test_files(changed, plan, lines)
+    bad += _check_resident_test_files(changed, plan, lines, repo=repo)
     if bad != 0:
         record_attempt(cdir, "synth", False, "; ".join(lines))
         return 1, lines, "\n".join(lines) + "\n"
@@ -3328,34 +3444,133 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
             if pbt_dir.exists():
                 shutil.rmtree(pbt_dir, ignore_errors=True)
 
-    killed = 0
-    survived = 0
+    eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
+    min_kill_rate = _resolve_min_mutation_kill_rate(plan, eff_cs)
+    killed = sum(1 for idx in range(len(sorted_mutants)) if results_by_idx[idx])
+    survived = len(sorted_mutants) - killed
+    total_muts = len(validated_mutants)
+    kill_rate = (killed / total_muts) if total_muts > 0 else 1.0
+    calibration["mutation_kill_rate"] = round(kill_rate, 4)
+    escalate_mutants = (
+        total_muts > 0
+        and survived > 0
+        and (killed == 0 or (min_kill_rate is not None and kill_rate + 1e-9 < min_kill_rate))
+    )
+
     for idx, mut in enumerate(sorted_mutants):
-        if results_by_idx[idx]:
-            killed += 1
-        else:
-            survived += 1
-            counterexamples.append({
-                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
-                "kind": "SURVIVING_MUTANT",
-                "severity": "soft",
-                "escalation": "engineering",
-                "auto_disposition": "engineering_coverage_ledger",
-                "default_waive_reason": "局部快验未锁死的细粒度分支或常量微调，已自动归入工程覆盖附录账本",
-                "mutant_id": mut["id"],
-                "file": mut["file"],
-                "line": mut["line"],
-                "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存（验证套件假绿或存在冗余死分支）",
-                "repro_input": mut["patch_text"],
-                "patch_diff": mut["patch_text"],
-                "base_output": "expected: verification suite fails on mutant",
-                "cand_output": "actual: verification suite passed (mutant survived)",
-            })
+        if not results_by_idx[idx]:
+            if escalate_mutants:
+                counterexamples.append({
+                    "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+                    "kind": "SURVIVING_MUTANT",
+                    "severity": "blocking",
+                    "escalation": "agent_repair",
+                    "mutant_id": mut["id"],
+                    "file": mut["file"],
+                    "line": mut["line"],
+                    "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存且变异击杀率未达门限 ({killed}/{total_muts})，需补强验证或消解逻辑缺陷",
+                    "repro_input": mut["patch_text"],
+                    "patch_diff": mut["patch_text"],
+                    "base_output": "expected: verification suite fails on mutant",
+                    "cand_output": "actual: verification suite passed (mutant survived)",
+                })
+            else:
+                counterexamples.append({
+                    "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+                    "kind": "SURVIVING_MUTANT",
+                    "severity": "soft",
+                    "escalation": "engineering",
+                    "auto_disposition": "engineering_coverage_ledger",
+                    "default_waive_reason": "局部快验未锁死的细粒度分支或常量微调，已自动归入工程覆盖附录账本",
+                    "mutant_id": mut["id"],
+                    "file": mut["file"],
+                    "line": mut["line"],
+                    "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存（验证套件假绿或存在冗余死分支）",
+                    "repro_input": mut["patch_text"],
+                    "patch_diff": mut["patch_text"],
+                    "base_output": "expected: verification suite fails on mutant",
+                    "cand_output": "actual: verification suite passed (mutant survived)",
+                })
 
     calibration["mutants_killed"] = killed
     calibration["mutants_survived"] = survived
     calibration["synth_workers"] = actual_workers
     calibration["synth_elapsed_sec"] = round(time.monotonic() - t_synth0, 3)
+
+    if eff_cs is not None:
+        ci_ok, ci_err = plan_ir.verify_core_suite_ci_wiring(eff_cs, repo)
+        if not ci_ok:
+            if fail(
+                lines,
+                f"osmp:核心套件未接CI CALIBRATION_FAIL:CORE_SUITE_CI_UNWIRED — {ci_err} (✗R46)",
+                "osmp:核心套件未接CI",
+            ) != 0:
+                hard_blocks.append({
+                    "id": f"HB-CORECI-{len(hard_blocks) + 1:03d}",
+                    "code": "CALIBRATION_FAIL:CORE_SUITE_CI_UNWIRED",
+                    "file": (eff_cs.get("ci_manifests") or ["openspec/topology.json"])[0],
+                    "message": f"常驻核心端到端套件未接入 CI 清单: {ci_err}",
+                })
+                _write_counterexamples(
+                    cdir, plan["change"], base_commit, plan_sha, cand_sha,
+                    cand_file_hashes, hard_blocks, counterexamples, calibration,
+                )
+                record_attempt(cdir, "synth", False, "; ".join(lines))
+                return 1, lines, "\n".join(lines) + "\n"
+        else:
+            cs_rc, cs_out, cs_err, cs_elapsed = _run_core_suite_command(
+                eff_cs["runner_command"], repo, eph_root,
+            )
+            calibration["core_suite_checked"] = True
+            calibration["core_suite_ok"] = (cs_rc == 0)
+            calibration["core_suite_elapsed_sec"] = round(cs_elapsed, 3)
+            if cs_rc != 0:
+                diag_tail = ((cs_err or "") + "\n" + (cs_out or "")).strip()[-500:]
+                counterexamples.append({
+                    "id": f"CE-CORE-{len(counterexamples) + 1:03d}",
+                    "kind": "CORE_SUITE_REGRESSION",
+                    "severity": "blocking",
+                    "escalation": "agent_repair",
+                    "file": (eff_cs.get("case_paths") or ["openspec/topology.json"])[0],
+                    "line": 1,
+                    "summary": f"CI 守护常驻核心端到端套件回归失败 (exit={cs_rc}): {diag_tail[:220]}",
+                    "repro_input": eff_cs["runner_command"],
+                    "base_output": "expected: CI-guarded core E2E suite exits 0",
+                    "cand_output": f"exit={cs_rc}: {diag_tail}",
+                })
+    else:
+        golden_dir = repo / "golden"
+        if golden_dir.is_dir():
+            has_golden_files = any(
+                p.is_file() and p.name != ".DS_Store"
+                for p in golden_dir.rglob("*")
+            )
+            if has_golden_files:
+                cs_raw = plan.get("core_suite")
+                cs_waive = cs_raw.get("waive_orphan_golden_reason") if isinstance(cs_raw, dict) else ""
+                plan_waive = plan.get("waive_orphan_golden_reason")
+                if (
+                    not (isinstance(cs_waive, str) and cs_waive.strip())
+                    and not (isinstance(plan_waive, str) and plan_waive.strip())
+                ):
+                    ci_err = "仓库存在非空 golden/ 目录但未声明有效 core_suite CI 守护契约"
+                    if fail(
+                        lines,
+                        f"osmp:核心套件未接CI CALIBRATION_FAIL:CORE_SUITE_CI_UNWIRED — {ci_err} (✗R46)",
+                        "osmp:核心套件未接CI",
+                    ) != 0:
+                        hard_blocks.append({
+                            "id": f"HB-CORECI-{len(hard_blocks) + 1:03d}",
+                            "code": "CALIBRATION_FAIL:CORE_SUITE_CI_UNWIRED",
+                            "file": "golden",
+                            "message": ci_err,
+                        })
+                        _write_counterexamples(
+                            cdir, plan["change"], base_commit, plan_sha, cand_sha,
+                            cand_file_hashes, hard_blocks, counterexamples, calibration,
+                        )
+                        record_attempt(cdir, "synth", False, "; ".join(lines))
+                        return 1, lines, "\n".join(lines) + "\n"
 
     _save_synth_snapshots(eph_root, repo, cand_file_hashes)
     _write_counterexamples(cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes, hard_blocks, counterexamples, calibration)
@@ -4100,6 +4315,24 @@ def _fold_topology_snapshot(repo: Path, plan: dict, cand_graph: dict, fold_laws:
         "forbidden_edges": forbidden_edges,
         "laws": active_laws,
     }
+    cs_raw = plan.get("core_suite") if isinstance(plan, dict) else None
+    if isinstance(cs_raw, dict) and str(cs_raw.get("op") or "").strip() == "remove":
+        eff_cs = None
+    else:
+        eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
+    if eff_cs is not None:
+        persisted_cs = {
+            "runner_command": eff_cs["runner_command"],
+            "case_paths": list(eff_cs.get("case_paths") or []),
+            "ci_manifests": list(eff_cs.get("ci_manifests") or []),
+        }
+        if eff_cs.get("ci_match_tokens"):
+            persisted_cs["ci_match_tokens"] = list(eff_cs["ci_match_tokens"])
+        if eff_cs.get("min_mutation_kill_rate") is not None:
+            persisted_cs["min_mutation_kill_rate"] = eff_cs["min_mutation_kill_rate"]
+        if eff_cs.get("waive_orphan_golden_reason"):
+            persisted_cs["waive_orphan_golden_reason"] = eff_cs["waive_orphan_golden_reason"]
+        snapshot["core_suite"] = persisted_cs
     topo_file.parent.mkdir(parents=True, exist_ok=True)
     topo_file.write_text(
         json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -4200,7 +4433,7 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
 
     bad = 0
     bad += verify_tree_base_clean(dirs["tree_base"], base_commit, lines)
-    bad += _check_resident_test_files(changed, plan, lines)
+    bad += _check_resident_test_files(changed, plan, lines, repo=repo)
 
     ce_file = cdir / ".osmp" / "counterexamples.json"
     if not ce_file.is_file():
@@ -4435,6 +4668,25 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                         f"osmp:探针脚本失格 fold 阶段工单验证脚本 {vscript.name} 回归失败 (exit={vrc}) (✗R46)",
                         "osmp:探针脚本失格",
                     )
+
+    eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
+    if eff_cs is not None:
+        ci_ok, ci_err = plan_ir.verify_core_suite_ci_wiring(eff_cs, repo)
+        if not ci_ok:
+            bad += fail(
+                lines,
+                f"osmp:核心套件未接CI fold 阶段核心套件 CI 守护未接线: {ci_err} (✗R46)",
+                "osmp:核心套件未接CI",
+            )
+        else:
+            cs_rc, cs_out, cs_err, _ = _run_core_suite_command(eff_cs["runner_command"], repo, eph_root)
+            if cs_rc != 0:
+                cs_msg = ((cs_err or "") + " " + (cs_out or "")).strip()[:260]
+                bad += fail(
+                    lines,
+                    f"osmp:核心套件回归未清 fold 阶段常驻核心端到端套件回归失败 (exit={cs_rc}): {cs_msg} (✗R46)",
+                    "osmp:核心套件回归未清",
+                )
 
     if bad != 0:
         return 1, lines, "\n".join(lines) + "\n"

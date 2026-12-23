@@ -1320,6 +1320,11 @@ def _humanize_stage_b_ce(ce: dict, plan: dict, brief: dict) -> dict:
         base_title = f"{comp}：运行表现与原定基线存在差异"
         default_expected = f"「{comp}」在同类输入下应保持与原定基线一致的业务结果与边界行为。"
         default_observed = f"实测发现「{comp}」的运行结果与原定基线出现偏差，请确认是有意调整还是回归缺陷。"
+    elif "CORE_SUITE" in kind_u:
+        kind_zh = "核心场景回归"
+        base_title = f"{comp}：常驻核心端到端守护用例未通过"
+        default_expected = "本次改动应保持常驻核心端到端守护用例全部通过，不破坏关键业务主流程。"
+        default_observed = f"实测「{comp}」相关常驻核心端到端守护用例未通过，请确认是回归缺陷还是需同步调整基线预期。"
     else:
         kind_zh = "边界待确认"
         base_title = f"{comp}：边界输入处理行为待确认"
@@ -2306,6 +2311,31 @@ def _build_answer_section(plan: dict, proj: dict, lock_info: dict, orders: list,
         f"技术概要：{tech_summary}",
         f"范围与边界：{scope_b}",
     ]
+
+    posture_raw = str(brief.get("core_suite_posture") or "").strip()
+    eff_cs_proj = proj.get("core_suite") if isinstance(proj.get("core_suite"), dict) else None
+    if eff_cs_proj is not None and (not posture_raw or "0 项" in posture_raw):
+        raw_cs_op = str(eff_cs_proj.get("op") or "").strip()
+        if raw_cs_op == "remove":
+            posture_raw = "常驻核心端到端守护：本次计划申请移除既有核心套件契约"
+        else:
+            cs_paths = [p for p in (eff_cs_proj.get("case_paths") or []) if str(p).strip()]
+            ci_files = [m for m in (eff_cs_proj.get("ci_manifests") or []) if str(m).strip()]
+            if cs_paths or ci_files:
+                posture_raw = (
+                    f"常驻核心端到端守护：已绑定持续集成核心套件"
+                    f"（受控核心路径 {len(cs_paths)} 项，持续集成清单 {len(ci_files)} 份"
+                )
+                cs_rate = eff_cs_proj.get("min_mutation_kill_rate")
+                if isinstance(cs_rate, (int, float)) and not isinstance(cs_rate, bool):
+                    posture_raw += f"，最低变异击杀门限 {int(round(cs_rate * 100))}%"
+                posture_raw += "）"
+            else:
+                posture_raw = "常驻核心端到端守护：继承既有持续集成核心套件契约"
+    if posture_raw:
+        posture_clean = _strip_main_viewport_noise(_strip_banned_answer_words(_sanitize_display_text(posture_raw)))
+        if posture_clean:
+            reasons.append(plan_ir._ensure_complete_period(posture_clean))
 
     status_key = "STAGE-B" if _is_stage_b_active(stage_b) else str(lock_info.get("status") or "UNSIGNED")
     status_zh = {
@@ -4050,6 +4080,71 @@ def _render_contract_appendix_html(
     )
 
     sec_no = 7
+    core_suite = (
+        proj.get("core_suite")
+        if isinstance(proj.get("core_suite"), dict)
+        else plan_ir.resolve_effective_core_suite(norm)
+    )
+    if isinstance(core_suite, dict):
+        cs_op = str(core_suite.get("op") or "keep")
+        cs_cls, cs_badge = _OP_BADGE_META.get(cs_op, ("op-keep", cs_op.upper()))
+        runner_cmd = str(core_suite.get("runner_command") or "").strip()
+        runner_html = f"<code>{_esc(runner_cmd)}</code>" if runner_cmd else "-"
+        case_paths = [str(p) for p in (core_suite.get("case_paths") or []) if str(p).strip()]
+        case_html = (
+            "<ul>" + "".join(f"<li><code>{_esc(p)}</code></li>" for p in case_paths) + "</ul>"
+            if case_paths
+            else "-"
+        )
+        ci_manifests = [str(p) for p in (core_suite.get("ci_manifests") or []) if str(p).strip()]
+        ci_html = (
+            "<ul>" + "".join(f"<li><code>{_esc(p)}</code></li>" for p in ci_manifests) + "</ul>"
+            if ci_manifests
+            else "-"
+        )
+        ci_tokens = [str(t) for t in (core_suite.get("ci_match_tokens") or []) if str(t).strip()]
+        tokens_html = (
+            ", ".join(f"<code>{_esc(t)}</code>" for t in ci_tokens)
+            if ci_tokens
+            else "-"
+        )
+        rate = core_suite.get("min_mutation_kill_rate")
+        if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+            rate_html = _esc(f"{int(round(rate * 100))}%（{rate}）")
+        elif rate is not None:
+            rate_html = _esc(str(rate))
+        else:
+            rate_html = "-"
+        cs_leaves = [str(lf) for lf in (core_suite.get("leaves") or []) if str(lf).strip()]
+        leaves_html = (
+            ", ".join(f"<code>{_esc(lf)}</code>" for lf in cs_leaves)
+            if cs_leaves
+            else "-"
+        )
+        waive_reason = str(core_suite.get("waive_orphan_golden_reason") or "").strip()
+        waive_row = (
+            f"<tr><th>孤儿金标豁免理由</th><td>{_esc(waive_reason)}</td></tr>"
+            if waive_reason
+            else ""
+        )
+        parts.append(
+            '<section id="appendix-core-suite" class="osmp-appendix-section">'
+            f'<h3>{sec_no}. 常驻核心端到端守护与 CI 契约明细</h3>'
+            '<div class="table-scroll"><table class="osmp-appendix-table">'
+            '<tbody>'
+            f'<tr><th>操作类型</th><td><span class="{cs_cls}">{_esc(cs_badge)}</span></td></tr>'
+            f'<tr><th>核心套件执行命令</th><td>{runner_html}</td></tr>'
+            f'<tr><th>受控核心路径</th><td>{case_html}</td></tr>'
+            f'<tr><th>CI 清单文件</th><td>{ci_html}</td></tr>'
+            f'<tr><th>CI 匹配标记</th><td>{tokens_html}</td></tr>'
+            f'<tr><th>最低变异击杀门限</th><td>{rate_html}</td></tr>'
+            f'<tr><th>承载叶</th><td>{leaves_html}</td></tr>'
+            f'{waive_row}'
+            '</tbody></table></div>'
+            '</section>'
+        )
+        sec_no += 1
+
     sb_obj = stage_b if isinstance(stage_b, dict) else {}
     human_ces, engineering_ces = _split_stage_b_ces(sb_obj) if sb_obj.get("present") else ([], [])
     if engineering_ces:
@@ -4662,6 +4757,10 @@ def render_html(change_dir, output_path=None) -> tuple:
         git_diff=git_diff,
         counterexamples=ce_raw if isinstance(ce_raw, dict) else None,
     )
+    repo_root = plan_ir._resolve_repo_root(None, cdir)
+    eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo_root)
+    if eff_cs is not None:
+        proj["core_suite"] = eff_cs
     cli_cmds = build_cli_commands(str(cdir), lock_info["current_sha256"], lock_info["current_ack_digest"])
     units = plan_ir.derive_review_units(plan)
     expected_unit_ids = {u["unit_id"] for u in units}

@@ -6,6 +6,10 @@
     ],
     [
       "plan_ir",
+      "ephemeral_engine"
+    ],
+    [
+      "plan_ir",
       "osmp"
     ]
   ],
@@ -17,9 +21,11 @@
       "ports": [
         {
           "breaking": false,
-          "leaves": [],
+          "leaves": [
+            "02-engine-and-view#02.1"
+          ],
           "name": "antipattern_diagnose",
-          "op": "keep",
+          "op": "modify",
           "signature": "diagnose_lines(verdict_lines) -> list[str] / check_coverage(...) -> tuple",
           "symbols": [
             "diagnose_lines",
@@ -28,8 +34,8 @@
           ]
         }
       ],
-      "role": "反模式处方注册表覆盖校验与四要素诊断富化器",
-      "symbol_count": 15
+      "role": "反模式处方注册表覆盖校验与核心套件规则四要素诊断富化器",
+      "symbol_count": 14
     },
     {
       "id": "claims",
@@ -37,11 +43,9 @@
       "ports": [
         {
           "breaking": false,
-          "leaves": [
-            "01-repo-hygiene#01.4"
-          ],
+          "leaves": [],
           "name": "claims_gate",
-          "op": "modify",
+          "op": "keep",
           "signature": "check(change, stage, repo) -> tuple[int, list[str]] / has_runner_segment(command) -> bool",
           "symbols": [
             "check",
@@ -51,7 +55,7 @@
         }
       ],
       "role": "承诺登记表运行器核验与上下文安全文件读取器",
-      "symbol_count": 6
+      "symbol_count": 5
     },
     {
       "id": "comments",
@@ -69,7 +73,7 @@
         }
       ],
       "role": "约束性注释见证登记门",
-      "symbol_count": 11
+      "symbol_count": 10
     },
     {
       "id": "ephemeral_engine",
@@ -78,7 +82,7 @@
         {
           "breaking": false,
           "leaves": [
-            "03-v3-isolation-and-fold#03.1"
+            "02-engine-and-view#02.2"
           ],
           "name": "ephemeral_v3_feedback_and_ruling_api",
           "op": "modify",
@@ -97,8 +101,8 @@
           ]
         }
       ],
-      "role": "仓外脱树隔离沙箱、相对路径越界阻断与新增差异行铁律折叠复验引擎",
-      "symbol_count": 102
+      "role": "仓外脱树沙箱、核心套件 CI 核验与候选树实跑、幸存变异体升级路由及定长状态折叠引擎",
+      "symbol_count": 106
     },
     {
       "id": "leaf",
@@ -116,7 +120,7 @@
         }
       ],
       "role": "叶任务运行器核验与执行台账底座",
-      "symbol_count": 20
+      "symbol_count": 19
     },
     {
       "id": "logical_view",
@@ -125,7 +129,7 @@
         {
           "breaking": false,
           "leaves": [
-            "02-native-archify-view#02.2"
+            "02-engine-and-view#02.3"
           ],
           "name": "archify_console_compiler_api",
           "op": "modify",
@@ -144,7 +148,7 @@
           ]
         }
       ],
-      "role": "纯正单次 Archify 原生四幕全亮审阅编译器、满宽方案取舍对比表与折叠契约附录生成器",
+      "role": "四幕高层与核心算法审阅台、首幕核心守护态势与折叠契约附录编译器",
       "symbol_count": 90
     },
     {
@@ -153,11 +157,9 @@
       "ports": [
         {
           "breaking": false,
-          "leaves": [
-            "03-v3-isolation-and-fold#03.2"
-          ],
+          "leaves": [],
           "name": "osmp_cas_review_and_feedback_api",
-          "op": "modify",
+          "op": "keep",
           "signature": "cmd_step(change_dir, ...) / cmd_doctor(repo_root=None) -> tuple / cmd_sign(change_dir, ...) / cmd_feedback(change_dir, feedback_input, ...) / create_review_http_server(change_dir, ...)",
           "symbols": [
             "cmd_step",
@@ -172,7 +174,7 @@
         }
       ],
       "role": "无状态步进门面、只读基线盲审工作根路由与运行时依赖自检入口",
-      "symbol_count": 62
+      "symbol_count": 61
     },
     {
       "id": "plan_compile",
@@ -191,7 +193,7 @@
         }
       ],
       "role": "物理层 OpenSpec 四件套与防漂移清单编译器",
-      "symbol_count": 28
+      "symbol_count": 27
     },
     {
       "id": "plan_ir",
@@ -200,11 +202,11 @@
         {
           "breaking": false,
           "leaves": [
-            "02-native-archify-view#02.1"
+            "01-core-suite-ir#01.1"
           ],
           "name": "plan_ir_projection_and_envelope_api",
           "op": "modify",
-          "signature": "strip_coding_noise(text) -> str / build_executive_brief_projection(plan) -> dict / build_canonical_review_projection(plan, probe=None, git_diff=None, counterexamples=None) -> dict",
+          "signature": "resolve_effective_core_suite(plan, repo_root=None) -> dict | None / is_core_suite_case_path(rel_path, core_suite) -> bool / verify_core_suite_ci_wiring(core_suite, repo_root) -> tuple[bool, str]",
           "symbols": [
             "load_plan",
             "validate_plan",
@@ -216,12 +218,15 @@
             "compute_truth_envelope",
             "strip_coding_noise",
             "build_executive_brief_projection",
-            "build_canonical_review_projection"
+            "build_canonical_review_projection",
+            "resolve_effective_core_suite",
+            "is_core_suite_case_path",
+            "verify_core_suite_ci_wiring"
           ]
         }
       ],
-      "role": "计划真源校验、生态技术专名豁免反编码噪音门控与四幕规范化投影底座",
-      "symbol_count": 90
+      "role": "计划真源校验、常驻核心套件契约与 CI 接线解析、R45 受控路径开窗及四幕规范化投影底座",
+      "symbol_count": 106
     },
     {
       "id": "verdict",
@@ -240,7 +245,7 @@
         }
       ],
       "role": "统一判决出口与降级变异钩子",
-      "symbol_count": 4
+      "symbol_count": 3
     },
     {
       "id": "witness",
@@ -258,20 +263,20 @@
         }
       ],
       "role": "承诺见证三分类校验门",
-      "symbol_count": 3
+      "symbol_count": 2
     }
   ],
   "schema_version": 3,
   "state_ownership": [
     {
       "carrier": "openspec/changes/<top>/LOGICAL_PLAN.html",
-      "derived_from": "plan_source",
+      "derived_from": "plan_source + topology_snapshot",
       "id": "logical_plan_html",
-      "invalidated_by": "计划真源语义哈希、签字锁或反例哈希变化",
+      "invalidated_by": "计划真源语义哈希、核心套件守护契约、签字锁或反例指纹变化",
       "kind": "projection",
       "op": "modify",
       "owner_module": "logical_view",
-      "rebuilt_by": "单次调用 Archify 原生渲染全亮四幕审阅页且禁止入库"
+      "rebuilt_by": "单次调用 Archify 原生渲染四幕审阅页并在折叠附录输出完整核心套件契约"
     },
     {
       "carrier": "openspec/changes/<top>/plan.json",
@@ -279,8 +284,18 @@
       "id": "plan_source",
       "invalidated_by": "-",
       "kind": "authority",
-      "op": "keep",
+      "op": "modify",
       "owner_module": "plan_ir",
+      "rebuilt_by": "-"
+    },
+    {
+      "carrier": "openspec/topology.json",
+      "derived_from": "-",
+      "id": "topology_snapshot",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "op": "modify",
+      "owner_module": "ephemeral_engine",
       "rebuilt_by": "-"
     }
   ]
