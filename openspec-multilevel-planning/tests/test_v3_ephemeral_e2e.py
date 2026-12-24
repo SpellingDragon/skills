@@ -11,7 +11,9 @@
    零负债物理焚毁 fold -> Round 2 仅凭折叠后 S1 冷启动并立即撞出 Round 1 内化铁律
    回归反例）。
 """
+import contextlib
 import inspect
+import io
 import json
 import math
 import os
@@ -3005,6 +3007,357 @@ sys.exit(0 if fee == 5 else 1)
         transient.write_text("MUT = 1\n", encoding="utf-8")
         ephemeral_engine._restore_scratch_files(scratch, ["retired/sub_a/dead_one.py"], snap, self.repo)
         self.assertFalse((scratch / "retired").exists(), "_restore_scratch_files 还原后亦应清理空目录壳")
+
+    def test_adaptive_worker_controller_resource_scaling_and_no_cap(self):
+        # 1) 空闲 24 核宿主机：突破旧 6 并发硬顶，可按资源与吞吐持续扩容
+        idle_24 = {
+            "cpu_count": 24,
+            "load_1m": 1.2,
+            "load_ratio": 0.05,
+            "mem_total_mb": 65536.0,
+            "mem_avail_mb": 48000.0,
+            "mem_avail_ratio": 0.73,
+            "vm_pressure_level": 1,
+            "disk_free_mb": 200000.0,
+        }
+        init_w, ceiling_w = ephemeral_engine._compute_resource_worker_bounds(100, idle_24)
+        self.assertEqual(ceiling_w, 24, "高核空闲机器不应被旧 6 并发上限封顶")
+        self.assertGreater(init_w, 6, f"24 核空闲宿主机初始并发应大于 6: {init_w}")
+
+        state_box = {"res": dict(idle_24)}
+        ctrl = ephemeral_engine._AdaptiveWorkerController(
+            mutant_count=100,
+            pinned_workers=None,
+            resource_sampler=lambda: state_box["res"],
+            now=0.0,
+        )
+        self.assertEqual(ctrl.current_workers, init_w)
+        # 跑满一个窗口，空闲机器应继续扩容 (+2)
+        t_cur = 1.0
+        reason = None
+        for _ in range(init_w):
+            t_cur += 0.2
+            _, reason = ctrl.record_completion(0.5, remaining=80, now=t_cur)
+        self.assertEqual(reason, "headroom_available")
+        self.assertEqual(ctrl.current_workers, init_w + 2)
+        self.assertGreaterEqual(ctrl.peak_workers, init_w + 2)
+
+        # 2) 扩容后若负载升高且吞吐显著下滑（争抢抖动），应立即回退并挂出衰减 thrash_cap
+        before_up = ctrl.current_workers
+        state_box["res"] = {**idle_24, "load_1m": 22.0, "load_ratio": 0.92}
+        regress_reasons = []
+        for _ in range(before_up):
+            t_cur += 2.0
+            _, r_step = ctrl.record_completion(4.0, remaining=60, now=t_cur)
+            if r_step:
+                regress_reasons.append(r_step)
+                break
+        self.assertEqual(regress_reasons, ["throughput_regression"])
+        self.assertEqual(ctrl.current_workers, init_w)
+        self.assertEqual(ctrl.thrash_cap, init_w)
+        self.assertEqual(ctrl.thrash_backoff_events, 1)
+
+        # 3) macOS vm_pressure=2 且可回收内存充裕时，不应被误压到 1，而是停在安全档位
+        warn_mac = {
+            "cpu_count": 12,
+            "load_1m": 3.0,
+            "load_ratio": 0.25,
+            "mem_total_mb": 36864.0,
+            "mem_avail_mb": 9000.0,
+            "mem_avail_ratio": 0.244,
+            "vm_pressure_level": 2,
+            "disk_free_mb": 100000.0,
+        }
+        warn_ctrl = ephemeral_engine._AdaptiveWorkerController(
+            mutant_count=80,
+            pinned_workers=None,
+            resource_sampler=lambda: warn_mac,
+            now=0.0,
+        )
+        self.assertGreaterEqual(warn_ctrl.current_workers, 3)
+        t_w = 0.0
+        for _ in range(warn_ctrl.current_workers * 3):
+            t_w += 0.5
+            warn_ctrl.record_completion(0.5, remaining=40, now=t_w)
+        self.assertGreaterEqual(warn_ctrl.current_workers, 3, "温和内存压力且可回收内存充裕时不应被压至单核")
+
+        # 4) 严重 CPU 饱和或紧急内存压力 (vm_pressure=4) 必须主动降并发保护稳定性
+        stress_box = {"res": {**idle_24, "cpu_count": 12, "load_1m": 18.0, "load_ratio": 1.50}}
+        stress_ctrl = ephemeral_engine._AdaptiveWorkerController(
+            mutant_count=80,
+            pinned_workers=None,
+            resource_sampler=lambda: {**idle_24, "cpu_count": 12},
+            now=0.0,
+        )
+        start_w = stress_ctrl.current_workers
+        stress_ctrl.resource_sampler = lambda: stress_box["res"]
+        t_s = 0.0
+        for _ in range(start_w):
+            t_s += 0.5
+            _, reason = stress_ctrl.record_completion(1.0, remaining=60, now=t_s)
+        self.assertEqual(reason, "resource_pressure")
+        self.assertLess(stress_ctrl.current_workers, start_w)
+
+        stress_box["res"] = {**idle_24, "cpu_count": 12, "mem_avail_mb": 1200.0, "mem_avail_ratio": 0.05, "vm_pressure_level": 4}
+        cur_before_crit = stress_ctrl.current_workers
+        for _ in range(cur_before_crit):
+            t_s += 0.5
+            _, reason = stress_ctrl.record_completion(1.0, remaining=50, now=t_s)
+        self.assertEqual(reason, "mem_critical")
+        self.assertEqual(stress_ctrl.current_workers, 1)
+
+        # 5) watchdog 超时估算与动态脚本超时均不设人为硬封顶
+        uncapped_ms = ephemeral_engine._recommended_watchdog_timeout_ms(5000.0, safety_factor=1.8, floor_sec=300.0)
+        self.assertEqual(uncapped_ms, 9000 * 1000, "watchdog 建议超时不得被 3600s/7200s 人为封顶")
+        dyn_to = ephemeral_engine._script_timeout_for("blind_pbt", 30, {"blind_pbt": 25.0}, dynamic=True)
+        self.assertEqual(dyn_to, 130, "慢探针在 Step 3d 的动态超时应随 Step 3a 基线放宽，避免 30s 假杀")
+
+    def test_synth_pilot_checkpoint_resume_time_budget_and_cost_ordering(self):
+        env, _ = self._seed_base_repo(include_app=False, include_legacy_test=False)
+        mod_names = [f"m{i}" for i in range(6)]
+        for name in mod_names:
+            body_lines = [f"def fn_{j}(x: int) -> int:\n    return x + {j + 1}\n\n" for j in range(5)]
+            (self.repo / "src" / f"{name}.py").write_text("".join(body_lines), encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=self.repo, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "seed-6-modules"], cwd=self.repo, env=env, check=True)
+
+        change = "pilot-checkpoint-adaptive"
+        plan = _make_v3_plan(change, include_ledger_leaf=False, include_audit_keep=False)
+        plan["concurrency"] = {"min_batch_weight": 0.1, "min_parallel_floor": 1}
+        base_leaf = dict(plan["domains"][0]["leaves"][0])
+        leaves = []
+        for i in range(6):
+            lf = dict(base_leaf)
+            lf["id"] = f"01.{i + 1}"
+            lf["title"] = f"更新 src/m{i}.py 线性缩放逻辑"
+            lf["touches"] = [f"src/m{i}.py"]
+            lf["verify"] = f"python3 -c 'import src.m{i}'"
+            lf["depends_on"] = []
+            leaves.append(lf)
+        plan["domains"][0]["leaves"] = leaves
+        cdir, eph_root, dirs = self._write_plan(change, plan)
+        harness = dirs["harness"]
+
+        entry_roots_list = [f"src.m{i}:fn_{j}" for i in range(6) for j in range(5)]
+        _write_exec(
+            harness / "probe_slice.py",
+            _make_ast_probe_slice_script(json.dumps(entry_roots_list)),
+        )
+        _write_exec(
+            harness / "probe_trace.py",
+            """import json
+print(json.dumps({"executed_cases": 1, "invariants": [{"id": "inv_ok", "holds": True, "file": "src/m0.py", "line": 1}]}, ensure_ascii=False))
+""",
+        )
+        pr_rc, pr_lines, _ = ephemeral_engine.cmd_probe(cdir, repo_root=self.repo)
+        self.assertEqual(pr_rc, 0, pr_lines)
+
+        _write_exec(
+            harness / "symptom_witness.py",
+            """import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+from src.m0 import fn_0
+assert fn_0(5) == 20, f"expected 20 got {fn_0(5)}"
+print("symptom ok")
+""",
+        )
+        s_rc, s_lines = ephemeral_engine.sign_v3(
+            str(cdir), plan_ir.semantic_hash(plan), plan_ir.review_ack_digest(plan), repo_root=str(self.repo)
+        )
+        self.assertEqual(s_rc, 0, f"sign_v3 应通过: {s_lines}")
+
+        # 改写 6 个文件 * 5 个独立 hunk = 30 个实质 Diff Hunk（超过默认试跑阈值 24）
+        for name in mod_names:
+            body_lines = [
+                f"def fn_{j}(x: int) -> int:\n    val = x * 2 + {j + 10}\n    return val\n\n"
+                for j in range(5)
+            ]
+            (self.repo / "src" / f"{name}.py").write_text("".join(body_lines), encoding="utf-8")
+
+        st2_rc, _, st2_out = osmp.cmd_step(str(cdir), repo_root=str(self.repo))
+        self.assertEqual(st2_rc, 0, st2_out)
+        wo_ids = re.findall(r"^WORK_ORDER:\s+(\S+)", st2_out, flags=re.MULTILINE)
+        self.assertEqual(len(wo_ids), 6, st2_out)
+        for idx_wo, wo_id in enumerate(wo_ids):
+            m_touch = re.search(rf"WORK_ORDER:\s+{re.escape(wo_id)}.*?\n\s+TOUCHES:\s+(\S+)", st2_out, flags=re.DOTALL)
+            rel_f = m_touch.group(1).strip()
+            mod_stem = Path(rel_f).stem
+            _write_exec(
+                harness / f"wo_{wo_id}_verify.py",
+                f"""import os, sys
+repo = os.path.realpath(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, repo)
+import src.{mod_stem} as mod
+for j in range(5):
+    got = getattr(mod, f"fn_{{j}}")(5)
+    assert got == 10 + j + 10, f"mismatch fn_{{j}}: {{got}}"
+print("verify {mod_stem} ok")
+""",
+            )
+            d_rc, d_lines, _ = ephemeral_engine.done_v3(cdir, wo_id, repo_root=self.repo)
+            self.assertEqual(d_rc, 0, f"done_v3({wo_id}) 失败: {d_lines}")
+
+        _write_exec(
+            harness / "blind_pbt.py",
+            """import json
+print(json.dumps({"executed_cases": 1, "findings": []}, ensure_ascii=False))
+""",
+        )
+        _write_exec(
+            harness / "diff_mutator.py",
+            """import json, os, re, sys
+args = sys.argv[1:]
+cand = os.path.realpath(args[args.index("--cand") + 1])
+out_dir = os.path.realpath(args[args.index("--out") + 1])
+os.makedirs(out_dir, exist_ok=True)
+muts = []
+seq = 0
+for i in range(6):
+    rel = f"src/m{i}.py"
+    lines = open(os.path.join(cand, rel), encoding="utf-8").read().splitlines()
+    for lno, line in enumerate(lines, 1):
+        m = re.match(r"^(\\s+val = x \\* )2( \\+ \\d+)$", line)
+        if not m:
+            continue
+        seq += 1
+        mid = f"m{seq:03d}"
+        mut_line = f"{m.group(1)}3{m.group(2)}"
+        patch_name = f"{mid}.patch"
+        patch = (
+            f"--- a/{rel}\\n"
+            f"+++ b/{rel}\\n"
+            f"@@ -{lno},1 +{lno},1 @@\\n"
+            f"-{line}\\n"
+            f"+{mut_line}\\n"
+        )
+        open(os.path.join(out_dir, patch_name), "w", encoding="utf-8").write(patch)
+        muts.append({"id": mid, "file": rel, "line": lno, "patch": patch_name})
+open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8").write(
+    json.dumps({"mutants": muts}, ensure_ascii=False, indent=2) + "\\n"
+)
+print(f"generated {len(muts)} mutants")
+""",
+        )
+
+        # 1) 未校准且规模 > 24：osmp step 必须优先引导 --pilot 小批量试跑
+        st3_rc, _, st3_out = osmp.cmd_step(str(cdir), repo_root=str(self.repo))
+        self.assertEqual(st3_rc, 0, st3_out)
+        self.assertIn("STATE: S3_BLIND_ADVERSARY_SYNTH", st3_out)
+        self.assertIn("SYNTH_CALIBRATION: UNCALIBRATED", st3_out)
+        self.assertIn("osmp synth", st3_out)
+        self.assertIn("--pilot", st3_out)
+        self.assertIn("FULL_SYNTH_CMD:", st3_out)
+
+        # 植入一个模拟上次强杀遗留的孤儿目录，验证启动自动回收
+        stale_wt = eph_root / "tree-scratch-99"
+        stale_wt.mkdir(parents=True, exist_ok=True)
+        (stale_wt / "orphan.txt").write_text("stale", encoding="utf-8")
+
+        # 2) 通过 CLI 运行 --pilot 6：分层试跑 6 个变异体（覆盖 6 个文件），写断点、不落 counterexamples、不触发熔断计数
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli_rc = osmp.main(["synth", str(cdir), "--pilot", "6", "--repo", str(self.repo)])
+        pilot_out = buf.getvalue()
+        self.assertEqual(cli_rc, 0, pilot_out)
+        self.assertIn("SYNTH: PILOT_OK", pilot_out)
+        self.assertIn("PILOT_EVALUATED: 6", pilot_out)
+        self.assertIn("CHECKPOINT_COMPLETED: 6/30", pilot_out)
+        self.assertIn("REMAINING_MUTANTS: 24", pilot_out)
+        self.assertIn("ESTIMATED_REMAINING_SEC:", pilot_out)
+        self.assertFalse(stale_wt.exists(), "遗留孤儿 tree-scratch-99 必须在 synth 启动时自动清理")
+        self.assertFalse((cdir / ".osmp" / "counterexamples.json").is_file(), "试跑完成前不应落盘 counterexamples.json")
+        self.assertEqual(ephemeral_engine.consecutive_failures(cdir), (None, 0), "试跑暂停不得累计失败熔断计数")
+
+        ckpt_file = ephemeral_engine._synth_checkpoint_path(eph_root)
+        self.assertTrue(ckpt_file.is_file(), "试跑必须持久化 synth_checkpoint.json")
+        ckpt_data = json.loads(ckpt_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(ckpt_data["results"]), 6)
+        sampled_files = {v["file"] for v in ckpt_data["results"].values()}
+        self.assertEqual(len(sampled_files), 6, f"6 个试跑样本应分层覆盖全部 6 个文件: {sampled_files}")
+
+        # 3) 试跑后再次 osmp step：应消费实测校准值输出精确 EXEC_HINT 与全量 NEXT（无 --pilot）
+        st3b_rc, _, st3b_out = osmp.cmd_step(str(cdir), repo_root=str(self.repo))
+        self.assertEqual(st3b_rc, 0, st3b_out)
+        self.assertIn("SYNTH_CHECKPOINT: completed=6/30 remaining=24", st3b_out)
+        self.assertIn("SYNTH_CALIBRATION: wall_sec_per_mutant=", st3b_out)
+        next_lines = [ln for ln in st3b_out.splitlines() if ln.startswith("NEXT:")]
+        self.assertTrue(next_lines and "--pilot" not in next_lines[0], st3b_out)
+
+        # 4) --time-budget 极小预算分片续跑：至少推进进度、干净暂停、无熔断计数
+        tb_rc, _, tb_out = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo, time_budget_sec=0.0001)
+        self.assertEqual(tb_rc, 0, tb_out)
+        self.assertIn("SYNTH: CHECKPOINT_PAUSED", tb_out)
+        ckpt_after_tb = json.loads(ckpt_file.read_text(encoding="utf-8"))
+        self.assertGreater(len(ckpt_after_tb["results"]), 6, "时间片续跑应推进至少 1 个新变异体")
+        self.assertLess(len(ckpt_after_tb["results"]), 30, "极小时间预算应在全量前干净暂停")
+        self.assertEqual(ephemeral_engine.consecutive_failures(cdir), (None, 0))
+        reused_expected = len(ckpt_after_tb["results"])
+
+        # 5) 跑完全量：直接复用全部已有断点结果，完成 30/30 全量击杀并落盘 counterexamples.json
+        full_rc, full_lines, full_out = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo)
+        self.assertEqual(full_rc, 0, f"全量续跑应成功: {full_lines}\n{full_out}")
+        self.assertIn("SYNTH: OK", full_out)
+        ce_data = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+        cal = ce_data["calibration"]
+        self.assertEqual(cal["mutants_total"], 30)
+        self.assertEqual(cal["mutants_killed"], 30)
+        self.assertEqual(cal["mutants_survived"], 0)
+        self.assertEqual(cal["synth_checkpoint_reused"], reused_expected)
+        self.assertEqual(sorted(p.name for p in eph_root.glob("tree-scratch-*")), [])
+
+        # 6) 探针脚本变更后，断点自动失效重算而非命中陈旧缓存
+        sym_p = harness / "symptom_witness.py"
+        sym_p.write_text(sym_p.read_text(encoding="utf-8") + "# harness changed\n", encoding="utf-8")
+        inv_rc, _, inv_out = ephemeral_engine.cmd_synth(cdir, repo_root=self.repo, pilot_count=4)
+        self.assertEqual(inv_rc, 0, inv_out)
+        self.assertIn("CHECKPOINT_COMPLETED: 4/30", inv_out, "探针脚本哈希变化后旧断点必须失效")
+
+        # 7) 成本升序无损短路：unmatched_fast(0.05s) 应先于重型 symptom_witness(15s) 与 blind_pbt(25s) 击杀
+        cost_dir = eph_root / "cost-order-check"
+        cost_dir.mkdir(parents=True, exist_ok=True)
+        mk_sym = cost_dir / "sym.ran"
+        mk_pbt = cost_dir / "pbt.ran"
+        s_match = _write_exec(
+            cost_dir / "wo_match_verify.py",
+            "import os, sys\nrepo = sys.argv[sys.argv.index('--repo') + 1]\nassert os.path.isdir(repo)\nprint('match pass')\n",
+        )
+        s_unmatched_fast = _write_exec(
+            cost_dir / "wo_fast_verify.py",
+            "import os, sys\nrepo = sys.argv[sys.argv.index('--repo') + 1]\nassert os.path.isdir(repo)\nprint('killed')\nsys.exit(1)\n",
+        )
+        s_sym = _write_exec(
+            cost_dir / "symptom_witness.py",
+            f"import os, sys\nassert os.path.isdir(sys.argv[sys.argv.index('--repo') + 1])\nopen({str(mk_sym)!r}, 'w').write('1')\nprint('sym')\n",
+        )
+        s_pbt = _write_exec(
+            cost_dir / "blind_pbt.py",
+            f"import json, os, sys\nassert os.path.isdir(sys.argv[sys.argv.index('--cand') + 1])\nopen({str(mk_pbt)!r}, 'w').write('1')\nprint(json.dumps({{'executed_cases': 1, 'findings': []}}))\n",
+        )
+        ok_cost, reason_cost = ephemeral_engine._run_mutation_suite_on_scratch(
+            self.repo,
+            dirs["tree_base"],
+            eph_root,
+            cost_dir,
+            s_sym,
+            [s_match, s_unmatched_fast],
+            s_pbt,
+            0,
+            timeout=10,
+            matched_scripts=[s_match],
+            unmatched_scripts=[s_unmatched_fast],
+            script_timings={
+                s_match.name: 0.1,
+                s_unmatched_fast.name: 0.05,
+                s_sym.name: 15.0,
+                s_pbt.name: 25.0,
+            },
+            dynamic_timeout=True,
+        )
+        self.assertFalse(ok_cost)
+        self.assertIn("wo_fast_verify.py", reason_cost)
+        self.assertFalse(mk_sym.exists(), "更快的 unmatched verify 击杀后不应再触发慢速 symptom_witness")
+        self.assertFalse(mk_pbt.exists(), "更快的 unmatched verify 击杀后不应再触发慢速 blind_pbt")
 
 
 if __name__ == "__main__":

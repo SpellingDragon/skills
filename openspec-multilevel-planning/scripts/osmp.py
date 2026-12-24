@@ -879,31 +879,129 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
                 for hb in hard_blocks
             )
             out_lines.append(f"HARD_BLOCKS: {hb_summary}")
-        mutant_count = 200
-        manifest_path = Path(meta["ephemeral_root"]) / "mutants" / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if isinstance(manifest_data, dict) and isinstance(manifest_data.get("mutants"), list):
-                    mutant_count = max(1, len(manifest_data["mutants"]))
-                elif isinstance(manifest_data, list):
-                    mutant_count = max(1, len(manifest_data))
-            except (OSError, ValueError):
-                pass
-        workers = ephemeral_engine._resolve_synth_workers(mutant_count)
+        ckpt_summary = ephemeral_engine.load_synth_checkpoint_summary(cdir, repo_root=repo)
+        mutant_count = 0
+        if ckpt_summary is not None and int(ckpt_summary.get("total_mutants") or 0) > 0:
+            mutant_count = int(ckpt_summary["total_mutants"])
+        else:
+            manifest_path = Path(meta["ephemeral_root"]) / "mutants" / "manifest.json"
+            if manifest_path.is_file():
+                try:
+                    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if isinstance(manifest_data, dict) and isinstance(manifest_data.get("mutants"), list):
+                        mutant_count = max(1, len(manifest_data["mutants"]))
+                    elif isinstance(manifest_data, list):
+                        mutant_count = max(1, len(manifest_data))
+                except (OSError, ValueError):
+                    pass
+        if mutant_count <= 0:
+            est_hunks = ephemeral_engine.estimate_substantive_hunk_count(
+                repo,
+                str(meta.get("base_commit") or ""),
+                rel_cdir=str(meta.get("rel_change_dir") or ""),
+            )
+            mutant_count = max(1, est_hunks) if est_hunks > 0 else 1
+
+        host_res = ephemeral_engine._sample_host_resources(eph_root=Path(meta["ephemeral_root"]))
+        pinned_workers = ephemeral_engine._parse_pinned_synth_workers(mutant_count)
+        init_workers = ephemeral_engine._resolve_synth_workers(mutant_count, resources=host_res)
         verify_elapsed = 0.0
+        proven_count = 0
         for receipt in sorted((cdir / ".osmp" / "proven").glob("*.json")):
             try:
                 verify_elapsed += float(json.loads(receipt.read_text(encoding="utf-8")).get("verify_elapsed_sec", 0.0))
+                proven_count += 1
             except (OSError, ValueError, TypeError):
                 continue
-        estimated_sec = 60.0 + verify_elapsed + mutant_count * 5.0 / workers
-        timeout_ms = int(min(max(estimated_sec * 2.5, 900.0), 3600.0) * 1000)
-        out_lines.append(
-            f"EXEC_HINT: background=true, timeout_ms={timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS=auto ({workers})"
-        )
-        out_lines.append("EXEC_NOTE: timeout_ms is a caller-side watchdog, not an engine budget; do not override OSMP_SYNTH_WORKERS")
-        out_lines.append(f"NEXT: bash {vq} osmp synth {cq}")
+
+        if ckpt_summary is not None and int(ckpt_summary.get("completed") or 0) > 0:
+            tel = ckpt_summary.get("telemetry") or {}
+            completed = int(ckpt_summary["completed"])
+            total = int(ckpt_summary["total_mutants"])
+            remaining = int(ckpt_summary["remaining"])
+            est_remaining_sec = ephemeral_engine._estimate_remaining_synth_sec(
+                remaining,
+                tel,
+                base_suite_elapsed_sec=float(ckpt_summary.get("base_suite_elapsed_sec") or 0.0),
+            )
+            timeout_ms = ephemeral_engine._recommended_watchdog_timeout_ms(
+                est_remaining_sec,
+                safety_factor=1.8,
+                floor_sec=300.0,
+            )
+            obs_w = int(tel.get("observed_workers") or init_workers)
+            worker_desc = (
+                f"pinned ({pinned_workers})"
+                if pinned_workers is not None
+                else f"auto (adaptive, observed={obs_w}, cpu={host_res['cpu_count']})"
+            )
+            out_lines.append(
+                f"SYNTH_CHECKPOINT: completed={completed}/{total} remaining={remaining} "
+                f"killed={ckpt_summary['killed']} survived={ckpt_summary['survived']} (reusable)"
+            )
+            out_lines.append(
+                f"SYNTH_CALIBRATION: wall_sec_per_mutant={float(tel.get('wall_sec_per_mutant') or 0.0):.2f} "
+                f"core_sec_mean={float(tel.get('mean_core_sec') or 0.0):.2f} "
+                f"core_sec_p50={float(tel.get('p50_core_sec') or 0.0):.2f} "
+                f"core_sec_p90={float(tel.get('p90_core_sec') or 0.0):.2f} "
+                f"est_remaining_sec={int(round(est_remaining_sec))}"
+            )
+            out_lines.append(
+                f"EXEC_HINT: background=true, timeout_ms={timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS={worker_desc}"
+            )
+            out_lines.append(
+                "EXEC_NOTE: timeout_ms is empirically calibrated from pilot/checkpoint telemetry with no artificial cap; "
+                "completed mutants are checkpointed incrementally (optional: pass --time-budget <sec> for bounded resumable slices)"
+            )
+            out_lines.append(f"NEXT: bash {vq} osmp synth {cq}")
+        elif mutant_count > ephemeral_engine.DEFAULT_SYNTH_PILOT_THRESHOLD:
+            pilot_n = min(mutant_count, ephemeral_engine.DEFAULT_SYNTH_PILOT_SIZE)
+            avg_wo = (verify_elapsed / float(proven_count)) if proven_count > 0 else 5.0
+            pilot_est_sec = 90.0 + verify_elapsed * 2.0 + float(pilot_n) * max(15.0, avg_wo * 3.0) / float(max(1, init_workers))
+            pilot_timeout_ms = ephemeral_engine._recommended_watchdog_timeout_ms(
+                pilot_est_sec,
+                safety_factor=2.0,
+                floor_sec=600.0,
+            )
+            worker_desc = (
+                f"pinned ({pinned_workers})"
+                if pinned_workers is not None
+                else f"auto (adaptive, init={init_workers}, cpu={host_res['cpu_count']})"
+            )
+            out_lines.append(
+                f"SYNTH_CALIBRATION: UNCALIBRATED (estimated_mutants={mutant_count} > {ephemeral_engine.DEFAULT_SYNTH_PILOT_THRESHOLD}; "
+                "run --pilot first for empirical timing, results are checkpointed and reused)"
+            )
+            out_lines.append(
+                f"EXEC_HINT: background=true, timeout_ms={pilot_timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS={worker_desc}"
+            )
+            out_lines.append(
+                f"EXEC_NOTE: pilot runs {pilot_n} stratified mutants plus all pre-checks and persists them to the reusable checkpoint; "
+                "rerun osmp step afterward for an empirically calibrated full-run EXEC_HINT (OSMP_SYNTH_WORKERS adapts automatically to live host resources)"
+            )
+            out_lines.append(f"NEXT: bash {vq} osmp synth {cq} --pilot")
+            out_lines.append(f"FULL_SYNTH_CMD: bash {vq} osmp synth {cq}")
+        else:
+            avg_wo = (verify_elapsed / float(proven_count)) if proven_count > 0 else 5.0
+            estimated_sec = 60.0 + verify_elapsed + float(mutant_count) * max(5.0, avg_wo * 2.0) / float(max(1, init_workers))
+            timeout_ms = ephemeral_engine._recommended_watchdog_timeout_ms(
+                estimated_sec,
+                safety_factor=2.5,
+                floor_sec=600.0,
+            )
+            worker_desc = (
+                f"pinned ({pinned_workers})"
+                if pinned_workers is not None
+                else f"auto (adaptive, init={init_workers}, cpu={host_res['cpu_count']})"
+            )
+            out_lines.append(
+                f"EXEC_HINT: background=true, timeout_ms={timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS={worker_desc}"
+            )
+            out_lines.append(
+                "EXEC_NOTE: timeout_ms is a caller-side watchdog with no artificial cap; "
+                "OSMP_SYNTH_WORKERS adapts automatically to live host CPU/memory/throughput and progress is checkpointed incrementally"
+            )
+            out_lines.append(f"NEXT: bash {vq} osmp synth {cq}")
         return rc, v3_lines, "\n".join(out_lines) + "\n"
 
     if state == "S4_COUNTEREXAMPLE_RULING":
@@ -3086,6 +3184,7 @@ def main(argv=None) -> int:
         print(
             "usage: osmp.py <doctor|probe|step|sign|feedback|done|synth|rule|fold|compile|view|status|review> [change-dir] "
             "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] "
+            "[--pilot [N]] [--time-budget SEC] "
             "[--feedback-json JSON] [--rulings-json JSON | --rulings-file PATH] [--repo DIR] "
             "[--host HOST] [--port PORT] [--no-browser] [--once]"
         )
@@ -3124,7 +3223,75 @@ def main(argv=None) -> int:
         return rc
 
     if subcmd == "synth":
-        rc, lines, out = ephemeral_engine.cmd_synth(change_dir, repo_root=repo)
+        pilot_count = None
+        time_budget_sec = None
+        idx = 2
+        while idx < len(args):
+            tok = args[idx]
+            if tok in ("--repo", "--repo-root"):
+                idx += 2
+                continue
+            if tok == "--pilot":
+                if idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+                    try:
+                        pilot_count = int(args[idx + 1])
+                    except ValueError:
+                        print("usage: osmp.py synth <change-dir> [--pilot [N]] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                        return 2
+                    if pilot_count <= 0:
+                        print("invalid --pilot count: must be > 0", file=sys.stderr)
+                        return 2
+                    idx += 2
+                else:
+                    pilot_count = ephemeral_engine.DEFAULT_SYNTH_PILOT_SIZE
+                    idx += 1
+                continue
+            if tok.startswith("--pilot="):
+                raw_p = tok.split("=", 1)[1].strip()
+                try:
+                    pilot_count = int(raw_p)
+                except ValueError:
+                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                    return 2
+                if pilot_count <= 0:
+                    print("invalid --pilot count: must be > 0", file=sys.stderr)
+                    return 2
+                idx += 1
+                continue
+            if tok == "--time-budget":
+                if idx + 1 >= len(args):
+                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                    return 2
+                try:
+                    time_budget_sec = float(args[idx + 1])
+                except ValueError:
+                    print("invalid --time-budget: must be a positive number of seconds", file=sys.stderr)
+                    return 2
+                if time_budget_sec <= 0:
+                    print("invalid --time-budget: must be > 0", file=sys.stderr)
+                    return 2
+                idx += 2
+                continue
+            if tok.startswith("--time-budget="):
+                raw_b = tok.split("=", 1)[1].strip()
+                try:
+                    time_budget_sec = float(raw_b)
+                except ValueError:
+                    print("invalid --time-budget: must be a positive number of seconds", file=sys.stderr)
+                    return 2
+                if time_budget_sec <= 0:
+                    print("invalid --time-budget: must be > 0", file=sys.stderr)
+                    return 2
+                idx += 1
+                continue
+            print(f"unknown argument for synth: {tok}", file=sys.stderr)
+            return 2
+        rc, lines, out = ephemeral_engine.cmd_synth(
+            change_dir,
+            repo_root=repo,
+            pilot_count=pilot_count,
+            time_budget_sec=time_budget_sec,
+        )
         sys.stdout.write(_render_v3_cli_output(rc, lines, out))
         return rc
 

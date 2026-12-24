@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tokenize
 from collections import deque
@@ -39,7 +40,10 @@ from verdict import fail, ok  # noqa: E402
 MAX_RETRY = 2
 DEFAULT_WO_VERIFY_MAX_SEC = 15.0
 DEFAULT_CORE_SUITE_MAX_SEC = 120.0
-DEFAULT_SYNTH_MAX_WORKERS = 6
+DEFAULT_SYNTH_PILOT_SIZE = 12
+DEFAULT_SYNTH_PILOT_THRESHOLD = 24
+SYNTH_CHECKPOINT_SCHEMA_VERSION = 1
+_CACHED_MEM_TOTAL_MB: float | None = None
 
 _CODE_EXTS = frozenset({
     ".py", ".go", ".rs", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx",
@@ -2421,18 +2425,707 @@ def _order_verify_scripts_for_mutant(
     return [e["script"] for e in matched], [e["script"] for e in unmatched]
 
 
-def _resolve_synth_workers(mutant_count: int) -> int:
+def _sample_host_resources(eph_root: Path | None = None) -> dict:
+    """采集宿主机实时 CPU/负载/内存压力/磁盘余量（纯标准库，无第三方依赖）。"""
+    global _CACHED_MEM_TOTAL_MB
+    cpu_count = max(1, os.cpu_count() or 4)
+    load_1m = 0.0
+    if hasattr(os, "getloadavg"):
+        try:
+            load_1m = max(0.0, float(os.getloadavg()[0]))
+        except OSError:
+            load_1m = 0.0
+    load_ratio = load_1m / float(cpu_count)
+
+    mem_total_mb: float | None = _CACHED_MEM_TOTAL_MB
+    mem_avail_mb: float | None = None
+    vm_pressure_level = 1
+
+    if sys.platform == "darwin":
+        try:
+            if mem_total_mb is None:
+                sp = subprocess.run(
+                    ["sysctl", "-n", "hw.memsize", "kern.memorystatus_vm_pressure_level"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if sp.returncode == 0:
+                    toks = [ln.strip() for ln in (sp.stdout or "").splitlines() if ln.strip()]
+                    if len(toks) >= 1 and toks[0].isdigit():
+                        mem_total_mb = float(int(toks[0])) / (1024.0 * 1024.0)
+                        _CACHED_MEM_TOTAL_MB = mem_total_mb
+                    if len(toks) >= 2 and toks[1].isdigit():
+                        vm_pressure_level = max(1, int(toks[1]))
+            else:
+                sp = subprocess.run(
+                    ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if sp.returncode == 0:
+                    tok = (sp.stdout or "").strip()
+                    if tok.isdigit():
+                        vm_pressure_level = max(1, int(tok))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+        try:
+            vp = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=2)
+            if vp.returncode == 0 and vp.stdout:
+                page_size = 4096
+                m_ps = re.search(r"page size of\s+(\d+)\s+bytes", vp.stdout)
+                if m_ps:
+                    page_size = max(512, int(m_ps.group(1)))
+                avail_pages = 0
+                found_any = False
+                for label in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+                    m_lbl = re.search(rf"^{re.escape(label)}:\s+(\d+)", vp.stdout, flags=re.MULTILINE)
+                    if m_lbl:
+                        avail_pages += int(m_lbl.group(1))
+                        found_any = True
+                if found_any:
+                    mem_avail_mb = float(avail_pages * page_size) / (1024.0 * 1024.0)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    elif sys.platform.startswith("linux"):
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            try:
+                vals: dict[str, int] = {}
+                for ln in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                    m_kv = re.match(r"^([A-Za-z0-9_()]+):\s+(\d+)\s+kB", ln)
+                    if m_kv:
+                        vals[m_kv.group(1)] = int(m_kv.group(2))
+                if "MemTotal" in vals and vals["MemTotal"] > 0:
+                    mem_total_mb = float(vals["MemTotal"]) / 1024.0
+                    _CACHED_MEM_TOTAL_MB = mem_total_mb
+                if "MemAvailable" in vals:
+                    mem_avail_mb = float(vals["MemAvailable"]) / 1024.0
+                elif "MemFree" in vals:
+                    mem_avail_mb = float(
+                        vals.get("MemFree", 0) + vals.get("Buffers", 0) + vals.get("Cached", 0)
+                    ) / 1024.0
+            except OSError:
+                pass
+
+    mem_avail_ratio: float | None = None
+    if mem_total_mb is not None and mem_total_mb > 0 and mem_avail_mb is not None:
+        mem_avail_ratio = min(1.0, max(0.0, mem_avail_mb / mem_total_mb))
+        if sys.platform.startswith("linux"):
+            if mem_avail_ratio < 0.08:
+                vm_pressure_level = 4
+            elif mem_avail_ratio < 0.16:
+                vm_pressure_level = 2
+
+    disk_free_mb: float | None = None
+    if eph_root is not None:
+        try:
+            probe_dir = Path(eph_root)
+            if not probe_dir.exists():
+                probe_dir = probe_dir.parent
+            if probe_dir.exists():
+                disk_free_mb = float(shutil.disk_usage(probe_dir).free) / (1024.0 * 1024.0)
+        except OSError:
+            disk_free_mb = None
+
+    return {
+        "cpu_count": cpu_count,
+        "load_1m": round(load_1m, 2),
+        "load_ratio": round(load_ratio, 3),
+        "mem_total_mb": round(mem_total_mb, 1) if mem_total_mb is not None else None,
+        "mem_avail_mb": round(mem_avail_mb, 1) if mem_avail_mb is not None else None,
+        "mem_avail_ratio": round(mem_avail_ratio, 3) if mem_avail_ratio is not None else None,
+        "vm_pressure_level": vm_pressure_level,
+        "disk_free_mb": round(disk_free_mb, 1) if disk_free_mb is not None else None,
+    }
+
+
+def _estimate_worktree_size_mb(tree_path: Path) -> float:
+    if os.name == "nt" or not Path(tree_path).is_dir():
+        return 0.0
+    try:
+        proc = subprocess.run(
+            ["du", "-sk", str(tree_path)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            first = proc.stdout.strip().split()[0]
+            if first.isdigit():
+                return float(int(first)) / 1024.0
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def _compute_resource_worker_bounds(
+    mutant_count: int,
+    resources: dict,
+    worktree_mb: float = 0.0,
+) -> tuple[int, int]:
+    """根据实时 CPU/负载/内存/磁盘计算 (初始并发, 当前资源上界)，不设人为静态封顶。"""
+    if mutant_count <= 1:
+        return 1, 1
+    cpu_count = max(1, int(resources.get("cpu_count") or os.cpu_count() or 4))
+    load_1m = max(0.0, float(resources.get("load_1m") or 0.0))
+    raw_load_ratio = resources.get("load_ratio")
+    load_ratio = float(raw_load_ratio) if raw_load_ratio is not None else (load_1m / float(cpu_count))
+    vm_pressure = int(resources.get("vm_pressure_level") or 1)
+    mem_total_mb = resources.get("mem_total_mb")
+    mem_avail_mb = resources.get("mem_avail_mb")
+    disk_free_mb = resources.get("disk_free_mb")
+
+    cpu_ceiling = cpu_count
+    if mem_avail_mb is not None:
+        reserve_mb = max(512.0, min(2048.0, float(mem_total_mb or 0.0) * 0.08))
+        raw_mem_slots = max(1, int((float(mem_avail_mb) - reserve_mb) // 512.0))
+        if vm_pressure >= 4:
+            mem_ceiling = 1
+        elif vm_pressure >= 2:
+            mem_ceiling = max(1, min(raw_mem_slots, max(2, cpu_count // 3)))
+        else:
+            mem_ceiling = raw_mem_slots
+    else:
+        if vm_pressure >= 4:
+            mem_ceiling = 1
+        elif vm_pressure >= 2:
+            mem_ceiling = max(1, max(2, cpu_count // 3))
+        else:
+            mem_ceiling = cpu_count
+
+    if disk_free_mb is not None and worktree_mb > 0.0:
+        disk_ceiling = 1 + max(0, int((float(disk_free_mb) - 1024.0) // max(1.0, worktree_mb)))
+    else:
+        disk_ceiling = mutant_count
+
+    ceiling = max(1, min(mutant_count, cpu_ceiling, mem_ceiling, disk_ceiling))
+    idle_cores = max(1, int(math.floor(float(cpu_count) - load_1m * 0.75)))
+    if vm_pressure >= 4:
+        init_w = 1
+    elif vm_pressure >= 2 or load_ratio >= 1.15:
+        init_w = max(1, min(ceiling, max(1, idle_cores // 2)))
+    else:
+        init_w = max(1, min(ceiling, idle_cores, max(2, (cpu_count + 1) // 2)))
+    return init_w, ceiling
+
+
+def _parse_pinned_synth_workers(mutant_count: int) -> int | None:
+    raw = os.environ.get("OSMP_SYNTH_WORKERS", "").strip().lower()
+    if not raw or raw == "auto":
+        return None
+    try:
+        k = int(raw)
+        if k > 0:
+            return max(1, min(k, max(1, mutant_count)))
+    except ValueError:
+        pass
+    return None
+
+
+def _resolve_synth_workers(
+    mutant_count: int,
+    resources: dict | None = None,
+    eph_root: Path | None = None,
+) -> int:
     if mutant_count <= 1:
         return 1
-    raw = os.environ.get("OSMP_SYNTH_WORKERS", "").strip()
-    if raw:
-        try:
-            k = int(raw)
-            if k > 0:
-                return min(k, mutant_count)
-        except ValueError:
-            pass
-    return min(DEFAULT_SYNTH_MAX_WORKERS, max(1, os.cpu_count() or 4), mutant_count)
+    pinned = _parse_pinned_synth_workers(mutant_count)
+    if pinned is not None:
+        return pinned
+    res = resources if resources is not None else _sample_host_resources(eph_root=eph_root)
+    init_w, _ = _compute_resource_worker_bounds(mutant_count, res)
+    return init_w
+
+
+class _AdaptiveWorkerController:
+    """基于实时宿主资源与有效吞吐反馈的 AIMD 自适应并发控制器。"""
+
+    def __init__(
+        self,
+        mutant_count: int,
+        pinned_workers: int | None = None,
+        resource_sampler=None,
+        worktree_mb: float = 0.0,
+        now: float | None = None,
+    ) -> None:
+        self.mutant_count = max(1, int(mutant_count))
+        self.resource_sampler = resource_sampler or _sample_host_resources
+        self.worktree_mb = max(0.0, float(worktree_mb))
+        self.last_resources = dict(self.resource_sampler() or {})
+        self.pinned_workers = (
+            max(1, min(int(pinned_workers), self.mutant_count))
+            if pinned_workers is not None
+            else None
+        )
+        self.adaptive = self.pinned_workers is None and self.mutant_count > 1
+        if self.pinned_workers is not None:
+            init_w = self.pinned_workers
+        else:
+            init_w, _ = _compute_resource_worker_bounds(
+                self.mutant_count, self.last_resources, worktree_mb=self.worktree_mb
+            )
+        self.current_workers = max(1, min(init_w, self.mutant_count))
+        self.peak_workers = self.current_workers
+        self.min_workers = self.current_workers
+        self.scale_up_events = 0
+        self.scale_down_events = 0
+        self.thrash_backoff_events = 0
+        self.thrash_cap: int | None = None
+        self.thrash_cap_ttl = 0
+        self.cooldown_windows = 0
+        self.window_completed = 0
+        self.window_core_sum = 0.0
+        self.window_wall_start = time.monotonic() if now is None else float(now)
+        self.prev_window_workers: int | None = None
+        self.prev_window_tput: float | None = None
+        self.prev_window_mean_core: float | None = None
+        self.last_action = "init"
+
+    def max_pool_workers(self) -> int:
+        if self.pinned_workers is not None:
+            return self.pinned_workers
+        cpu_count = max(1, int(self.last_resources.get("cpu_count") or os.cpu_count() or 4))
+        return max(1, min(self.mutant_count, cpu_count))
+
+    def record_completion(
+        self,
+        core_sec: float,
+        remaining: int,
+        now: float | None = None,
+    ) -> tuple[int, str | None]:
+        cur_now = time.monotonic() if now is None else float(now)
+        self.window_completed += 1
+        self.window_core_sum += max(0.0, float(core_sec))
+        if not self.adaptive:
+            return self.current_workers, None
+
+        elapsed_win = cur_now - self.window_wall_start
+        min_batch = max(3, self.current_workers)
+        if self.window_completed < min_batch and not (self.window_completed >= 2 and elapsed_win >= 5.0):
+            return self.current_workers, None
+
+        res = dict(self.resource_sampler() or {})
+        self.last_resources = res
+        effective_horizon = max(self.current_workers, remaining + self.current_workers, 2)
+        _, live_ceiling = _compute_resource_worker_bounds(
+            effective_horizon, res, worktree_mb=self.worktree_mb
+        )
+        load_ratio = float(res.get("load_ratio") or 0.0)
+        vm_pressure = int(res.get("vm_pressure_level") or 1)
+        mem_avail_ratio = res.get("mem_avail_ratio")
+
+        win_wall = max(0.05, elapsed_win)
+        cur_tput = float(self.window_completed) / win_wall
+        cur_mean_core = self.window_core_sum / float(self.window_completed)
+
+        old_w = self.current_workers
+        new_w = old_w
+        reason: str | None = None
+
+        if vm_pressure >= 4 or (mem_avail_ratio is not None and float(mem_avail_ratio) < 0.08):
+            new_w = max(1, min(max(1, old_w // 2), live_ceiling))
+            if new_w == old_w and old_w > 1:
+                new_w = old_w - 1
+            self.cooldown_windows = 3
+            if new_w < old_w:
+                reason = "mem_critical"
+        elif (
+            (mem_avail_ratio is not None and float(mem_avail_ratio) < 0.16)
+            or load_ratio > 1.35
+            or old_w > live_ceiling
+        ):
+            target_down = min(max(1, old_w - 1), live_ceiling) if (
+                load_ratio > 1.35 or (mem_avail_ratio is not None and float(mem_avail_ratio) < 0.16)
+            ) else live_ceiling
+            new_w = max(1, target_down)
+            self.cooldown_windows = 2
+            if new_w < old_w:
+                reason = "resource_pressure"
+        elif vm_pressure >= 2:
+            # macOS 温和内存压力且可回收内存仍充裕时，维持当前安全档位不继续扩容亦不盲降到 1
+            self.cooldown_windows = max(self.cooldown_windows, 1)
+        elif (
+            self.last_action == "up"
+            and self.prev_window_tput is not None
+            and self.prev_window_tput > 0.0
+            and self.prev_window_workers is not None
+            and old_w > self.prev_window_workers
+            and cur_tput < self.prev_window_tput * 0.85
+            and (
+                load_ratio >= 0.85
+                or (
+                    self.prev_window_mean_core is not None
+                    and self.prev_window_mean_core > 0.0
+                    and cur_mean_core > self.prev_window_mean_core * 1.35
+                )
+            )
+        ):
+            new_w = max(1, self.prev_window_workers)
+            self.thrash_cap = new_w
+            self.thrash_cap_ttl = 6
+            self.cooldown_windows = 2
+            self.thrash_backoff_events += 1
+            reason = "throughput_regression"
+        else:
+            if self.thrash_cap_ttl > 0:
+                self.thrash_cap_ttl -= 1
+                if self.thrash_cap_ttl == 0:
+                    self.thrash_cap = None
+            if self.cooldown_windows > 0:
+                self.cooldown_windows -= 1
+            elif (
+                vm_pressure <= 1
+                and load_ratio < 0.80
+                and (mem_avail_ratio is None or float(mem_avail_ratio) >= 0.22)
+                and remaining > old_w
+            ):
+                cap = live_ceiling
+                if self.thrash_cap is not None and self.thrash_cap_ttl > 0:
+                    cap = min(cap, self.thrash_cap)
+                if old_w < cap:
+                    step = 2 if (load_ratio < 0.45 and old_w + 2 <= cap) else 1
+                    new_w = min(cap, old_w + step)
+                    if new_w > old_w:
+                        reason = "headroom_available"
+
+        if new_w > old_w:
+            self.scale_up_events += 1
+            self.last_action = "up"
+        elif new_w < old_w:
+            self.scale_down_events += 1
+            self.last_action = "down"
+        else:
+            self.last_action = "hold"
+
+        self.current_workers = new_w
+        self.peak_workers = max(self.peak_workers, new_w)
+        self.min_workers = min(self.min_workers, new_w)
+        self.prev_window_workers = old_w
+        self.prev_window_tput = cur_tput
+        self.prev_window_mean_core = cur_mean_core
+        self.window_completed = 0
+        self.window_core_sum = 0.0
+        self.window_wall_start = cur_now
+        return self.current_workers, reason
+
+
+def _synth_checkpoint_path(eph_root: Path) -> Path:
+    return Path(eph_root) / "cache" / "synth_checkpoint.json"
+
+
+def _compute_harness_fingerprint(
+    verify_scripts: list[Path],
+    sym_script: Path | None,
+    pbt_script: Path | None,
+    mutator_script: Path | None,
+) -> str:
+    entries: list[tuple[str, str]] = []
+    for label, sp in (
+        ("symptom_witness", sym_script),
+        ("blind_pbt", pbt_script),
+        ("diff_mutator", mutator_script),
+    ):
+        if sp is not None and Path(sp).is_file():
+            entries.append((label, _sha256_file(Path(sp))))
+    for vs in sorted(verify_scripts, key=lambda p: p.name):
+        if Path(vs).is_file():
+            entries.append((f"verify:{vs.name}", _sha256_file(Path(vs))))
+    raw = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_synth_ctx_key(
+    cand_sha: str,
+    base_commit: str,
+    plan_sha: str,
+    harness_fp: str,
+    baseline_pbt_count: int,
+) -> str:
+    payload = {
+        "schema_version": SYNTH_CHECKPOINT_SCHEMA_VERSION,
+        "cand_sha": cand_sha,
+        "base_commit": base_commit,
+        "plan_sha": plan_sha,
+        "harness_fp": harness_fp,
+        "baseline_pbt_count": int(baseline_pbt_count),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _mutant_content_key(mut_file: str, patch_text: str) -> str:
+    return hashlib.sha256(f"{mut_file}\0{patch_text}".encode("utf-8")).hexdigest()
+
+
+def _compute_percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, pct / 100.0)) * float(len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - float(lo)
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _select_stratified_pilot_indices(
+    pending_indices: list[int],
+    sorted_mutants: list[dict],
+    limit: int,
+) -> list[int]:
+    """按文件分层均衡抽取试跑变异体索引（确定性，避免单文件耗时偏置）。"""
+    if limit <= 0 or len(pending_indices) <= limit:
+        return list(pending_indices)
+    by_file: dict[str, list[int]] = {}
+    for idx in pending_indices:
+        mfile = str(sorted_mutants[idx].get("file") or "")
+        by_file.setdefault(mfile, []).append(idx)
+    files = sorted(by_file.keys())
+    selected: list[int] = []
+    if len(files) >= limit:
+        step = float(len(files)) / float(limit)
+        picked_files: set[int] = set()
+        for i in range(limit):
+            fi = min(len(files) - 1, int(math.floor(i * step)))
+            while fi in picked_files and fi + 1 < len(files):
+                fi += 1
+            picked_files.add(fi)
+            selected.append(by_file[files[fi]][0])
+        return selected
+    cursors = {f: 0 for f in files}
+    while len(selected) < limit:
+        progressed = False
+        for f in files:
+            pos = cursors[f]
+            if pos < len(by_file[f]):
+                selected.append(by_file[f][pos])
+                cursors[f] = pos + 1
+                progressed = True
+                if len(selected) >= limit:
+                    break
+        if not progressed:
+            break
+    return selected
+
+
+def _build_synth_telemetry(
+    ckpt_results: dict[str, dict],
+    total_mutants: int,
+    observed_workers: int,
+    peak_workers: int,
+    min_workers: int,
+    last_run_wall_sec: float,
+    last_run_evaluated: int,
+    scale_up_events: int,
+    scale_down_events: int,
+    thrash_backoff_events: int,
+    last_resources: dict,
+    prev_telemetry: dict | None = None,
+) -> dict:
+    core_secs = sorted(
+        max(0.0, float(entry.get("core_sec", 0.0)))
+        for entry in ckpt_results.values()
+        if isinstance(entry, dict)
+    )
+    evaluated_count = len(ckpt_results)
+    killed_count = sum(1 for entry in ckpt_results.values() if isinstance(entry, dict) and entry.get("killed"))
+    survived_count = max(0, evaluated_count - killed_count)
+    mean_core = (sum(core_secs) / float(len(core_secs))) if core_secs else 0.0
+    p50_core = _compute_percentile(core_secs, 50.0)
+    p90_core = _compute_percentile(core_secs, 90.0)
+
+    prev = prev_telemetry if isinstance(prev_telemetry, dict) else {}
+    cum_wall = float(prev.get("cumulative_wall_sec", 0.0) or 0.0) + max(0.0, float(last_run_wall_sec))
+    cum_eval = int(prev.get("cumulative_evaluated", 0) or 0) + max(0, int(last_run_evaluated))
+    if last_run_evaluated > 0 and last_run_wall_sec > 0.0:
+        recent_wall_per_mut = float(last_run_wall_sec) / float(last_run_evaluated)
+        cum_wall_per_mut = (cum_wall / float(cum_eval)) if cum_eval > 0 else recent_wall_per_mut
+        wall_per_mut = max(recent_wall_per_mut, cum_wall_per_mut) if cum_eval < 20 else cum_wall_per_mut
+    elif prev.get("wall_sec_per_mutant"):
+        wall_per_mut = float(prev["wall_sec_per_mutant"])
+    else:
+        wall_per_mut = mean_core / float(max(1, observed_workers))
+
+    return {
+        "evaluated_count": evaluated_count,
+        "total_mutants": int(total_mutants),
+        "killed_count": killed_count,
+        "survived_count": survived_count,
+        "mean_core_sec": round(mean_core, 3),
+        "p50_core_sec": round(p50_core, 3),
+        "p90_core_sec": round(p90_core, 3),
+        "wall_sec_per_mutant": round(wall_per_mut, 3),
+        "observed_workers": max(1, int(observed_workers)),
+        "peak_workers": max(1, int(peak_workers)),
+        "min_workers": max(1, int(min_workers)),
+        "last_run_wall_sec": round(max(0.0, float(last_run_wall_sec)), 3),
+        "last_run_evaluated": max(0, int(last_run_evaluated)),
+        "cumulative_wall_sec": round(cum_wall, 3),
+        "cumulative_evaluated": cum_eval,
+        "scale_up_events": int(scale_up_events),
+        "scale_down_events": int(scale_down_events),
+        "thrash_backoff_events": int(thrash_backoff_events),
+        "last_resources": dict(last_resources or {}),
+    }
+
+
+def _estimate_remaining_synth_sec(
+    remaining_mutants: int,
+    telemetry: dict,
+    base_suite_elapsed_sec: float = 0.0,
+) -> float:
+    """基于实测单变异体耗时估算剩余墙钟秒数（不做人为封顶）。"""
+    rem = max(0, int(remaining_mutants))
+    overhead = 30.0 + max(0.0, float(base_suite_elapsed_sec or 0.0))
+    if rem == 0:
+        return overhead
+    wall_rate = float(telemetry.get("wall_sec_per_mutant") or 0.0)
+    mean_core = float(telemetry.get("mean_core_sec") or 0.0)
+    p90_core = float(telemetry.get("p90_core_sec") or mean_core)
+    obs_w = max(1, int(telemetry.get("observed_workers") or 1))
+    eval_n = int(telemetry.get("evaluated_count") or 0)
+    if eval_n < 10:
+        core_based = (0.7 * mean_core + 0.3 * p90_core) / float(obs_w)
+    else:
+        core_based = mean_core / float(obs_w)
+    eff_wall_per_mut = max(wall_rate, core_based, 0.05)
+    return overhead + float(rem) * eff_wall_per_mut
+
+
+def _recommended_watchdog_timeout_ms(
+    est_sec: float,
+    safety_factor: float = 1.8,
+    floor_sec: float = 300.0,
+) -> int:
+    """将估算耗时转换为调用方 watchdog 毫秒建议值（不设硬上限封顶）。"""
+    rec_sec = max(float(floor_sec), max(0.0, float(est_sec)) * float(safety_factor))
+    return int(math.ceil(rec_sec) * 1000)
+
+
+def _save_synth_checkpoint(ckpt_path: Path, payload: dict) -> None:
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = ckpt_path.with_name(f"{ckpt_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, ckpt_path)
+
+
+def _load_synth_checkpoint(ckpt_path: Path, expected_ctx_key: str) -> dict | None:
+    if not ckpt_path.is_file():
+        return None
+    try:
+        data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema_version") != SYNTH_CHECKPOINT_SCHEMA_VERSION:
+        return None
+    if data.get("ctx_key") != expected_ctx_key:
+        return None
+    if not isinstance(data.get("results"), dict):
+        return None
+    return data
+
+
+def estimate_substantive_hunk_count(repo: Path, base_commit: str, rel_cdir: str = "") -> int:
+    """统计候选树相对基线的实质代码 Diff Hunk 数量，供未试跑前估算变异规模。"""
+    if not base_commit:
+        return 0
+    try:
+        diff_hunks, _ = _parse_unified0_diff(Path(repo), base_commit, rel_cdir=rel_cdir)
+    except Exception:
+        return 0
+    count = 0
+    for rel_file, hunks in diff_hunks.items():
+        if not _is_code_file(rel_file) or _is_test_file(rel_file):
+            continue
+        count += sum(1 for h in hunks if h.get("substantive"))
+    return count
+
+
+def load_synth_checkpoint_summary(change_dir, repo_root=None) -> dict | None:
+    """读取并校验与当前候选树及全部探针脚本一致的 synth 断点与实测校准摘要。"""
+    import logical_view  # lazy import to avoid circular dependency
+
+    cdir = Path(change_dir).resolve()
+    try:
+        repo = _infer_repo_root(cdir, repo_root)
+        rel_cdir = _rel_change(cdir, repo)
+        plan = plan_ir.load_plan(str(cdir))
+        lock_info = logical_view.lock_status_of(cdir, plan=plan)
+        lock_file = cdir / ".osmp" / "plan.lock.json"
+        if lock_info["status"] != "SIGNED" or not lock_file.is_file():
+            return None
+        lock = json.loads(lock_file.read_text(encoding="utf-8"))
+        base_commit = str(lock.get("base_commit") or "").strip()
+        plan_sha = lock_info["current_sha256"]
+        eph_root = ephemeral_root_of(repo, plan["change"])
+        ckpt_path = _synth_checkpoint_path(eph_root)
+        if not ckpt_path.is_file():
+            return None
+        data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("schema_version") != SYNTH_CHECKPOINT_SCHEMA_VERSION:
+            return None
+        cand_sha = compute_cand_tree_sha256(repo, base_commit, exclude_rel_cdir=rel_cdir)
+        if (
+            data.get("cand_sha") != cand_sha
+            or data.get("plan_sha") != plan_sha
+            or data.get("base_commit") != base_commit
+        ):
+            return None
+        harness_dir = eph_root / "harness"
+        proven_orders = proven_orders_v3(cdir)
+        verify_entries = _collect_proven_verify_entries(harness_dir, proven_orders)
+        verify_scripts = [e["script"] for e in verify_entries]
+        harness_fp = _compute_harness_fingerprint(
+            verify_scripts,
+            _find_harness_script(harness_dir, "symptom_witness"),
+            _find_harness_script(harness_dir, "blind_pbt"),
+            _find_harness_script(harness_dir, "diff_mutator"),
+        )
+        if data.get("harness_fp") != harness_fp:
+            return None
+        results = data.get("results")
+        telemetry = data.get("telemetry")
+        if not isinstance(results, dict) or not isinstance(telemetry, dict):
+            return None
+        total = max(len(results), int(data.get("total_mutants") or 0))
+        completed = len(results)
+        killed = sum(1 for v in results.values() if isinstance(v, dict) and v.get("killed"))
+        return {
+            "total_mutants": total,
+            "completed": completed,
+            "remaining": max(0, total - completed),
+            "killed": killed,
+            "survived": max(0, completed - killed),
+            "base_suite_elapsed_sec": float(data.get("base_suite_elapsed_sec") or 0.0),
+            "telemetry": telemetry,
+            "updated_at": str(data.get("updated_at") or ""),
+        }
+    except Exception:
+        return None
+
+
+def _cleanup_stale_worker_worktrees(repo: Path, eph_root: Path, cache_dir: Path) -> None:
+    """清理上次异常强杀可能遗留的 tree-scratch-<id> 工作树与 pbt-worker-* 目录。"""
+    if eph_root.is_dir():
+        for wt_dir in sorted(eph_root.glob("tree-scratch-*")):
+            if not re.match(r"^tree-scratch-\d+$", wt_dir.name):
+                continue
+            try:
+                _remove_worktree(repo, wt_dir)
+            except Exception:
+                pass
+            if wt_dir.exists():
+                shutil.rmtree(wt_dir, ignore_errors=True)
+    if cache_dir.is_dir():
+        for pbt_dir in sorted(cache_dir.glob("pbt-worker-*")):
+            if pbt_dir.exists():
+                shutil.rmtree(pbt_dir, ignore_errors=True)
 
 
 def _run_blind_pbt(
@@ -2470,6 +3163,13 @@ def _run_blind_pbt(
     return {"executed_cases": cases, "findings": findings}, rc, ""
 
 
+def _script_timeout_for(name: str, default_timeout: int, script_timings: dict[str, float] | None, dynamic: bool) -> int:
+    if not dynamic or not script_timings or name not in script_timings:
+        return int(default_timeout)
+    base_t = max(0.0, float(script_timings[name]))
+    return max(int(default_timeout), int(math.ceil(base_t * 4.0 + 30.0)))
+
+
 def _run_mutation_suite_on_scratch(
     scratch: Path,
     tree_base: Path,
@@ -2483,49 +3183,126 @@ def _run_mutation_suite_on_scratch(
     matched_scripts: list[Path] | None = None,
     unmatched_scripts: list[Path] | None = None,
     pbt_out_dir: Path | None = None,
+    script_timings: dict[str, float] | None = None,
+    timings_out: dict[str, float] | None = None,
+    dynamic_timeout: bool = False,
 ) -> tuple[bool, str]:
+    def _run_verify(vscript: Path) -> tuple[bool, str]:
+        t0 = time.monotonic()
+        vto = _script_timeout_for(vscript.name, timeout, script_timings, dynamic_timeout)
+        vrc, vout, verr = run_harness_script(
+            vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=vto
+        )
+        if timings_out is not None:
+            timings_out[vscript.name] = round(time.monotonic() - t0, 4)
+        if vrc != 0 or not ((vout or "") + (verr or "")).strip():
+            return False, f"{vscript.name} failed (exit={vrc})"
+        return True, ""
+
+    def _run_sym() -> tuple[bool, str]:
+        t0 = time.monotonic()
+        sto = _script_timeout_for(sym_script.name, timeout, script_timings, dynamic_timeout)
+        rc, out, err = run_harness_script(
+            sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=sto
+        )
+        if timings_out is not None:
+            timings_out[sym_script.name] = round(time.monotonic() - t0, 4)
+        if rc != 0 or not ((out or "") + (err or "")).strip():
+            return False, f"symptom_witness failed (exit={rc}): {((out or '') + (err or ''))[-1200:]}"
+        return True, ""
+
+    def _run_pbt() -> tuple[bool, str]:
+        t0 = time.monotonic()
+        pto = _script_timeout_for(pbt_script.name, timeout, script_timings, dynamic_timeout)
+        pbt_data, pbt_rc, pbt_err = _run_blind_pbt(
+            pbt_script, tree_base, scratch, eph_root, harness_dir,
+            timeout=pto, pbt_out_dir=pbt_out_dir,
+        )
+        if timings_out is not None:
+            timings_out[pbt_script.name] = round(time.monotonic() - t0, 4)
+        if pbt_data is None:
+            return False, f"blind_pbt error: {pbt_err}"
+        if len(pbt_data["findings"]) > baseline_pbt_count:
+            return False, f"blind_pbt findings increased ({len(pbt_data['findings'])} > {baseline_pbt_count})"
+        if pbt_rc != 0 and len(pbt_data["findings"]) == 0:
+            return False, f"blind_pbt exited non-zero ({pbt_rc})"
+        return True, ""
+
     if matched_scripts is not None or unmatched_scripts is not None:
         for vscript in (matched_scripts or []):
-            vrc, vout, verr = run_harness_script(vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
-            if vrc != 0 or not ((vout or "") + (verr or "")).strip():
-                return False, f"{vscript.name} failed (exit={vrc})"
-        rc, out, err = run_harness_script(sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
-        if rc != 0 or not ((out or "") + (err or "")).strip():
-            return False, f"symptom_witness failed (exit={rc}): {((out or '') + (err or ''))[-1200:]}"
+            ok_v, msg_v = _run_verify(vscript)
+            if not ok_v:
+                return False, msg_v
+        if script_timings is not None:
+            # 剩余 AND 检查按实测耗时升序短路，与原集合数学等价且避免先跑重型探针
+            tail_checks: list[tuple[float, int, str, str, Path | None]] = []
+            for vscript in (unmatched_scripts or []):
+                tail_checks.append((float(script_timings.get(vscript.name, 5.0)), 0, vscript.name, "verify", vscript))
+            tail_checks.append((float(script_timings.get(sym_script.name, 5.0)), 1, sym_script.name, "symptom", None))
+            tail_checks.append((float(script_timings.get(pbt_script.name, 10.0)), 2, pbt_script.name, "pbt", None))
+            tail_checks.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _cost, _rank, _name, kind, vsp in tail_checks:
+                if kind == "verify" and vsp is not None:
+                    ok_c, msg_c = _run_verify(vsp)
+                elif kind == "symptom":
+                    ok_c, msg_c = _run_sym()
+                else:
+                    ok_c, msg_c = _run_pbt()
+                if not ok_c:
+                    return False, msg_c
+            return True, "all verification checks passed"
+        ok_s, msg_s = _run_sym()
+        if not ok_s:
+            return False, msg_s
         for vscript in (unmatched_scripts or []):
-            vrc, vout, verr = run_harness_script(vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
-            if vrc != 0 or not ((vout or "") + (verr or "")).strip():
-                return False, f"{vscript.name} failed (exit={vrc})"
-    else:
-        rc, out, err = run_harness_script(sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
-        if rc != 0 or not ((out or "") + (err or "")).strip():
-            return False, f"symptom_witness failed (exit={rc}): {((out or '') + (err or ''))[-1200:]}"
-        for vscript in verify_scripts:
-            vrc, vout, verr = run_harness_script(vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=timeout)
-            if vrc != 0 or not ((vout or "") + (verr or "")).strip():
-                return False, f"{vscript.name} failed (exit={vrc})"
-    pbt_data, pbt_rc, pbt_err = _run_blind_pbt(
-        pbt_script, tree_base, scratch, eph_root, harness_dir,
-        timeout=timeout, pbt_out_dir=pbt_out_dir,
-    )
-    if pbt_data is None:
-        return False, f"blind_pbt error: {pbt_err}"
-    if len(pbt_data["findings"]) > baseline_pbt_count:
-        return False, f"blind_pbt findings increased ({len(pbt_data['findings'])} > {baseline_pbt_count})"
-    if pbt_rc != 0 and len(pbt_data["findings"]) == 0:
-        return False, f"blind_pbt exited non-zero ({pbt_rc})"
+            ok_v, msg_v = _run_verify(vscript)
+            if not ok_v:
+                return False, msg_v
+        ok_p, msg_p = _run_pbt()
+        if not ok_p:
+            return False, msg_p
+        return True, "all verification checks passed"
+
+    ok_s, msg_s = _run_sym()
+    if not ok_s:
+        return False, msg_s
+    for vscript in verify_scripts:
+        ok_v, msg_v = _run_verify(vscript)
+        if not ok_v:
+            return False, msg_v
+    ok_p, msg_p = _run_pbt()
+    if not ok_p:
+        return False, msg_p
     return True, "all verification checks passed"
 
 
-def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
-    """执行盲对抗合成与三大语言无关校准器，产出 .osmp/counterexamples.json。"""
+def cmd_synth(
+    change_dir,
+    repo_root=None,
+    pilot_count: int | None = None,
+    time_budget_sec: float | None = None,
+    resource_sampler=None,
+) -> tuple[int, list[str], str]:
+    """执行盲对抗合成与三大语言无关校准器，产出 .osmp/counterexamples.json（支持试跑校准与断点续跑）。"""
     import logical_view  # lazy import to avoid circular dependency
 
+    t_cmd0 = time.monotonic()
+    if time_budget_sec is None:
+        raw_budget = os.environ.get("OSMP_SYNTH_TIME_BUDGET_SEC", "").strip()
+        if raw_budget:
+            try:
+                parsed_b = float(raw_budget)
+                if parsed_b > 0:
+                    time_budget_sec = parsed_b
+            except ValueError:
+                pass
     cdir = Path(change_dir).resolve()
     repo = _infer_repo_root(cdir, repo_root)
     rel_cdir = _rel_change(cdir, repo)
     lines: list[str] = []
-    print(f"SYNTH_PROGRESS phase=start change_dir={cdir}", flush=True)
+    mode_tag = f"pilot={pilot_count}" if (pilot_count is not None and pilot_count > 0) else "full"
+    budget_tag = f" time_budget={time_budget_sec:.1f}s" if (time_budget_sec is not None and time_budget_sec > 0) else ""
+    print(f"SYNTH_PROGRESS phase=start mode={mode_tag}{budget_tag} change_dir={cdir}", flush=True)
 
     try:
         plan = plan_ir.load_plan(str(cdir))
@@ -2934,6 +3711,7 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
     # -----------------------------------------------------------------------
     sym_script = _find_harness_script(dirs["harness"], "symptom_witness")
     sym_bad = 0
+    sym_cand_elapsed = 0.0
     if sym_script is None:
         hard_blocks.append({
             "id": f"HB-SYMPTOM-{len(hard_blocks) + 1:03d}",
@@ -2948,7 +3726,9 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         )
     else:
         rc_b, out_b, err_b = run_harness_script(sym_script, ["--repo", str(tree_base_proj)], cwd=tree_base_proj, eph_root=eph_root)
+        t_sym_c0 = time.monotonic()
         rc_c, out_c, err_c = run_harness_script(sym_script, ["--repo", str(repo)], cwd=repo, eph_root=eph_root)
+        sym_cand_elapsed = time.monotonic() - t_sym_c0
         comb_b = ((out_b or "") + (err_b or "")).strip()
         comb_c = ((out_c or "") + (err_c or "")).strip()
         if rc_b == 0 or not comb_b or rc_c != 0 or not comb_c:
@@ -3055,7 +3835,12 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                 "cand_output": cand_out,
             })
 
-    pbt_data, _, pbt_err = _run_blind_pbt(pbt_script, tree_base_proj, repo, eph_root, dirs["harness"])
+    t_pbt_c0 = time.monotonic()
+    pbt_step2_timeout = max(120, int(math.ceil(sym_cand_elapsed * 4.0 + 60.0)))
+    pbt_data, _, pbt_err = _run_blind_pbt(
+        pbt_script, tree_base_proj, repo, eph_root, dirs["harness"], timeout=pbt_step2_timeout
+    )
+    pbt_cand_elapsed = time.monotonic() - t_pbt_c0
     if pbt_data is None:
         if fail(lines, f"osmp:探针脚本失格 {pbt_err} (✗R46)", "osmp:探针脚本失格") != 0:
             record_attempt(cdir, "synth", False, "; ".join(lines))
@@ -3155,12 +3940,21 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         for e in sorted(verify_entries, key=lambda e: (float(e.get("elapsed_sec", 5.0)), e["script"].name))
     ]
 
-    # Step 3a: 未变异 tree-scratch 全套验证先验全绿
+    # Step 3a: 未变异 tree-scratch 全套验证先验全绿，同时记录各脚本真实基线耗时供 Step 3d 成本排序与动态超时
+    base_script_timings: dict[str, float] = {}
+    for entry in verify_entries:
+        base_script_timings[entry["script"].name] = float(entry.get("elapsed_sec", 5.0))
+    base_suite_elapsed_sec = 0.0
     if sym_script is not None:
+        step3a_timeout = max(120, int(math.ceil(max(sym_cand_elapsed, pbt_cand_elapsed) * 3.0 + 30.0)))
+        t_base_suite0 = time.monotonic()
         base_suite_ok, base_suite_reason = _run_mutation_suite_on_scratch(
             tree_scratch_proj, tree_base_proj, eph_root, dirs["harness"],
-            sym_script, verify_scripts, pbt_script, baseline_pbt_count, timeout=60,
+            sym_script, verify_scripts, pbt_script, baseline_pbt_count,
+            timeout=step3a_timeout,
+            timings_out=base_script_timings,
         )
+        base_suite_elapsed_sec = round(time.monotonic() - t_base_suite0, 3)
         if not base_suite_ok:
             hard_blocks.append({
                 "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
@@ -3398,23 +4192,126 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         record_attempt(cdir, "synth", False, "; ".join(lines))
         return 1, lines, "\n".join(lines) + "\n"
 
-    # Step 3d: 并发应用变异体并在独立 tree-scratch 工作池上执行击杀实测
+    # Step 3d: 资源感知自适应并发 + 增量断点续跑 + 可选小批量试跑/时间片暂停
     calibration["mutants_total"] = len(validated_mutants)
     sorted_mutants = sorted(validated_mutants, key=lambda x: (x["id"], x["file"], x["line"]))
+    mut_keys = [_mutant_content_key(m["file"], m["patch_text"]) for m in sorted_mutants]
     reverse_impact_map = _build_reverse_file_impact_map(cand_graph, repo=tree_scratch_proj)
-    workers = _resolve_synth_workers(len(sorted_mutants))
-    actual_workers = workers
+    harness_fp = _compute_harness_fingerprint(verify_scripts, sym_script, pbt_script, mutator_script)
+    ctx_key = _compute_synth_ctx_key(cand_sha, base_commit, plan_sha, harness_fp, baseline_pbt_count)
+    ckpt_path = _synth_checkpoint_path(eph_root)
+
+    _cleanup_stale_worker_worktrees(repo, eph_root, dirs["cache"])
+
+    prev_ckpt = _load_synth_checkpoint(ckpt_path, ctx_key)
+    prev_telemetry = prev_ckpt.get("telemetry") if isinstance(prev_ckpt, dict) else None
+    valid_mut_key_set = set(mut_keys)
+    ckpt_results: dict[str, dict] = {}
+    if isinstance(prev_ckpt, dict) and isinstance(prev_ckpt.get("results"), dict):
+        for mk, entry in prev_ckpt["results"].items():
+            if mk in valid_mut_key_set and isinstance(entry, dict) and "killed" in entry:
+                ckpt_results[mk] = dict(entry)
+
+    results_by_idx: dict[int, bool] = {}
+    for idx, mk in enumerate(mut_keys):
+        if mk in ckpt_results:
+            results_by_idx[idx] = bool(ckpt_results[mk]["killed"])
+    reused_count = len(results_by_idx)
+    pending_indices = [idx for idx in range(len(sorted_mutants)) if idx not in results_by_idx]
+
+    if reused_count > 0:
+        print(
+            f"SYNTH_PROGRESS phase=resume cached={reused_count}/{len(sorted_mutants)} remaining={len(pending_indices)}",
+            flush=True,
+        )
+
+    is_pilot_run = False
+    if pilot_count is not None and pilot_count > 0 and len(pending_indices) > pilot_count:
+        is_pilot_run = True
+        target_indices = _select_stratified_pilot_indices(pending_indices, sorted_mutants, pilot_count)
+    else:
+        target_indices = list(pending_indices)
+
+    pinned_workers = _parse_pinned_synth_workers(max(1, len(target_indices) or len(sorted_mutants)))
+    active_sampler = resource_sampler or (lambda: _sample_host_resources(eph_root=eph_root))
+    worktree_mb = _estimate_worktree_size_mb(tree_scratch_proj) if len(target_indices) > 1 else 0.0
+    controller = _AdaptiveWorkerController(
+        mutant_count=max(1, len(target_indices)),
+        pinned_workers=pinned_workers,
+        resource_sampler=active_sampler,
+        worktree_mb=worktree_mb,
+    )
+
     t_synth0 = time.monotonic()
-    print(f"SYNTH_PROGRESS phase=kill mutants={len(sorted_mutants)} workers={workers}", flush=True)
+    mode_label = "pinned" if pinned_workers is not None else "adaptive"
+    res0 = controller.last_resources
+    print(
+        f"SYNTH_PROGRESS phase=kill mutants={len(sorted_mutants)} cached={reused_count} "
+        f"target={len(target_indices)} workers={controller.current_workers} mode={mode_label} "
+        f"cpu={res0.get('cpu_count')} load={res0.get('load_1m')} "
+        f"mem_avail_mb={res0.get('mem_avail_mb')} vm_pressure={res0.get('vm_pressure_level')}",
+        flush=True,
+    )
 
     extra_worktrees: list[Path] = []
     extra_pbt_dirs: list[Path] = []
     slot_queue: _queue_mod.Queue = _queue_mod.Queue()
-    results_by_idx: dict[int, bool] = {}
+    evaluated_now = 0
+    actual_peak_in_flight = 0
+    paused_by_budget = False
+    interrupted_by_signal = False
+    stop_requested = threading.Event()
 
-    def _eval_mutant(idx_and_mut: tuple[int, dict]) -> tuple[int, bool]:
-        idx, mut = idx_and_mut
-        w_proj, w_snap, w_pbt_dir = slot_queue.get()
+    def _build_ckpt_payload(run_wall_sec: float, eval_n: int) -> tuple[dict, dict]:
+        obs_w = max(1, controller.current_workers)
+        peak_w = max(controller.peak_workers, actual_peak_in_flight, 1)
+        min_w = max(1, controller.min_workers)
+        if eval_n == 0 and isinstance(prev_telemetry, dict):
+            obs_w = int(prev_telemetry.get("observed_workers") or obs_w)
+            peak_w = int(prev_telemetry.get("peak_workers") or peak_w)
+            min_w = int(prev_telemetry.get("min_workers") or min_w)
+        tel = _build_synth_telemetry(
+            ckpt_results=ckpt_results,
+            total_mutants=len(sorted_mutants),
+            observed_workers=obs_w,
+            peak_workers=peak_w,
+            min_workers=min_w,
+            last_run_wall_sec=run_wall_sec,
+            last_run_evaluated=eval_n,
+            scale_up_events=controller.scale_up_events,
+            scale_down_events=controller.scale_down_events,
+            thrash_backoff_events=controller.thrash_backoff_events,
+            last_resources=controller.last_resources,
+            prev_telemetry=prev_telemetry,
+        )
+        payload = {
+            "schema_version": SYNTH_CHECKPOINT_SCHEMA_VERSION,
+            "ctx_key": ctx_key,
+            "cand_sha": cand_sha,
+            "plan_sha": plan_sha,
+            "base_commit": base_commit,
+            "harness_fp": harness_fp,
+            "updated_at": _utc_now(),
+            "total_mutants": len(sorted_mutants),
+            "base_suite_elapsed_sec": base_suite_elapsed_sec,
+            "script_baseline_sec": base_script_timings,
+            "results": ckpt_results,
+            "telemetry": tel,
+        }
+        return payload, tel
+
+    def _flush_checkpoint(run_wall_sec: float, eval_n: int) -> dict:
+        payload, tel = _build_ckpt_payload(run_wall_sec, eval_n)
+        try:
+            _save_synth_checkpoint(ckpt_path, payload)
+        except OSError:
+            pass
+        return tel
+
+    def _eval_mutant(idx: int, slot: tuple[int, Path, dict, Path]) -> tuple[int, bool, float, str]:
+        _slot_id, w_proj, w_snap, w_pbt_dir = slot
+        mut = sorted_mutants[idx]
+        t_m0 = time.monotonic()
         try:
             apply_cmd = [
                 "git", "-C", str(w_proj), "apply",
@@ -3424,8 +4321,9 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
             try:
                 proc = subprocess.run(apply_cmd, capture_output=True, text=True)
                 if proc.returncode != 0:
-                    return idx, True
+                    return idx, True, time.monotonic() - t_m0, "apply_failed"
                 suite_passed = False
+                suite_reason = ""
                 if sym_script is not None:
                     mut_rel = _norm_rel(mut["file"])
                     matched_s, unmatched_s = _order_verify_scripts_for_mutant(
@@ -3433,47 +4331,168 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                         mut["file"],
                         impacted_files=reverse_impact_map.get(mut_rel, {mut_rel}),
                     )
-                    suite_passed, _ = _run_mutation_suite_on_scratch(
+                    suite_passed, suite_reason = _run_mutation_suite_on_scratch(
                         w_proj, tree_base_proj, eph_root, dirs["harness"],
                         sym_script, verify_scripts, pbt_script, baseline_pbt_count,
                         timeout=30,
                         matched_scripts=matched_s,
                         unmatched_scripts=unmatched_s,
                         pbt_out_dir=w_pbt_dir,
+                        script_timings=base_script_timings,
+                        dynamic_timeout=True,
                     )
-                return idx, (not suite_passed)
+                killer_tag = "" if suite_passed else (suite_reason.split()[0] if suite_reason else "killed")
+                return idx, (not suite_passed), time.monotonic() - t_m0, killer_tag
             finally:
                 _restore_scratch_files(w_proj, [mut["file"]], w_snap, tree_base_proj)
         finally:
-            slot_queue.put((w_proj, w_snap, w_pbt_dir))
+            slot_queue.put(slot)
+
+    prev_sigterm = None
+    sigterm_installed = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        try:
+            def _handle_sigterm(_signum, _frame):
+                stop_requested.set()
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            sigterm_installed = True
+        except (ValueError, OSError):
+            sigterm_installed = False
 
     try:
-        if workers > 1:
+        if target_indices:
             pbt_dir_0 = dirs["cache"] / "pbt-worker-0"
             pbt_dir_0.mkdir(parents=True, exist_ok=True)
             extra_pbt_dirs.append(pbt_dir_0)
-            slot_queue.put((tree_scratch_proj, cand_snapshot, pbt_dir_0))
-            for w_idx in range(1, workers):
+            slot_queue.put((0, tree_scratch_proj, cand_snapshot, pbt_dir_0))
+            provisioned_slots = 1
+            pool_max = max(1, controller.max_pool_workers())
+            provision_ceiling = pool_max
+
+            def _maybe_provision_slot() -> bool:
+                nonlocal provisioned_slots, provision_ceiling
+                if provisioned_slots >= provision_ceiling:
+                    return False
+                w_idx = provisioned_slots
                 wt_dir = eph_root / f"tree-scratch-{w_idx}"
                 extra_worktrees.append(wt_dir)
                 w_ok, _w_err, w_snap = _sync_cand_to_scratch(repo, wt_dir, base_commit, rel_cdir)
                 if not w_ok:
-                    continue
+                    provision_ceiling = provisioned_slots
+                    return False
                 w_proj = _worktree_project_root(wt_dir, repo)
                 w_pbt_dir = dirs["cache"] / f"pbt-worker-{w_idx}"
                 w_pbt_dir.mkdir(parents=True, exist_ok=True)
                 extra_pbt_dirs.append(w_pbt_dir)
-                slot_queue.put((w_proj, w_snap, w_pbt_dir))
-            actual_workers = slot_queue.qsize()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=actual_workers) as pool:
-                for idx, is_killed in pool.map(_eval_mutant, enumerate(sorted_mutants)):
-                    results_by_idx[idx] = is_killed
-        elif sorted_mutants:
-            slot_queue.put((tree_scratch_proj, cand_snapshot, None))
-            for idx, mut in enumerate(sorted_mutants):
-                r_idx, is_killed = _eval_mutant((idx, mut))
-                results_by_idx[r_idx] = is_killed
+                slot_queue.put((w_idx, w_proj, w_snap, w_pbt_dir))
+                provisioned_slots += 1
+                return True
+
+            next_pos = 0
+            in_flight: dict[concurrent.futures.Future, int] = {}
+            last_flush_ts = time.monotonic()
+            last_log_ts = last_flush_ts
+            progress_stride = max(1, min(10, max(1, len(target_indices) // 10)))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=pool_max) as pool:
+                while next_pos < len(target_indices) or in_flight:
+                    if stop_requested.is_set():
+                        interrupted_by_signal = True
+                    elif (
+                        time_budget_sec is not None
+                        and time_budget_sec > 0
+                        and evaluated_now > 0
+                        and (time.monotonic() - t_cmd0) >= time_budget_sec
+                    ):
+                        paused_by_budget = True
+
+                    if not interrupted_by_signal and not paused_by_budget:
+                        desired_w = min(controller.current_workers, provision_ceiling)
+                        while next_pos < len(target_indices) and len(in_flight) < desired_w:
+                            try:
+                                slot = slot_queue.get_nowait()
+                            except _queue_mod.Empty:
+                                if provisioned_slots < desired_w and _maybe_provision_slot():
+                                    slot = slot_queue.get_nowait()
+                                else:
+                                    break
+                            m_idx = target_indices[next_pos]
+                            next_pos += 1
+                            fut = pool.submit(_eval_mutant, m_idx, slot)
+                            in_flight[fut] = m_idx
+                            if len(in_flight) > actual_peak_in_flight:
+                                actual_peak_in_flight = len(in_flight)
+
+                    if not in_flight:
+                        break
+
+                    done_set, _ = concurrent.futures.wait(
+                        list(in_flight.keys()),
+                        timeout=1.0,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for fut in done_set:
+                        in_flight.pop(fut, None)
+                        r_idx, is_killed, core_sec, killer_tag = fut.result()
+                        results_by_idx[r_idx] = is_killed
+                        m_obj = sorted_mutants[r_idx]
+                        ckpt_results[mut_keys[r_idx]] = {
+                            "id": m_obj["id"],
+                            "file": m_obj["file"],
+                            "line": m_obj["line"],
+                            "killed": bool(is_killed),
+                            "core_sec": round(core_sec, 4),
+                            "killer": killer_tag,
+                        }
+                        evaluated_now += 1
+                        now_ts = time.monotonic()
+                        rem_target = max(0, len(target_indices) - evaluated_now)
+                        old_w = controller.current_workers
+                        new_w, adapt_reason = controller.record_completion(
+                            core_sec,
+                            remaining=rem_target,
+                            now=now_ts,
+                        )
+                        if adapt_reason:
+                            ar = controller.last_resources
+                            print(
+                                f"SYNTH_PROGRESS phase=adapt workers={old_w}->{new_w} reason={adapt_reason} "
+                                f"load_ratio={ar.get('load_ratio')} vm_pressure={ar.get('vm_pressure_level')} "
+                                f"mem_avail_mb={ar.get('mem_avail_mb')}",
+                                flush=True,
+                            )
+                        if (now_ts - last_flush_ts) >= 1.0 or evaluated_now == len(target_indices):
+                            _flush_checkpoint(now_ts - t_synth0, evaluated_now)
+                            last_flush_ts = now_ts
+                        if (
+                            (evaluated_now % progress_stride == 0)
+                            or (now_ts - last_log_ts) >= 10.0
+                            or evaluated_now == len(target_indices)
+                        ):
+                            cur_done = len(results_by_idx)
+                            cur_killed = sum(1 for v in results_by_idx.values() if v)
+                            cur_survived = cur_done - cur_killed
+                            elapsed_run = max(0.05, now_ts - t_synth0)
+                            rate_pm = float(evaluated_now) * 60.0 / elapsed_run
+                            rem_all = max(0, len(sorted_mutants) - cur_done)
+                            eta_s = (float(rem_all) * elapsed_run / float(evaluated_now)) if evaluated_now > 0 else 0.0
+                            print(
+                                f"SYNTH_PROGRESS phase=kill done={cur_done}/{len(sorted_mutants)} "
+                                f"killed={cur_killed} survived={cur_survived} workers={controller.current_workers} "
+                                f"rate={rate_pm:.1f}/min eta={int(round(eta_s))}s",
+                                flush=True,
+                            )
+                            last_log_ts = now_ts
+    except KeyboardInterrupt:
+        if sorted_mutants:
+            _flush_checkpoint(time.monotonic() - t_synth0, evaluated_now)
+        raise
     finally:
+        if sigterm_installed and prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
         for wt_dir in extra_worktrees:
             try:
                 _remove_worktree(repo, wt_dir)
@@ -3484,6 +4503,79 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         for pbt_dir in extra_pbt_dirs:
             if pbt_dir.exists():
                 shutil.rmtree(pbt_dir, ignore_errors=True)
+
+    run_wall_sec = max(0.0, time.monotonic() - t_synth0)
+    final_telemetry = (
+        _flush_checkpoint(run_wall_sec, evaluated_now)
+        if sorted_mutants
+        else _build_ckpt_payload(run_wall_sec, evaluated_now)[1]
+    )
+
+    if len(results_by_idx) < len(sorted_mutants):
+        done_n = len(results_by_idx)
+        rem_n = len(sorted_mutants) - done_n
+        killed_so_far = sum(1 for v in results_by_idx.values() if v)
+        kill_pct = (100.0 * float(killed_so_far) / float(done_n)) if done_n > 0 else 0.0
+        est_rem_sec = _estimate_remaining_synth_sec(
+            rem_n,
+            final_telemetry,
+            base_suite_elapsed_sec=base_suite_elapsed_sec,
+        )
+        rec_timeout_ms = _recommended_watchdog_timeout_ms(est_rem_sec, safety_factor=1.8, floor_sec=300.0)
+        obs_w = int(final_telemetry.get("observed_workers") or controller.current_workers)
+        peak_w = int(final_telemetry.get("peak_workers") or controller.peak_workers)
+        min_w = int(final_telemetry.get("min_workers") or controller.min_workers)
+        worker_desc = (
+            f"pinned ({pinned_workers})"
+            if pinned_workers is not None
+            else f"auto (adaptive, observed={obs_w}, peak={peak_w}, min={min_w})"
+        )
+        if interrupted_by_signal:
+            status_header = "SYNTH: INTERRUPTED_CHECKPOINT_SAVED"
+            phase_done = "interrupted"
+            ret_rc = 143
+        elif is_pilot_run and not paused_by_budget:
+            status_header = "SYNTH: PILOT_OK"
+            phase_done = "pilot_done"
+            ret_rc = 0
+        else:
+            status_header = "SYNTH: CHECKPOINT_PAUSED"
+            phase_done = "paused"
+            ret_rc = 0
+        print(
+            f"SYNTH_PROGRESS phase={phase_done} completed={done_n}/{len(sorted_mutants)} "
+            f"remaining={rem_n} est_remaining_sec={int(round(est_rem_sec))}",
+            flush=True,
+        )
+        partial_lines = [
+            status_header,
+            f"CHANGE: {plan['change']}",
+            f"CAND_TREE_SHA256: {cand_sha}",
+            f"PILOT_EVALUATED: {evaluated_now}",
+            f"CHECKPOINT_COMPLETED: {done_n}/{len(sorted_mutants)}",
+            f"REMAINING_MUTANTS: {rem_n}",
+            f"PILOT_KILL_RATE: {killed_so_far}/{done_n} ({kill_pct:.1f}%)",
+            (
+                f"MEASURED_CORE_SEC_PER_MUTANT: mean={final_telemetry['mean_core_sec']:.2f} "
+                f"p50={final_telemetry['p50_core_sec']:.2f} p90={final_telemetry['p90_core_sec']:.2f}"
+            ),
+            (
+                f"MEASURED_WALL_SEC_PER_MUTANT: {final_telemetry['wall_sec_per_mutant']:.2f} "
+                f"(workers={obs_w}, peak={peak_w}, min={min_w}, scale_up={controller.scale_up_events}, scale_down={controller.scale_down_events})"
+            ),
+            f"ESTIMATED_REMAINING_SEC: {int(round(est_rem_sec))}",
+            f"EXEC_HINT: background=true, timeout_ms={rec_timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS={worker_desc}",
+            "EXEC_NOTE: completed mutants are persisted in reusable checkpoint; timeout_ms has no artificial cap (optional: pass --time-budget <sec> for bounded resumable slices)",
+            f"NEXT: bash {shlex.quote(str(Path(_SCRIPTS_DIR) / 'validate.sh'))} osmp synth {shlex.quote(str(cdir))}",
+        ]
+        if ret_rc == 0:
+            ok(
+                lines,
+                f"osmp:变异试跑与断点校准完成 completed={done_n}/{len(sorted_mutants)} remaining={rem_n} est_remaining_sec={int(round(est_rem_sec))}",
+                "osmp:试跑校准完成",
+            )
+            partial_lines.extend(lines)
+        return ret_rc, lines, "\n".join(partial_lines) + "\n"
 
     eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
     min_kill_rate = _resolve_min_mutation_kill_rate(plan, eff_cs)
@@ -3533,10 +4625,25 @@ def cmd_synth(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                     "cand_output": "actual: verification suite passed (mutant survived)",
                 })
 
+    if pinned_workers is not None:
+        reported_workers = min(pinned_workers, max(1, len(sorted_mutants)))
+    elif evaluated_now > 0:
+        reported_workers = max(1, actual_peak_in_flight or controller.peak_workers)
+    else:
+        reported_workers = max(1, int(final_telemetry.get("peak_workers") or controller.peak_workers or 1))
+
     calibration["mutants_killed"] = killed
     calibration["mutants_survived"] = survived
-    calibration["synth_workers"] = actual_workers
-    calibration["synth_elapsed_sec"] = round(time.monotonic() - t_synth0, 3)
+    calibration["synth_workers"] = reported_workers
+    calibration["synth_workers_mode"] = mode_label
+    calibration["synth_workers_min"] = int(final_telemetry.get("min_workers", reported_workers))
+    calibration["synth_workers_peak"] = int(final_telemetry.get("peak_workers", reported_workers))
+    calibration["synth_checkpoint_reused"] = reused_count
+    calibration["synth_wall_sec_per_mutant"] = float(final_telemetry.get("wall_sec_per_mutant", 0.0))
+    calibration["synth_core_sec_mean"] = float(final_telemetry.get("mean_core_sec", 0.0))
+    calibration["synth_core_sec_p50"] = float(final_telemetry.get("p50_core_sec", 0.0))
+    calibration["synth_core_sec_p90"] = float(final_telemetry.get("p90_core_sec", 0.0))
+    calibration["synth_elapsed_sec"] = round(run_wall_sec, 3)
 
     if eff_cs is not None:
         ci_ok, ci_err = plan_ir.verify_core_suite_ci_wiring(eff_cs, repo)
