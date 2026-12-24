@@ -2115,6 +2115,40 @@ def _derive_symbol_law_target(rel_file: str, line_no: int, cand_syms_by_file: di
     return f"{rf}#{short_name}" if short_name else rf
 
 
+def _prune_empty_scratch_ancestors(
+    scratch_root: Path,
+    deleted_rels: list[str],
+    cand_root: Path | None = None,
+) -> None:
+    if not deleted_rels:
+        return
+    try:
+        root_res = scratch_root.resolve()
+    except OSError:
+        return
+    cand_ancestors: set[str] = set()
+    for rel in deleted_rels:
+        parts = [p for p in _norm_rel(rel).split("/") if p]
+        for depth in range(1, len(parts)):
+            cand_ancestors.add("/".join(parts[:depth]))
+    for rel_dir in sorted(cand_ancestors, key=lambda p: (-p.count("/"), p)):
+        if cand_root is not None and (cand_root / rel_dir).exists():
+            continue
+        dst_dir = scratch_root / rel_dir
+        if not dst_dir.is_dir() or dst_dir.is_symlink():
+            continue
+        try:
+            dst_res = dst_dir.resolve()
+        except OSError:
+            continue
+        if dst_res == root_res or root_res not in dst_res.parents:
+            continue
+        try:
+            dst_dir.rmdir()
+        except OSError:
+            continue
+
+
 def _sync_cand_to_scratch(repo: Path, scratch: Path, base_commit: str, rel_cdir: str) -> tuple[bool, str, dict[str, bytes | None]]:
     ok_wt, err_wt = _ensure_worktree_at(repo, scratch, base_commit, reuse_if_clean=False)
     if not ok_wt:
@@ -2122,6 +2156,7 @@ def _sync_cand_to_scratch(repo: Path, scratch: Path, base_commit: str, rel_cdir:
     scratch_proj = _worktree_project_root(scratch, repo)
     changed = _candidate_changed_files(repo, base_commit, rel_cdir=rel_cdir)
     snapshot: dict[str, bytes | None] = {}
+    deleted_rels: list[str] = []
     for rel in changed:
         src = repo / rel
         dst = scratch_proj / rel
@@ -2137,18 +2172,22 @@ def _sync_cand_to_scratch(repo: Path, scratch: Path, base_commit: str, rel_cdir:
         else:
             if dst.is_file() or dst.is_symlink():
                 dst.unlink()
+            deleted_rels.append(rel)
             snapshot[rel] = None
+    _prune_empty_scratch_ancestors(scratch_proj, deleted_rels, cand_root=repo)
     return True, "", snapshot
 
 
 def _restore_scratch_files(scratch: Path, rel_files: list[str], snapshot: dict[str, bytes | None], base_tree: Path) -> None:
+    unlinked_rels: list[str] = []
     for rel in rel_files:
         dst = scratch / rel
         if rel in snapshot:
             raw = snapshot[rel]
             if raw is None:
-                if dst.exists():
+                if dst.exists() or dst.is_symlink():
                     dst.unlink()
+                unlinked_rels.append(rel)
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(raw)
@@ -2157,8 +2196,10 @@ def _restore_scratch_files(scratch: Path, rel_files: list[str], snapshot: dict[s
             if src_base.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(src_base.read_bytes())
-            elif dst.exists():
+            elif dst.exists() or dst.is_symlink():
                 dst.unlink()
+                unlinked_rels.append(rel)
+    _prune_empty_scratch_ancestors(scratch, unlinked_rels)
 
 
 def _collect_proven_verify_scripts(harness_dir: Path, proven_orders: dict[str, dict]) -> list[Path]:

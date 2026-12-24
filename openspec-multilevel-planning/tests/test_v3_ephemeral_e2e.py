@@ -2971,6 +2971,41 @@ sys.exit(0 if fee == 5 else 1)
         l_rc, l_lines, _ = ephemeral_engine.done_v3(cdir, by_file["src/ledger.py"], repo_root=self.repo)
         self.assertEqual(l_rc, 0, f"后交兄弟单应通过: {l_lines}")
 
+    def test_sync_cand_to_scratch_prunes_deleted_nested_directories(self):
+        env, _ = self._seed_base_repo(include_app=True, include_legacy_test=False)
+        for rel in (
+            "retired/sub_a/dead_one.py",
+            "retired/sub_b/deep/dead_two.py",
+            "src/keep_dir/old_mod.py",
+        ):
+            fp = self.repo / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text("X = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=self.repo, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add-retired-tree"], cwd=self.repo, env=env, check=True)
+        base_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, env=env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        shutil.rmtree(self.repo / "retired")
+        (self.repo / "src" / "keep_dir" / "old_mod.py").unlink()
+        (self.repo / "src" / "keep_dir" / "new_mod.py").write_text("Y = 2\n", encoding="utf-8")
+
+        scratch = self.eph_base / "scratch-prune-check"
+        ok_sync, err_sync, snap = ephemeral_engine._sync_cand_to_scratch(
+            self.repo, scratch, base_head, rel_cdir="openspec/changes/demo"
+        )
+        self.assertTrue(ok_sync, err_sync)
+        self.assertFalse((scratch / "retired").exists(), "已整棵移除的多层退役目录不应在 tree-scratch 残留空壳")
+        self.assertTrue((scratch / "src" / "keep_dir" / "new_mod.py").is_file())
+        self.assertFalse((scratch / "src" / "keep_dir" / "old_mod.py").exists())
+
+        transient = scratch / "retired" / "sub_a" / "dead_one.py"
+        transient.parent.mkdir(parents=True, exist_ok=True)
+        transient.write_text("MUT = 1\n", encoding="utf-8")
+        ephemeral_engine._restore_scratch_files(scratch, ["retired/sub_a/dead_one.py"], snap, self.repo)
+        self.assertFalse((scratch / "retired").exists(), "_restore_scratch_files 还原后亦应清理空目录壳")
+
 
 if __name__ == "__main__":
     unittest.main()
