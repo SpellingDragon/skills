@@ -933,7 +933,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
             worker_desc = (
                 f"pinned ({pinned_workers})"
                 if pinned_workers is not None
-                else f"auto (adaptive, observed={obs_w}, cpu={host_res['cpu_count']})"
+                else f"auto (adaptive<=80%, pow2, observed={obs_w}, cpu={host_res['cpu_count']})"
             )
             out_lines.append(
                 f"SYNTH_CHECKPOINT: completed={completed}/{total} remaining={remaining} "
@@ -966,7 +966,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
             worker_desc = (
                 f"pinned ({pinned_workers})"
                 if pinned_workers is not None
-                else f"auto (adaptive, init={init_workers}, cpu={host_res['cpu_count']})"
+                else f"auto (adaptive<=80%, pow2, init={init_workers}, cpu={host_res['cpu_count']})"
             )
             out_lines.append(
                 f"SYNTH_CALIBRATION: UNCALIBRATED (estimated_mutants={mutant_count} > {ephemeral_engine.DEFAULT_SYNTH_PILOT_THRESHOLD}; "
@@ -992,7 +992,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
             worker_desc = (
                 f"pinned ({pinned_workers})"
                 if pinned_workers is not None
-                else f"auto (adaptive, init={init_workers}, cpu={host_res['cpu_count']})"
+                else f"auto (adaptive<=80%, pow2, init={init_workers}, cpu={host_res['cpu_count']})"
             )
             out_lines.append(
                 f"EXEC_HINT: background=true, timeout_ms={timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS={worker_desc}"

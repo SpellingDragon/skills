@@ -3009,7 +3009,7 @@ sys.exit(0 if fee == 5 else 1)
         self.assertFalse((scratch / "retired").exists(), "_restore_scratch_files 还原后亦应清理空目录壳")
 
     def test_adaptive_worker_controller_resource_scaling_and_no_cap(self):
-        # 1) 空闲 24 核宿主机：突破旧 6 并发硬顶，可按资源与吞吐持续扩容
+        # 1) 空闲 24 核宿主机：按 80% 总资源红线与向下取整 2 的次幂计算 (init=8, ceiling=16)，突破旧 6 并发硬顶
         idle_24 = {
             "cpu_count": 24,
             "load_1m": 1.2,
@@ -3021,9 +3021,62 @@ sys.exit(0 if fee == 5 else 1)
             "disk_free_mb": 200000.0,
         }
         init_w, ceiling_w = ephemeral_engine._compute_resource_worker_bounds(100, idle_24)
-        self.assertEqual(ceiling_w, 24, "高核空闲机器不应被旧 6 并发上限封顶")
-        self.assertGreater(init_w, 6, f"24 核空闲宿主机初始并发应大于 6: {init_w}")
+        self.assertEqual(ceiling_w, 16, "24 核按 80% 总资源向下取整 2 的次幂应为 16")
+        self.assertEqual(init_w, 8, f"24 核空闲宿主机按纯相对剩余余量向下取整 2 的次幂初始并发应为 8: {init_w}")
 
+        for cores, expected_cap in ((4, 2), (6, 4), (8, 4), (10, 8), (12, 8), (16, 8), (24, 16), (64, 32)):
+            _, cap_c = ephemeral_engine._compute_resource_worker_bounds(
+                200,
+                {
+                    "cpu_count": cores,
+                    "load_1m": 0.0,
+                    "load_ratio": 0.0,
+                    "mem_avail_ratio": 0.90,
+                    "vm_pressure_level": 1,
+                },
+            )
+            self.assertEqual(cap_c, expected_cap, f"{cores} 核 80% 总资源向下取整 2 的次幂上界不符")
+
+        # 2) 纯相对内存比例尺度不变性：绝不设 2GB 保留上限或 512MB/worker 绝对值假定
+        small_4g = {
+            "cpu_count": 16,
+            "load_1m": 1.6,
+            "load_ratio": 0.10,
+            "mem_total_mb": 4096.0,
+            "mem_avail_mb": 2048.0,
+            "mem_avail_ratio": 0.50,
+            "vm_pressure_level": 1,
+        }
+        big_256g = {
+            "cpu_count": 16,
+            "load_1m": 1.6,
+            "load_ratio": 0.10,
+            "mem_total_mb": 262144.0,
+            "mem_avail_mb": 131072.0,
+            "mem_avail_ratio": 0.50,
+            "vm_pressure_level": 1,
+        }
+        self.assertEqual(
+            ephemeral_engine._compute_resource_worker_bounds(100, small_4g),
+            ephemeral_engine._compute_resource_worker_bounds(100, big_256g),
+            "相同资源相对比例下 4GB 与 256GB 宿主机并发建议必须完全一致",
+        )
+        # 256GB 机器已用 85% 内存（剩余 38.4GB）也必须遵守 80% 相对红线，不能被旧 2GB 上限误判放行
+        over_256g = {**big_256g, "mem_avail_mb": 39321.6, "mem_avail_ratio": 0.15}
+        over_init, _ = ephemeral_engine._compute_resource_worker_bounds(100, over_256g)
+        self.assertEqual(over_init, 1, "内存相对利用率超过 80% 时无论剩余绝对 GB 多大都应从 1 起步")
+
+        # 3) 磁盘预算同样采用 80% 可用空间纯相对比例（移除旧 1024MB 绝对保留），且结果向下取整 2 的次幂
+        _, disk_cap_500 = ephemeral_engine._compute_resource_worker_bounds(
+            100, {**idle_24, "disk_free_mb": 500.0}, worktree_mb=50.0
+        )
+        self.assertEqual(disk_cap_500, 8, "500MB 可用盘 × 80% / 50MB + 1 = 9 -> 向下取整 2 的次幂应为 8")
+        _, disk_cap_200 = ephemeral_engine._compute_resource_worker_bounds(
+            100, {**idle_24, "disk_free_mb": 200.0}, worktree_mb=50.0
+        )
+        self.assertEqual(disk_cap_200, 4, "200MB 可用盘 × 80% / 50MB + 1 = 4 -> 应为 4")
+
+        # 4) 跑满一个窗口且翻倍后预计负载不超 80%，应翻倍扩容 (8 -> 16)
         state_box = {"res": dict(idle_24)}
         ctrl = ephemeral_engine._AdaptiveWorkerController(
             mutant_count=100,
@@ -3031,18 +3084,18 @@ sys.exit(0 if fee == 5 else 1)
             resource_sampler=lambda: state_box["res"],
             now=0.0,
         )
-        self.assertEqual(ctrl.current_workers, init_w)
-        # 跑满一个窗口，空闲机器应继续扩容 (+2)
+        self.assertEqual(ctrl.current_workers, 8)
+        self.assertEqual(ctrl.max_pool_workers(), 16)
         t_cur = 1.0
         reason = None
         for _ in range(init_w):
             t_cur += 0.2
             _, reason = ctrl.record_completion(0.5, remaining=80, now=t_cur)
         self.assertEqual(reason, "headroom_available")
-        self.assertEqual(ctrl.current_workers, init_w + 2)
-        self.assertGreaterEqual(ctrl.peak_workers, init_w + 2)
+        self.assertEqual(ctrl.current_workers, 16)
+        self.assertEqual(ctrl.peak_workers, 16)
 
-        # 2) 扩容后若负载升高且吞吐显著下滑（争抢抖动），应立即回退并挂出衰减 thrash_cap
+        # 5) 扩容后若负载超 80% 且吞吐显著下滑（争抢抖动），应立即回退至上一 2 的次幂档位并挂出 thrash_cap
         before_up = ctrl.current_workers
         state_box["res"] = {**idle_24, "load_1m": 22.0, "load_ratio": 0.92}
         regress_reasons = []
@@ -3053,18 +3106,18 @@ sys.exit(0 if fee == 5 else 1)
                 regress_reasons.append(r_step)
                 break
         self.assertEqual(regress_reasons, ["throughput_regression"])
-        self.assertEqual(ctrl.current_workers, init_w)
-        self.assertEqual(ctrl.thrash_cap, init_w)
+        self.assertEqual(ctrl.current_workers, 8)
+        self.assertEqual(ctrl.thrash_cap, 8)
         self.assertEqual(ctrl.thrash_backoff_events, 1)
 
-        # 3) macOS vm_pressure=2 且可回收内存充裕时，不应被误压到 1，而是停在安全档位
+        # 6) macOS vm_pressure=2 但内存相对利用率仍在 80% 以内时，不应被误压至 1，有余量仍按 2 的次幂安全扩容
         warn_mac = {
             "cpu_count": 12,
             "load_1m": 3.0,
             "load_ratio": 0.25,
             "mem_total_mb": 36864.0,
-            "mem_avail_mb": 9000.0,
-            "mem_avail_ratio": 0.244,
+            "mem_avail_mb": 15850.0,
+            "mem_avail_ratio": 0.43,
             "vm_pressure_level": 2,
             "disk_free_mb": 100000.0,
         }
@@ -3074,39 +3127,86 @@ sys.exit(0 if fee == 5 else 1)
             resource_sampler=lambda: warn_mac,
             now=0.0,
         )
-        self.assertGreaterEqual(warn_ctrl.current_workers, 3)
+        self.assertEqual(warn_ctrl.current_workers, 2)
         t_w = 0.0
-        for _ in range(warn_ctrl.current_workers * 3):
+        for _ in range(warn_ctrl.current_workers):
             t_w += 0.5
             warn_ctrl.record_completion(0.5, remaining=40, now=t_w)
-        self.assertGreaterEqual(warn_ctrl.current_workers, 3, "温和内存压力且可回收内存充裕时不应被压至单核")
+        self.assertEqual(warn_ctrl.current_workers, 4, "vm_pressure=2 且总资源仍低于 80% 时应正常按 2 的次幂伸缩")
 
-        # 4) 严重 CPU 饱和或紧急内存压力 (vm_pressure=4) 必须主动降并发保护稳定性
-        stress_box = {"res": {**idle_24, "cpu_count": 12, "load_1m": 18.0, "load_ratio": 1.50}}
+        # 7) 任一维度超过 80% 总资源红线（CPU 或内存）按 2 的次幂减半降档；紧急内存压力 (vm_pressure=4) 直降至 1
+        stress_box = {"res": {**idle_24, "cpu_count": 12, "load_1m": 10.2, "load_ratio": 0.85}}
         stress_ctrl = ephemeral_engine._AdaptiveWorkerController(
             mutant_count=80,
             pinned_workers=None,
-            resource_sampler=lambda: {**idle_24, "cpu_count": 12},
+            resource_sampler=lambda: {**idle_24, "cpu_count": 12, "load_1m": 0.6, "load_ratio": 0.05},
             now=0.0,
         )
-        start_w = stress_ctrl.current_workers
+        self.assertEqual(stress_ctrl.current_workers, 4)
         stress_ctrl.resource_sampler = lambda: stress_box["res"]
         t_s = 0.0
-        for _ in range(start_w):
+        for _ in range(4):
             t_s += 0.5
             _, reason = stress_ctrl.record_completion(1.0, remaining=60, now=t_s)
         self.assertEqual(reason, "resource_pressure")
-        self.assertLess(stress_ctrl.current_workers, start_w)
+        self.assertEqual(stress_ctrl.current_workers, 2, "超 80% CPU 红线应减半降档 (4 -> 2)")
 
-        stress_box["res"] = {**idle_24, "cpu_count": 12, "mem_avail_mb": 1200.0, "mem_avail_ratio": 0.05, "vm_pressure_level": 4}
-        cur_before_crit = stress_ctrl.current_workers
-        for _ in range(cur_before_crit):
+        # 超 80% 内存红线（即使剩余绝对内存很大）同样按 2 的次幂减半降档
+        mem_box = {"res": {**big_256g, "mem_avail_mb": 47185.9, "mem_avail_ratio": 0.18}}
+        mem_ctrl = ephemeral_engine._AdaptiveWorkerController(
+            mutant_count=80,
+            pinned_workers=None,
+            resource_sampler=lambda: big_256g,
+            now=0.0,
+        )
+        self.assertEqual(mem_ctrl.current_workers, 4)
+        mem_ctrl.resource_sampler = lambda: mem_box["res"]
+        t_m = 0.0
+        for _ in range(4):
+            t_m += 0.5
+            _, reason = mem_ctrl.record_completion(0.8, remaining=60, now=t_m)
+        self.assertEqual(reason, "resource_pressure")
+        self.assertEqual(mem_ctrl.current_workers, 2, "256GB 宿主机内存占用 82% 超红线应减半降档 (4 -> 2)")
+
+        stress_box["res"] = {
+            **idle_24,
+            "cpu_count": 12,
+            "load_1m": 2.4,
+            "load_ratio": 0.20,
+            "mem_avail_mb": 1200.0,
+            "mem_avail_ratio": 0.05,
+            "vm_pressure_level": 4,
+        }
+        for _ in range(2):
             t_s += 0.5
             _, reason = stress_ctrl.record_completion(1.0, remaining=50, now=t_s)
         self.assertEqual(reason, "mem_critical")
         self.assertEqual(stress_ctrl.current_workers, 1)
 
-        # 5) watchdog 超时估算与动态脚本超时均不设人为硬封顶
+        # 8) 翻倍会突破 80% CPU 红线时应保持当前档位不振荡
+        hold_res = {
+            "cpu_count": 12,
+            "load_1m": 6.6,
+            "load_ratio": 0.55,
+            "mem_avail_ratio": 0.70,
+            "vm_pressure_level": 1,
+        }
+        hold_ctrl = ephemeral_engine._AdaptiveWorkerController(
+            mutant_count=80,
+            pinned_workers=None,
+            resource_sampler=lambda: {**hold_res, "load_1m": 3.6, "load_ratio": 0.30},
+            now=0.0,
+        )
+        self.assertEqual(hold_ctrl.current_workers, 4)
+        hold_ctrl.resource_sampler = lambda: hold_res
+        t_h = 0.0
+        for _ in range(4):
+            t_h += 0.5
+            _, r_hold = hold_ctrl.record_completion(0.5, remaining=40, now=t_h)
+        self.assertIsNone(r_hold)
+        self.assertEqual(hold_ctrl.current_workers, 4, "4->8 预计负载 0.55+4/12=0.88>0.80 时应稳住不盲扩")
+
+        # 9) watchdog 超时估算与动态脚本超时均不设人为硬封顶
         uncapped_ms = ephemeral_engine._recommended_watchdog_timeout_ms(5000.0, safety_factor=1.8, floor_sec=300.0)
         self.assertEqual(uncapped_ms, 9000 * 1000, "watchdog 建议超时不得被 3600s/7200s 人为封顶")
         dyn_to = ephemeral_engine._script_timeout_for("blind_pbt", 30, {"blind_pbt": 25.0}, dynamic=True)

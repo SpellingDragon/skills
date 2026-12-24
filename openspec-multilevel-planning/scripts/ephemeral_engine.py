@@ -43,6 +43,10 @@ DEFAULT_CORE_SUITE_MAX_SEC = 120.0
 DEFAULT_SYNTH_PILOT_SIZE = 12
 DEFAULT_SYNTH_PILOT_THRESHOLD = 24
 SYNTH_CHECKPOINT_SCHEMA_VERSION = 1
+RESOURCE_UTIL_LIMIT = 0.80
+RESOURCE_RESERVE_RATIO = 1.0 - RESOURCE_UTIL_LIMIT
+RESOURCE_MEM_CRITICAL_USED = 0.90
+RESOURCE_SCALE_UP_MEM_HEADROOM = 0.05
 _CACHED_MEM_TOTAL_MB: float | None = None
 
 _CODE_EXTS = frozenset({
@@ -2425,8 +2429,29 @@ def _order_verify_scripts_for_mutant(
     return [e["script"] for e in matched], [e["script"] for e in unmatched]
 
 
+def _floor_pow2(n: int) -> int:
+    if n <= 1:
+        return 1
+    return 1 << (int(n).bit_length() - 1)
+
+
+def _extract_mem_used_ratio(resources: dict) -> float | None:
+    raw_used = resources.get("mem_used_ratio")
+    if raw_used is not None:
+        return min(1.0, max(0.0, float(raw_used)))
+    raw_avail = resources.get("mem_avail_ratio")
+    if raw_avail is not None:
+        return min(1.0, max(0.0, 1.0 - float(raw_avail)))
+    mem_total_mb = resources.get("mem_total_mb")
+    mem_avail_mb = resources.get("mem_avail_mb")
+    if mem_total_mb is not None and float(mem_total_mb) > 0 and mem_avail_mb is not None:
+        avail_ratio = min(1.0, max(0.0, float(mem_avail_mb) / float(mem_total_mb)))
+        return min(1.0, max(0.0, 1.0 - avail_ratio))
+    return None
+
+
 def _sample_host_resources(eph_root: Path | None = None) -> dict:
-    """采集宿主机实时 CPU/负载/内存压力/磁盘余量（纯标准库，无第三方依赖）。"""
+    """采集宿主机实时 CPU/负载/内存/磁盘相对利用率（纯标准库，无第三方依赖）。"""
     global _CACHED_MEM_TOTAL_MB
     cpu_count = max(1, os.cpu_count() or 4)
     load_1m = 0.0
@@ -2439,6 +2464,7 @@ def _sample_host_resources(eph_root: Path | None = None) -> dict:
 
     mem_total_mb: float | None = _CACHED_MEM_TOTAL_MB
     mem_avail_mb: float | None = None
+    mem_avail_ratio: float | None = None
     vm_pressure_level = 1
 
     if sys.platform == "darwin":
@@ -2472,23 +2498,40 @@ def _sample_host_resources(eph_root: Path | None = None) -> dict:
             pass
 
         try:
-            vp = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=2)
-            if vp.returncode == 0 and vp.stdout:
-                page_size = 4096
-                m_ps = re.search(r"page size of\s+(\d+)\s+bytes", vp.stdout)
-                if m_ps:
-                    page_size = max(512, int(m_ps.group(1)))
-                avail_pages = 0
-                found_any = False
-                for label in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
-                    m_lbl = re.search(rf"^{re.escape(label)}:\s+(\d+)", vp.stdout, flags=re.MULTILINE)
-                    if m_lbl:
-                        avail_pages += int(m_lbl.group(1))
-                        found_any = True
-                if found_any:
-                    mem_avail_mb = float(avail_pages * page_size) / (1024.0 * 1024.0)
+            mp = subprocess.run(["memory_pressure", "-Q"], capture_output=True, text=True, timeout=2)
+            if mp.returncode == 0 and mp.stdout:
+                if mem_total_mb is None:
+                    m_tot = re.search(r"system has\s+(\d+)\s+\(", mp.stdout, flags=re.IGNORECASE)
+                    if m_tot:
+                        mem_total_mb = float(int(m_tot.group(1))) / (1024.0 * 1024.0)
+                        _CACHED_MEM_TOTAL_MB = mem_total_mb
+                m_pct = re.search(r"memory free percentage:\s*(\d+)%", mp.stdout, flags=re.IGNORECASE)
+                if m_pct:
+                    mem_avail_ratio = min(1.0, max(0.0, float(int(m_pct.group(1))) / 100.0))
+                    if mem_total_mb is not None and mem_total_mb > 0:
+                        mem_avail_mb = mem_total_mb * mem_avail_ratio
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
+
+        if mem_avail_ratio is None:
+            try:
+                vp = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=2)
+                if vp.returncode == 0 and vp.stdout:
+                    page_size = 4096
+                    m_ps = re.search(r"page size of\s+(\d+)\s+bytes", vp.stdout)
+                    if m_ps:
+                        page_size = max(512, int(m_ps.group(1)))
+                    avail_pages = 0
+                    found_any = False
+                    for label in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+                        m_lbl = re.search(rf"^{re.escape(label)}:\s+(\d+)", vp.stdout, flags=re.MULTILINE)
+                        if m_lbl:
+                            avail_pages += int(m_lbl.group(1))
+                            found_any = True
+                    if found_any:
+                        mem_avail_mb = float(avail_pages * page_size) / (1024.0 * 1024.0)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
     elif sys.platform.startswith("linux"):
         meminfo = Path("/proc/meminfo")
         if meminfo.is_file():
@@ -2510,25 +2553,33 @@ def _sample_host_resources(eph_root: Path | None = None) -> dict:
             except OSError:
                 pass
 
-    mem_avail_ratio: float | None = None
-    if mem_total_mb is not None and mem_total_mb > 0 and mem_avail_mb is not None:
+    if mem_avail_ratio is None and mem_total_mb is not None and mem_total_mb > 0 and mem_avail_mb is not None:
         mem_avail_ratio = min(1.0, max(0.0, mem_avail_mb / mem_total_mb))
-        if sys.platform.startswith("linux"):
-            if mem_avail_ratio < 0.08:
-                vm_pressure_level = 4
-            elif mem_avail_ratio < 0.16:
-                vm_pressure_level = 2
+    if mem_avail_ratio is not None and sys.platform.startswith("linux"):
+        mem_used_ratio = 1.0 - mem_avail_ratio
+        if mem_used_ratio >= RESOURCE_MEM_CRITICAL_USED:
+            vm_pressure_level = 4
+        elif mem_used_ratio > RESOURCE_UTIL_LIMIT:
+            vm_pressure_level = 2
 
+    disk_total_mb: float | None = None
     disk_free_mb: float | None = None
+    disk_free_ratio: float | None = None
     if eph_root is not None:
         try:
             probe_dir = Path(eph_root)
             if not probe_dir.exists():
                 probe_dir = probe_dir.parent
             if probe_dir.exists():
-                disk_free_mb = float(shutil.disk_usage(probe_dir).free) / (1024.0 * 1024.0)
+                du = shutil.disk_usage(probe_dir)
+                disk_total_mb = float(du.total) / (1024.0 * 1024.0)
+                disk_free_mb = float(du.free) / (1024.0 * 1024.0)
+                if du.total > 0:
+                    disk_free_ratio = min(1.0, max(0.0, float(du.free) / float(du.total)))
         except OSError:
+            disk_total_mb = None
             disk_free_mb = None
+            disk_free_ratio = None
 
     return {
         "cpu_count": cpu_count,
@@ -2538,7 +2589,9 @@ def _sample_host_resources(eph_root: Path | None = None) -> dict:
         "mem_avail_mb": round(mem_avail_mb, 1) if mem_avail_mb is not None else None,
         "mem_avail_ratio": round(mem_avail_ratio, 3) if mem_avail_ratio is not None else None,
         "vm_pressure_level": vm_pressure_level,
+        "disk_total_mb": round(disk_total_mb, 1) if disk_total_mb is not None else None,
         "disk_free_mb": round(disk_free_mb, 1) if disk_free_mb is not None else None,
+        "disk_free_ratio": round(disk_free_ratio, 3) if disk_free_ratio is not None else None,
     }
 
 
@@ -2566,49 +2619,41 @@ def _compute_resource_worker_bounds(
     resources: dict,
     worktree_mb: float = 0.0,
 ) -> tuple[int, int]:
-    """根据实时 CPU/负载/内存/磁盘计算 (初始并发, 当前资源上界)，不设人为静态封顶。"""
+    """按总资源 80% 纯相对红线计算 2 的次幂 (初始并发, 资源上界)，不设任何绝对字节或核数封顶。"""
     if mutant_count <= 1:
         return 1, 1
     cpu_count = max(1, int(resources.get("cpu_count") or os.cpu_count() or 4))
     load_1m = max(0.0, float(resources.get("load_1m") or 0.0))
     raw_load_ratio = resources.get("load_ratio")
-    load_ratio = float(raw_load_ratio) if raw_load_ratio is not None else (load_1m / float(cpu_count))
+    load_ratio = max(0.0, float(raw_load_ratio)) if raw_load_ratio is not None else (load_1m / float(cpu_count))
     vm_pressure = int(resources.get("vm_pressure_level") or 1)
-    mem_total_mb = resources.get("mem_total_mb")
-    mem_avail_mb = resources.get("mem_avail_mb")
+    mem_used_ratio = _extract_mem_used_ratio(resources)
     disk_free_mb = resources.get("disk_free_mb")
 
-    cpu_ceiling = cpu_count
-    if mem_avail_mb is not None:
-        reserve_mb = max(512.0, min(2048.0, float(mem_total_mb or 0.0) * 0.08))
-        raw_mem_slots = max(1, int((float(mem_avail_mb) - reserve_mb) // 512.0))
-        if vm_pressure >= 4:
-            mem_ceiling = 1
-        elif vm_pressure >= 2:
-            mem_ceiling = max(1, min(raw_mem_slots, max(2, cpu_count // 3)))
-        else:
-            mem_ceiling = raw_mem_slots
+    cpu_ceiling = _floor_pow2(max(1, int(math.floor(float(cpu_count) * RESOURCE_UTIL_LIMIT + 1e-9))))
+    if vm_pressure >= 4 or (mem_used_ratio is not None and mem_used_ratio >= RESOURCE_MEM_CRITICAL_USED):
+        mem_ceiling = 1
     else:
-        if vm_pressure >= 4:
-            mem_ceiling = 1
-        elif vm_pressure >= 2:
-            mem_ceiling = max(1, max(2, cpu_count // 3))
-        else:
-            mem_ceiling = cpu_count
+        mem_ceiling = cpu_ceiling
 
     if disk_free_mb is not None and worktree_mb > 0.0:
-        disk_ceiling = 1 + max(0, int((float(disk_free_mb) - 1024.0) // max(1.0, worktree_mb)))
+        usable_disk_mb = max(0.0, float(disk_free_mb) * RESOURCE_UTIL_LIMIT)
+        disk_ceiling = _floor_pow2(1 + int(usable_disk_mb // max(0.001, float(worktree_mb))))
     else:
         disk_ceiling = mutant_count
 
-    ceiling = max(1, min(mutant_count, cpu_ceiling, mem_ceiling, disk_ceiling))
-    idle_cores = max(1, int(math.floor(float(cpu_count) - load_1m * 0.75)))
-    if vm_pressure >= 4:
+    ceiling = _floor_pow2(max(1, min(mutant_count, cpu_ceiling, mem_ceiling, disk_ceiling)))
+    if (
+        vm_pressure >= 4
+        or load_ratio >= RESOURCE_UTIL_LIMIT
+        or (mem_used_ratio is not None and mem_used_ratio >= RESOURCE_UTIL_LIMIT)
+    ):
         init_w = 1
-    elif vm_pressure >= 2 or load_ratio >= 1.15:
-        init_w = max(1, min(ceiling, max(1, idle_cores // 2)))
     else:
-        init_w = max(1, min(ceiling, idle_cores, max(2, (cpu_count + 1) // 2)))
+        headroom_ratio = max(0.0, RESOURCE_UTIL_LIMIT - load_ratio)
+        if mem_used_ratio is not None:
+            headroom_ratio = min(headroom_ratio, max(0.0, RESOURCE_UTIL_LIMIT - mem_used_ratio))
+        init_w = min(ceiling, _floor_pow2(max(1, int(math.floor(float(cpu_count) * headroom_ratio + 1e-9)))))
     return init_w, ceiling
 
 
@@ -2641,7 +2686,7 @@ def _resolve_synth_workers(
 
 
 class _AdaptiveWorkerController:
-    """基于实时宿主资源与有效吞吐反馈的 AIMD 自适应并发控制器。"""
+    """基于总资源 80% 纯相对红线与吞吐反馈的 2 的次幂自适应并发控制器。"""
 
     def __init__(
         self,
@@ -2688,7 +2733,8 @@ class _AdaptiveWorkerController:
         if self.pinned_workers is not None:
             return self.pinned_workers
         cpu_count = max(1, int(self.last_resources.get("cpu_count") or os.cpu_count() or 4))
-        return max(1, min(self.mutant_count, cpu_count))
+        cpu_cap = _floor_pow2(max(1, int(math.floor(float(cpu_count) * RESOURCE_UTIL_LIMIT + 1e-9))))
+        return _floor_pow2(max(1, min(self.mutant_count, cpu_cap)))
 
     def record_completion(
         self,
@@ -2703,19 +2749,22 @@ class _AdaptiveWorkerController:
             return self.current_workers, None
 
         elapsed_win = cur_now - self.window_wall_start
-        min_batch = max(3, self.current_workers)
+        min_batch = max(2, self.current_workers)
         if self.window_completed < min_batch and not (self.window_completed >= 2 and elapsed_win >= 5.0):
             return self.current_workers, None
 
         res = dict(self.resource_sampler() or {})
         self.last_resources = res
+        cpu_count = max(1, int(res.get("cpu_count") or os.cpu_count() or 4))
         effective_horizon = max(self.current_workers, remaining + self.current_workers, 2)
         _, live_ceiling = _compute_resource_worker_bounds(
             effective_horizon, res, worktree_mb=self.worktree_mb
         )
-        load_ratio = float(res.get("load_ratio") or 0.0)
+        raw_load_ratio = res.get("load_ratio")
+        load_1m = max(0.0, float(res.get("load_1m") or 0.0))
+        load_ratio = max(0.0, float(raw_load_ratio)) if raw_load_ratio is not None else (load_1m / float(cpu_count))
         vm_pressure = int(res.get("vm_pressure_level") or 1)
-        mem_avail_ratio = res.get("mem_avail_ratio")
+        mem_used_ratio = _extract_mem_used_ratio(res)
 
         win_wall = max(0.05, elapsed_win)
         cur_tput = float(self.window_completed) / win_wall
@@ -2725,28 +2774,11 @@ class _AdaptiveWorkerController:
         new_w = old_w
         reason: str | None = None
 
-        if vm_pressure >= 4 or (mem_avail_ratio is not None and float(mem_avail_ratio) < 0.08):
-            new_w = max(1, min(max(1, old_w // 2), live_ceiling))
-            if new_w == old_w and old_w > 1:
-                new_w = old_w - 1
+        if vm_pressure >= 4 or (mem_used_ratio is not None and mem_used_ratio >= RESOURCE_MEM_CRITICAL_USED):
+            new_w = 1
             self.cooldown_windows = 3
             if new_w < old_w:
                 reason = "mem_critical"
-        elif (
-            (mem_avail_ratio is not None and float(mem_avail_ratio) < 0.16)
-            or load_ratio > 1.35
-            or old_w > live_ceiling
-        ):
-            target_down = min(max(1, old_w - 1), live_ceiling) if (
-                load_ratio > 1.35 or (mem_avail_ratio is not None and float(mem_avail_ratio) < 0.16)
-            ) else live_ceiling
-            new_w = max(1, target_down)
-            self.cooldown_windows = 2
-            if new_w < old_w:
-                reason = "resource_pressure"
-        elif vm_pressure >= 2:
-            # macOS 温和内存压力且可回收内存仍充裕时，维持当前安全档位不继续扩容亦不盲降到 1
-            self.cooldown_windows = max(self.cooldown_windows, 1)
         elif (
             self.last_action == "up"
             and self.prev_window_tput is not None
@@ -2755,7 +2787,7 @@ class _AdaptiveWorkerController:
             and old_w > self.prev_window_workers
             and cur_tput < self.prev_window_tput * 0.85
             and (
-                load_ratio >= 0.85
+                load_ratio > RESOURCE_UTIL_LIMIT
                 or (
                     self.prev_window_mean_core is not None
                     and self.prev_window_mean_core > 0.0
@@ -2763,12 +2795,24 @@ class _AdaptiveWorkerController:
                 )
             )
         ):
-            new_w = max(1, self.prev_window_workers)
+            new_w = max(1, min(_floor_pow2(self.prev_window_workers), live_ceiling))
             self.thrash_cap = new_w
             self.thrash_cap_ttl = 6
             self.cooldown_windows = 2
             self.thrash_backoff_events += 1
             reason = "throughput_regression"
+        elif (
+            load_ratio > RESOURCE_UTIL_LIMIT
+            or (mem_used_ratio is not None and mem_used_ratio > RESOURCE_UTIL_LIMIT)
+            or old_w > live_ceiling
+        ):
+            if load_ratio > RESOURCE_UTIL_LIMIT or (mem_used_ratio is not None and mem_used_ratio > RESOURCE_UTIL_LIMIT):
+                new_w = max(1, min(_floor_pow2(max(1, old_w // 2)), live_ceiling))
+            else:
+                new_w = max(1, live_ceiling)
+            self.cooldown_windows = 2
+            if new_w < old_w:
+                reason = "resource_pressure"
         else:
             if self.thrash_cap_ttl > 0:
                 self.thrash_cap_ttl -= 1
@@ -2777,19 +2821,21 @@ class _AdaptiveWorkerController:
             if self.cooldown_windows > 0:
                 self.cooldown_windows -= 1
             elif (
-                vm_pressure <= 1
-                and load_ratio < 0.80
-                and (mem_avail_ratio is None or float(mem_avail_ratio) >= 0.22)
-                and remaining > old_w
+                vm_pressure < 4
+                and (load_ratio + (float(old_w) / float(cpu_count))) <= RESOURCE_UTIL_LIMIT + 1e-9
+                and (
+                    mem_used_ratio is None
+                    or mem_used_ratio <= (RESOURCE_UTIL_LIMIT - RESOURCE_SCALE_UP_MEM_HEADROOM) + 1e-9
+                )
+                and remaining >= old_w * 2
             ):
                 cap = live_ceiling
                 if self.thrash_cap is not None and self.thrash_cap_ttl > 0:
                     cap = min(cap, self.thrash_cap)
-                if old_w < cap:
-                    step = 2 if (load_ratio < 0.45 and old_w + 2 <= cap) else 1
-                    new_w = min(cap, old_w + step)
-                    if new_w > old_w:
-                        reason = "headroom_available"
+                next_w = old_w * 2
+                if next_w <= cap:
+                    new_w = next_w
+                    reason = "headroom_available"
 
         if new_w > old_w:
             self.scale_up_events += 1
@@ -4248,8 +4294,8 @@ def cmd_synth(
     print(
         f"SYNTH_PROGRESS phase=kill mutants={len(sorted_mutants)} cached={reused_count} "
         f"target={len(target_indices)} workers={controller.current_workers} mode={mode_label} "
-        f"cpu={res0.get('cpu_count')} load={res0.get('load_1m')} "
-        f"mem_avail_mb={res0.get('mem_avail_mb')} vm_pressure={res0.get('vm_pressure_level')}",
+        f"cpu={res0.get('cpu_count')} load_ratio={res0.get('load_ratio')} "
+        f"mem_avail_ratio={res0.get('mem_avail_ratio')} vm_pressure={res0.get('vm_pressure_level')}",
         flush=True,
     )
 
@@ -4458,7 +4504,7 @@ def cmd_synth(
                             print(
                                 f"SYNTH_PROGRESS phase=adapt workers={old_w}->{new_w} reason={adapt_reason} "
                                 f"load_ratio={ar.get('load_ratio')} vm_pressure={ar.get('vm_pressure_level')} "
-                                f"mem_avail_mb={ar.get('mem_avail_mb')}",
+                                f"mem_avail_ratio={ar.get('mem_avail_ratio')}",
                                 flush=True,
                             )
                         if (now_ts - last_flush_ts) >= 1.0 or evaluated_now == len(target_indices):
@@ -4528,7 +4574,7 @@ def cmd_synth(
         worker_desc = (
             f"pinned ({pinned_workers})"
             if pinned_workers is not None
-            else f"auto (adaptive, observed={obs_w}, peak={peak_w}, min={min_w})"
+            else f"auto (adaptive<=80%, pow2, observed={obs_w}, peak={peak_w}, min={min_w})"
         )
         if interrupted_by_signal:
             status_header = "SYNTH: INTERRUPTED_CHECKPOINT_SAVED"
