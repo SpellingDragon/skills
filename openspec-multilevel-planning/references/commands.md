@@ -71,3 +71,63 @@ scripts/validate.sh leaf ready <change> | done <域目录> <叶号> [--cwd DIR] 
 
 例：`bash scripts/validate.sh closure openspec/changes/<top>`；域级可传 `openspec/changes/<top>/changes/<domain>`。被依赖代码在仓外时，用 `CLOSURE_EXTRA_ROOTS=<绝对路径1>:<绝对路径2>` 追加扫描根（entry_file/evidence_file 相对路径依次在各根下解析；不设则该行为与旧版一致）。
 产品域建 `acceptance/closure.tsv`（TAB 分列）：`leaf_id entry_file entry_symbol e2e_anchor failure_anchor post_disk post_memory post_retry recovery_anchor derived`；派生结构另建 `acceptance/derived.tsv`：`structure authority invalidated_by rebuilt_by evidence_file`。小写内部 func/method 必须有生产代码引用（去掉声明后仍出现符号），不得只由测试直调；导出公共入口可无仓内生产调用，但 E2E 必须真实引用它。
+
+## v3 验证完整性操作与诊断手册（契约 C6 / ADR-1..3）
+
+### 1. 修正无效变异或探针后的重跑与断点失效机制
+
+- **断点 schema 与版本绑定**：仓外缓存 `<Sandbox_ephemeral>/cache/synth_checkpoint.json` 已升级至 `SYNTH_CHECKPOINT_SCHEMA_VERSION = 2` 并绑定 `SYNTH_VERDICT_TAXONOMY_VERSION = 2`。上下文键 `ctx_key` 由 `cand_sha`、`base_commit`、`plan_sha`、`baseline_pbt_count` 与下列两项指纹共同计算：
+  - `harness_fp`：绑定 `symptom_witness`、`blind_pbt`、`diff_mutator` 及全部已证 `wo_*_verify` 脚本的 SHA256。
+  - `policy_fp`：绑定 `taxonomy_version`、`min_mutation_kill_rate`、`critical_ports`、`applicable_scenarios` 与 `product_budgets`。
+- **旧版布尔断点自动失效**：`_load_synth_checkpoint` 与 `load_synth_checkpoint_summary` 校验 `schema_version`、`taxonomy_version`、`ctx_key`（摘要路径并核 `cand_sha` / `plan_sha` / `base_commit` / `policy_fp` / `harness_fp`）及每条结果是否存在合法 `verdict`（仅含 8 类标准判定词）。旧版 v1 仅含布尔 `"killed"`（缺 `"verdict"`）的击杀凭据，即使伪装成 v2 头或同指纹，也会被直接判定失效返回 `None`，不予复用。
+- **修正后重跑方式**：修正 `diff_mutator` 无效变异（如 `COMPILE_ERROR`）、调整 `blind_pbt` / `wo_*_verify` 或变更策略阈值（如 `min_mutation_kill_rate`、`OSMP_MIN_MUTATION_KILL_RATE`）后，直接重跑以下命令即可自动丢弃旧缓存并复现/验证新结果（无需手工删缓存）：
+  ```bash
+  bash scripts/validate.sh osmp synth <change-dir>
+  # 大变更先分层试跑校准，或按时间预算分片续跑：
+  bash scripts/validate.sh osmp synth <change-dir> --pilot 12
+  bash scripts/validate.sh osmp synth <change-dir> --time-budget 180
+  ```
+- **复核反例与断点复用计数**（确认旧缓存未误复用且无效变异清零）：
+  ```bash
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); c=d["calibration"]; print("verdict_counts=",c.get("verdict_counts")); print("invalid_mutants=",c.get("invalid_mutants")); print("reused=",c.get("synth_checkpoint_reused")); print("hard_blocks=",d.get("hard_blocks"))' <change-dir>/.osmp/counterexamples.json
+  ```
+  - 变更策略或探针后首次重跑，应见 `synth_checkpoint_reused == 0`（若因 `CALIBRATION_FAIL:*` 提前阻断未写入该字段，核对 stdout `SYNTH_PROGRESS phase=kill ... cached=0`）；复跑未改动的同一候选树与探针时才应复用有效条目。
+
+### 2. 产品预算复测与构建一致性检查方法
+
+- **`synth` / `fold` 构建绑定与环境变量**：声明 `core_suite.product_budgets` 时，`osmp synth` 与 `osmp fold` 对同一候选构建产物注入以下环境变量并执行 `measurement_command`：
+  - `OSMP_ARTIFACT_PATH`：产物相对仓根路径（`artifact_path`）。
+  - `OSMP_ARTIFACT_SHA256`：当前产物文件实测 SHA256。
+  - `OSMP_CAND_TREE_SHA256`：当前候选树哈希。
+  - `fold` 阶段另比对 `synth` 冻结在 `.osmp/counterexamples.json`（`calibration.product_budgets`）中的 `artifact_sha256`，缺失记录或产物被替换均报 `osmp:核心套件回归未清`。
+- **本地复跑 `measurement_command` 与产物哈希核对**：
+  ```bash
+  ART="<artifact_path>"
+  ART_SHA="$(shasum -a 256 "$ART" | awk '{print $1}')"
+  OSMP_REPO="$PWD" OSMP_ARTIFACT_PATH="$ART" OSMP_ARTIFACT_SHA256="$ART_SHA" <measurement_command>
+  ```
+- **常见预算与 CI 失败排查**：
+  - **构建替换 / 过期旧构建 / 基线未重编**：重新编译目标产物确保产物 mtime 不早于最新生产源码改动且哈希与当前候选一致；测量输出若为 JSON，需避免 `"stale": true`，且若携带 `artifact_sha256` / `artifact_hash` / `build_id` / `unit` 必须与当前产物及已签契约完全匹配。
+  - **无读数或阈值越界**：确保 `measurement_command` 退出码为 `0` 且 `stdout` 输出有限数值（禁空输出、`NaN`/`Inf`）；对照 `.osmp/counterexamples.json` 中 `PRODUCT_BUDGET_VIOLATION` 与 `calibration.product_budgets` 核查实测值与 `<`/`<=`/`>`/`>=` 阈值，修复实现或重新签字后重跑 `osmp synth` 与 `osmp fold`（未清零前 `fold` 报 `osmp:核心套件回归未清`）。
+  - **CI 直接执行步骤接线**（违者报 `osmp:核心套件未接CI` / `CALIBRATION_FAIL:CORE_SUITE_CI_UNWIRED`）：`ci_manifest` 中对应 job 与测量 step 均不得含 `if` 条件、`continue-on-error`、shell 拼接符号（`;`/`&`/`|`/`<`/`>`/`$`/换行），不得引用旧版 `checkout ref` 或跳过构建标记，不得在测量前使用 `cache`/`download-artifact` 复用未重编的旧产物，也不得在测量步骤之后才构建产物。
+- **折叠后拓扑继承检查**（确认下一变更可从 `openspec/topology.json` 读取 `core_suite` 继承规则）：
+  ```bash
+  python3 -c 'import json; d=json.load(open("openspec/topology.json")); print(json.dumps(d.get("core_suite"), ensure_ascii=False, indent=2))'
+  ```
+  - 核对 `runner_command`、`case_paths`、`ci_manifests`、`min_mutation_kill_rate`、`critical_ports`、`applicable_scenarios` 与 `product_budgets` 是否完整持久化。
+
+### 3. 变异判定与盲审错误分类诊断速查
+
+| 类别 / 阻断码 | 是否入击杀率分母 | 典型成因 | 定位与修复闭环 |
+|---|---|---|---|
+| `KILLED` / `SURVIVED` | 是（仅此二者计分） | 有效可运行生产变异被行为断言捕获 / 套件放行 | 仅在 `KILLED + SURVIVED > 0` 时按 `KILLED / (KILLED + SURVIVED)` 计分；无生产实质 Diff 时为 `NOT_APPLICABLE`。 |
+| `COMPILE_ERROR` | 否 | 变异补丁导致语法/编译失败 | 查 `calibration.invalid_mutants` 修复 `diff_mutator` 生成合法可运行变异体后重跑 `osmp synth`；存在实质 hunk 且缺有效样本时触发 `CALIBRATION_FAIL:COMPILE_ERROR` 并阻断折叠。 |
+| `APPLY_FAILED` | 否 | 补丁上下文行不匹配或目标文件错误 | 核对 `manifest.json` 的 `file`/`line` 与候选树真实 diff 上下文，修正补丁生成后重跑 `osmp synth`；若导致无有效样本则触发 `CALIBRATION_FAIL:NO_VALID_MUTANTS`。 |
+| `TIMEOUT` | 否 | 变异运行超时（如死循环或挂起） | 区分死循环变异与过慢测试，调整变异点或局部快验脚本 `wo_*_verify` 后重跑 `osmp synth`。 |
+| `EMPTY_OUTPUT` | 否 | 退出非零但 stdout/stderr 均无行为断言输出 | 补齐验证器明确失败断言输出，确认非零退出承载真实行为证据后重跑 `osmp synth`。 |
+| `UNRELATED_ERROR` | 否 | 命中环境错误/缺失依赖/非预期异常而非目标断言 | 排查 `manifest` 中 `expected_assertion` 与沙箱环境，剔除环境噪声或修正探针后重跑 `osmp synth`。 |
+| `NON_PRODUCTION_TARGET` | 否 | 变异仅命中测试文件、注释或文档而非生产逻辑 | 将 `diff_mutator` 目标限定到 `substantive_hunks` 内的生产代码行后重跑 `osmp synth`；缺少有效生产变异样本时触发 `CALIBRATION_FAIL:NO_VALID_MUTANTS`。 |
+| `UNCOVERED_BRANCH` | 阻断项（`agent_repair`） | 生产 Diff 存在决策分支未被任何有效变异的 `touched_lines` 覆盖 | 按 `.osmp/counterexamples.json` 的 `branch_id`/`file`/行号在 `diff_mutator` 补齐对应分支的有效变异体，重跑 `osmp synth`。 |
+| `BLIND_SCENARIO_GAP`（`SCENARIO_MISSING_OR_INVALID` / `CROSS_ENTRY_INCONSISTENT`） | 阻断项（`agent_repair`） | 盲审 `applicable_scenarios` 缺失、空观测、重复正例凑数，或多入口 `entry_observations` 输出不一致 | 查 `scenario_id` 与 `cand_output`：补齐 `harness/blind_pbt` 的真实故障/重试/重开/隔离场景执行证据，或修复生产实现的多入口语义分歧后重跑 `osmp synth`。 |
+| `critical_ports` 关键幸存（`SURVIVING_MUTANT` + `critical_port`） | 独立阻断（`agent_repair`） | 即使总体击杀率达标，已签关键端口上的变异体仍幸存 | 按反例 `critical_port` 与 `patch_diff` 补强 `wo_*_verify`（或核心套件）对该端口行为不变量的断言后重跑 `osmp synth`。 |
+| `CORE_SUITE_REGRESSION` / `PRODUCT_BUDGET_VIOLATION` | 阻断项（`agent_repair`） | 常驻核心套件 `runner_command` 失败，或产品预算缺失/过期/读数异常/越界 | 见第 2 节本地复跑定位并修复生产代码或构建产物，重跑 `osmp synth` 刷新冻结预算记录后再执行 `osmp fold`。 |

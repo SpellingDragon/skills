@@ -55,7 +55,7 @@
         }
       ],
       "role": "承诺登记表运行器核验与上下文安全文件读取器",
-      "symbol_count": 5
+      "symbol_count": 6
     },
     {
       "id": "comments",
@@ -82,27 +82,30 @@
         {
           "breaking": false,
           "leaves": [
-            "02-engine-and-view#02.2"
+            "02-verdict#02.1"
           ],
-          "name": "ephemeral_v3_feedback_and_ruling_api",
+          "name": "cmd_synth",
           "op": "modify",
-          "signature": "ephemeral_root_of(repo, change_name) -> Path / derive_v3_step_state(change_dir, repo_root=None) -> tuple / cmd_synth(change_dir, repo_root=None) -> tuple / cmd_fold(change_dir, repo_root=None) -> tuple",
+          "signature": "cmd_synth(change_dir, repo_root=None, ...) -> tuple",
           "symbols": [
-            "ephemeral_root_of",
-            "derive_v3_step_state",
-            "sign_v3",
-            "done_v3",
-            "cmd_probe",
-            "cmd_synth",
-            "apply_rulings",
-            "cmd_rule",
-            "cmd_fold",
-            "compute_cand_tree_sha256"
+            "cmd_synth"
+          ]
+        },
+        {
+          "breaking": false,
+          "leaves": [
+            "02-verdict#02.1"
+          ],
+          "name": "cmd_fold",
+          "op": "modify",
+          "signature": "cmd_fold(change_dir, repo_root=None) -> tuple",
+          "symbols": [
+            "cmd_fold"
           ]
         }
       ],
-      "role": "仓外脱树沙箱、核心套件 CI 核验与候选树实跑、幸存变异体升级路由及定长状态折叠引擎",
-      "symbol_count": 106
+      "role": "变异判定与折叠",
+      "symbol_count": 168
     },
     {
       "id": "leaf",
@@ -120,7 +123,7 @@
         }
       ],
       "role": "叶任务运行器核验与执行台账底座",
-      "symbol_count": 19
+      "symbol_count": 20
     },
     {
       "id": "logical_view",
@@ -149,7 +152,7 @@
         }
       ],
       "role": "四幕高层与核心算法审阅台、首幕核心守护态势与折叠契约附录编译器",
-      "symbol_count": 90
+      "symbol_count": 98
     },
     {
       "id": "osmp",
@@ -174,7 +177,7 @@
         }
       ],
       "role": "无状态步进门面、只读基线盲审工作根路由与运行时依赖自检入口",
-      "symbol_count": 61
+      "symbol_count": 72
     },
     {
       "id": "plan_compile",
@@ -193,7 +196,7 @@
         }
       ],
       "role": "物理层 OpenSpec 四件套与防漂移清单编译器",
-      "symbol_count": 27
+      "symbol_count": 29
     },
     {
       "id": "plan_ir",
@@ -202,31 +205,42 @@
         {
           "breaking": false,
           "leaves": [
-            "01-core-suite-ir#01.1"
+            "01-policy#01.1"
           ],
-          "name": "plan_ir_projection_and_envelope_api",
+          "name": "resolve_effective_core_suite",
           "op": "modify",
-          "signature": "resolve_effective_core_suite(plan, repo_root=None) -> dict | None / is_core_suite_case_path(rel_path, core_suite) -> bool / verify_core_suite_ci_wiring(core_suite, repo_root) -> tuple[bool, str]",
+          "signature": "resolve_effective_core_suite(plan, repo_root=None) -> dict | None",
           "symbols": [
-            "load_plan",
-            "validate_plan",
-            "semantic_hash",
-            "derive_review_checkpoints",
-            "derive_review_units",
-            "review_ack_digest",
-            "safe_archify_id",
-            "compute_truth_envelope",
-            "strip_coding_noise",
-            "build_executive_brief_projection",
-            "build_canonical_review_projection",
-            "resolve_effective_core_suite",
-            "is_core_suite_case_path",
+            "resolve_effective_core_suite"
+          ]
+        },
+        {
+          "breaking": false,
+          "leaves": [
+            "01-policy#01.1"
+          ],
+          "name": "verify_core_suite_ci_wiring",
+          "op": "modify",
+          "signature": "verify_core_suite_ci_wiring(core_suite, repo_root) -> tuple[bool, str]",
+          "symbols": [
             "verify_core_suite_ci_wiring"
+          ]
+        },
+        {
+          "breaking": false,
+          "leaves": [
+            "01-policy#01.1"
+          ],
+          "name": "semantic_hash",
+          "op": "modify",
+          "signature": "semantic_hash(plan: dict) -> str",
+          "symbols": [
+            "semantic_hash"
           ]
         }
       ],
-      "role": "计划真源校验、常驻核心套件契约与 CI 接线解析、R45 受控路径开窗及四幕规范化投影底座",
-      "symbol_count": 106
+      "role": "签字与长期预算",
+      "symbol_count": 113
     },
     {
       "id": "verdict",
@@ -269,6 +283,16 @@
   "schema_version": 3,
   "state_ownership": [
     {
+      "carrier": "openspec/topology.json#core_suite",
+      "derived_from": "-",
+      "id": "inherited_policy",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "op": "modify",
+      "owner_module": "ephemeral_engine",
+      "rebuilt_by": "-"
+    },
+    {
       "carrier": "openspec/changes/<top>/LOGICAL_PLAN.html",
       "derived_from": "plan_source + topology_snapshot",
       "id": "logical_plan_html",
@@ -289,9 +313,29 @@
       "rebuilt_by": "-"
     },
     {
+      "carrier": "plan.json",
+      "derived_from": "-",
+      "id": "policy",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "op": "modify",
+      "owner_module": "plan_ir",
+      "rebuilt_by": "-"
+    },
+    {
       "carrier": "openspec/topology.json",
       "derived_from": "-",
       "id": "topology_snapshot",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "op": "modify",
+      "owner_module": "ephemeral_engine",
+      "rebuilt_by": "-"
+    },
+    {
+      "carrier": ".osmp/counterexamples.json",
+      "derived_from": "-",
+      "id": "verdict",
       "invalidated_by": "-",
       "kind": "authority",
       "op": "modify",

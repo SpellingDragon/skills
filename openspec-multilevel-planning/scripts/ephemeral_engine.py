@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import copy
 import datetime
 import difflib
 import hashlib
@@ -40,9 +41,22 @@ from verdict import fail, ok  # noqa: E402
 MAX_RETRY = 2
 DEFAULT_WO_VERIFY_MAX_SEC = 15.0
 DEFAULT_CORE_SUITE_MAX_SEC = 120.0
+DEFAULT_MIN_MUTATION_KILL_RATE = 0.8
 DEFAULT_SYNTH_PILOT_SIZE = 12
 DEFAULT_SYNTH_PILOT_THRESHOLD = 24
-SYNTH_CHECKPOINT_SCHEMA_VERSION = 1
+SYNTH_CHECKPOINT_SCHEMA_VERSION = 2
+SYNTH_VERDICT_TAXONOMY_VERSION = 2
+_VALID_MUTANT_VERDICTS = frozenset({
+    "KILLED",
+    "SURVIVED",
+    "COMPILE_ERROR",
+    "APPLY_FAILED",
+    "TIMEOUT",
+    "EMPTY_OUTPUT",
+    "UNRELATED_ERROR",
+    "NON_PRODUCTION_TARGET",
+})
+_SCORABLE_MUTANT_VERDICTS = frozenset({"KILLED", "SURVIVED"})
 RESOURCE_UTIL_LIMIT = 0.80
 RESOURCE_RESERVE_RATIO = 1.0 - RESOURCE_UTIL_LIMIT
 RESOURCE_MEM_CRITICAL_USED = 0.90
@@ -1223,16 +1237,17 @@ def _resolve_core_suite_budget_sec() -> float:
     return DEFAULT_CORE_SUITE_MAX_SEC
 
 
-def _resolve_min_mutation_kill_rate(plan: dict, eff_cs: dict | None) -> float | None:
+def _resolve_min_mutation_kill_rate(plan: dict, eff_cs: dict | None) -> float:
     def _valid_rate(raw) -> float | None:
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             val = float(raw)
-            if math.isfinite(val) and 0.0 <= val <= 1.0:
+            if math.isfinite(val) and 0.0 < val <= 1.0:
                 return val
         return None
 
-    if isinstance(eff_cs, dict):
-        rate = _valid_rate(eff_cs.get("min_mutation_kill_rate"))
+    raw_cs = plan.get("core_suite") if isinstance(plan, dict) else None
+    if isinstance(raw_cs, dict):
+        rate = _valid_rate(raw_cs.get("min_mutation_kill_rate"))
         if rate is not None:
             return rate
     if isinstance(plan, dict):
@@ -1242,12 +1257,56 @@ def _resolve_min_mutation_kill_rate(plan: dict, eff_cs: dict | None) -> float | 
     raw_env = os.environ.get("OSMP_MIN_MUTATION_KILL_RATE", "").strip()
     if raw_env:
         try:
-            val = float(raw_env)
-            if math.isfinite(val) and 0.0 <= val <= 1.0:
-                return val
+            rate = _valid_rate(float(raw_env))
+            if rate is not None:
+                return rate
         except ValueError:
             pass
-    return None
+    if isinstance(eff_cs, dict):
+        rate = _valid_rate(eff_cs.get("min_mutation_kill_rate"))
+        if rate is not None:
+            return rate
+    return DEFAULT_MIN_MUTATION_KILL_RATE
+
+
+def _resolve_effective_policy(plan: dict, eff_cs: dict | None, repo: Path | None = None) -> dict:
+    base_cs = None
+    if repo is not None:
+        topo_file = Path(repo) / "openspec" / "topology.json"
+        if topo_file.is_file():
+            try:
+                tdata = json.loads(topo_file.read_text(encoding="utf-8"))
+                if isinstance(tdata, dict) and isinstance(tdata.get("core_suite"), dict):
+                    base_cs = tdata["core_suite"]
+            except (OSError, ValueError):
+                base_cs = None
+    raw_cs = plan.get("core_suite") if isinstance(plan, dict) else None
+    removed = isinstance(raw_cs, dict) and str(raw_cs.get("op") or "").strip() == "remove"
+    sources = (eff_cs, raw_cs, plan) if removed else (eff_cs, raw_cs, plan, base_cs)
+
+    def _pick_list(key: str) -> list:
+        for src in sources:
+            if isinstance(src, dict) and key in src and src[key] is not None:
+                val = src[key]
+                return list(val) if isinstance(val, list) else []
+        return []
+
+    budgets = list(eff_cs.get("product_budgets") or []) if isinstance(eff_cs, dict) else []
+    return {
+        "min_mutation_kill_rate": _resolve_min_mutation_kill_rate(plan, eff_cs),
+        "critical_ports": [str(x).strip() for x in _pick_list("critical_ports") if str(x).strip()],
+        "applicable_scenarios": [str(x).strip() for x in _pick_list("applicable_scenarios") if str(x).strip()],
+        "product_budgets": budgets,
+    }
+
+
+def _compute_policy_fingerprint(policy: dict) -> str:
+    payload = {
+        "taxonomy_version": SYNTH_VERDICT_TAXONOMY_VERSION,
+        "policy": policy,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _run_core_suite_command(
@@ -1603,11 +1662,14 @@ def _parse_unified0_diff(tree: Path, base_commit: str, rel_cdir: str = "") -> tu
                         "cand_start": new_start,
                         "cand_end": new_start + new_count - 1,
                         "added_lines": [],
+                        "removed_lines": [],
                         "substantive": False,
                     }
                 continue
             if cur_hunk is not None and raw.startswith("+") and not raw.startswith("+++"):
                 cur_hunk["added_lines"].append(raw[1:])
+            elif cur_hunk is not None and raw.startswith("-") and not raw.startswith("---"):
+                cur_hunk["removed_lines"].append(raw[1:])
         flush_hunk()
 
         # 对非新建 Python 文件逐 hunk 做 AST 单独回退比对，过滤仅改注释/docstring/类型注解的伪实质 hunk
@@ -1691,10 +1753,240 @@ def _parse_unified0_diff(tree: Path, base_commit: str, rel_cdir: str = "") -> tu
                     "cand_start": 1,
                     "cand_end": len(content_lines),
                     "added_lines": content_lines,
+                    "removed_lines": [],
                     "substantive": _lines_have_substantive_code(content_lines),
                 })
 
     return hunks_by_file, new_files
+
+
+def _norm_diff_stmt(line: str, is_py: bool) -> str:
+    cleaned = _strip_hash_comments(line) if is_py else _strip_c_style_comments(line)
+    collapsed = re.sub(r"\s+", " ", cleaned).strip()
+    if not collapsed:
+        return ""
+    if not is_py:
+        collapsed = collapsed.strip("{}").strip()
+    collapsed = re.sub(r"^(?:elif|else\s+if)\b", "if", collapsed)
+    return collapsed
+
+
+def _extract_production_diff_branches(repo: Path, substantive_hunks: list[dict]) -> list[dict]:
+    branches: list[dict] = []
+    seen_keys: set[tuple[str, int, int, str]] = set()
+    bare_keywords = frozenset({"else:", "else", "try:", "try", "finally:", "finally"})
+
+    for shunk in substantive_hunks:
+        rel_file = _norm_rel(shunk["file"])
+        if not _is_code_file(rel_file) or _is_test_file(rel_file):
+            continue
+        fpath = repo / rel_file
+        if not fpath.is_file():
+            continue
+        file_text = fpath.read_text(encoding="utf-8", errors="replace")
+        file_lines = file_text.splitlines()
+        if not file_lines:
+            continue
+        is_py = Path(rel_file).suffix.lower() == ".py"
+        c_start = max(1, int(shunk["cand_start"]))
+        c_end = min(len(file_lines), int(shunk["cand_end"]))
+        if c_start > c_end:
+            continue
+        removed_stmts = {
+            s for s in (_norm_diff_stmt(ln, is_py) for ln in shunk.get("removed_lines", [])) if s
+        }
+
+        def _arm_changed_span(a_start: int, a_end: int) -> tuple[int, int] | None:
+            lo = max(c_start, a_start)
+            hi = min(c_end, a_end)
+            if lo > hi:
+                return None
+            has_new = False
+            for ln in range(lo, hi + 1):
+                ns = _norm_diff_stmt(file_lines[ln - 1], is_py)
+                if not ns or ns in bare_keywords or ns in removed_stmts:
+                    continue
+                has_new = True
+                break
+            return (lo, hi) if has_new else None
+
+        raw_arms: list[tuple[int, int, str]] = []
+        if is_py:
+            try:
+                tree = ast.parse(file_text)
+            except (SyntaxError, ValueError):
+                tree = None
+            if tree is not None:
+                def _walk_stmts(stmts: list[ast.stmt]) -> list[tuple[int, int, str]]:
+                    found: list[tuple[int, int, str]] = []
+                    for st in stmts:
+                        st_start = getattr(st, "lineno", 0)
+                        st_end = getattr(st, "end_lineno", st_start)
+                        if st_end < c_start or st_start > c_end:
+                            continue
+                        if isinstance(st, ast.If):
+                            cur_if: ast.If | None = st
+                            first_arm = True
+                            while cur_if is not None:
+                                b_end = max((getattr(x, "end_lineno", x.lineno) for x in cur_if.body), default=cur_if.lineno)
+                                inner_b = [a for a in _walk_stmts(cur_if.body) if _arm_changed_span(a[0], a[1]) is not None]
+                                if inner_b:
+                                    found.extend(inner_b)
+                                elif _arm_changed_span(cur_if.lineno, b_end) is not None:
+                                    found.append((cur_if.lineno, b_end, "if" if first_arm else "elif"))
+                                first_arm = False
+                                if len(cur_if.orelse) == 1 and isinstance(cur_if.orelse[0], ast.If):
+                                    cur_if = cur_if.orelse[0]
+                                else:
+                                    if cur_if.orelse:
+                                        e_first = cur_if.orelse[0].lineno
+                                        e_start = b_end + 1 if b_end + 1 <= e_first else e_first
+                                        e_end = max((getattr(x, "end_lineno", x.lineno) for x in cur_if.orelse), default=e_first)
+                                        inner_e = [a for a in _walk_stmts(cur_if.orelse) if _arm_changed_span(a[0], a[1]) is not None]
+                                        if inner_e:
+                                            found.extend(inner_e)
+                                        elif _arm_changed_span(e_start, e_end) is not None:
+                                            found.append((e_start, e_end, "else"))
+                                    cur_if = None
+                        elif isinstance(st, ast.Try):
+                            tb_end = max((getattr(x, "end_lineno", x.lineno) for x in st.body), default=st.lineno)
+                            inner_t = [a for a in _walk_stmts(st.body) if _arm_changed_span(a[0], a[1]) is not None]
+                            if inner_t:
+                                found.extend(inner_t)
+                            elif _arm_changed_span(st.lineno, tb_end) is not None:
+                                found.append((st.lineno, tb_end, "try"))
+                            for hnd in st.handlers:
+                                h_end = getattr(hnd, "end_lineno", hnd.lineno)
+                                inner_h = [a for a in _walk_stmts(hnd.body) if _arm_changed_span(a[0], a[1]) is not None]
+                                if inner_h:
+                                    found.extend(inner_h)
+                                elif _arm_changed_span(hnd.lineno, h_end) is not None:
+                                    found.append((hnd.lineno, h_end, "except"))
+                            if st.orelse:
+                                o_start = st.orelse[0].lineno
+                                o_end = max((getattr(x, "end_lineno", x.lineno) for x in st.orelse), default=o_start)
+                                if _arm_changed_span(o_start, o_end) is not None:
+                                    found.append((o_start, o_end, "try_else"))
+                            if st.finalbody:
+                                f_start = st.finalbody[0].lineno
+                                f_end = max((getattr(x, "end_lineno", x.lineno) for x in st.finalbody), default=f_start)
+                                if _arm_changed_span(f_start, f_end) is not None:
+                                    found.append((f_start, f_end, "finally"))
+                        elif hasattr(ast, "Match") and isinstance(st, ast.Match):
+                            for mc in st.cases:
+                                mc_start = getattr(mc.pattern, "lineno", st.lineno)
+                                mc_end = max((getattr(x, "end_lineno", x.lineno) for x in mc.body), default=mc_start)
+                                inner_m = [a for a in _walk_stmts(mc.body) if _arm_changed_span(a[0], a[1]) is not None]
+                                if inner_m:
+                                    found.extend(inner_m)
+                                elif _arm_changed_span(mc_start, mc_end) is not None:
+                                    found.append((mc_start, mc_end, "case"))
+                        else:
+                            for attr in ("body", "orelse"):
+                                child = getattr(st, attr, None)
+                                if isinstance(child, list):
+                                    found.extend(_walk_stmts(child))
+                    return found
+
+                raw_arms = _walk_stmts(tree.body)
+        else:
+            branch_hdr_re = re.compile(
+                r"^(?:\}\s*)?(?:else\s+if\b|if\b|else\b|case\b|default\s*:|catch\b|(?:Ok|Err|Some|None)\s*(?:\(|=>))"
+            )
+            markers: list[tuple[int, str]] = []
+            for ln in range(c_start, c_end + 1):
+                s = _strip_c_style_comments(file_lines[ln - 1]).strip()
+                m = branch_hdr_re.match(s)
+                if m:
+                    tok = re.sub(r"[{}():\s]+", "_", m.group(0).strip("} ").strip()).strip("_") or "branch"
+                    markers.append((ln, tok))
+            for idx_m, (m_ln, m_lbl) in enumerate(markers):
+                end_ln = (markers[idx_m + 1][0] - 1) if (idx_m + 1 < len(markers)) else c_end
+                end_ln = max(m_ln, end_ln)
+                if _arm_changed_span(m_ln, end_ln) is not None:
+                    raw_arms.append((m_ln, end_ln, m_lbl))
+
+        for a_start, a_end, lbl in raw_arms:
+            span = _arm_changed_span(a_start, a_end)
+            if span is None:
+                continue
+            lo, hi = span
+            key = (rel_file, lo, hi, lbl)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            branches.append({
+                "id": f"{rel_file}:{lo}-{hi}:{lbl}",
+                "file": rel_file,
+                "start_line": lo,
+                "end_line": hi,
+                "kind": lbl,
+            })
+    return branches
+
+
+def _match_critical_port_for_mutant(
+    mut: dict,
+    critical_ports: list[str],
+    plan: dict,
+    cand_syms_by_file: dict[str, list[dict]],
+) -> str:
+    if not critical_ports:
+        return ""
+    mfile = _norm_rel(mut["file"])
+    touched = set(mut.get("touched_lines") or [int(mut.get("line") or 1)])
+    file_syms = cand_syms_by_file.get(mfile) or []
+    containing_syms = [
+        s for s in file_syms
+        if any(int(s.get("start_line") or 1) <= ln <= int(s.get("end_line") or s.get("start_line") or 1) for ln in touched)
+    ]
+    containing_tokens: set[str] = set()
+    for s in containing_syms:
+        sid = str(s.get("id") or "")
+        if sid:
+            containing_tokens.add(sid)
+            after_c = sid.split("::")[-1]
+            containing_tokens.add(after_c)
+            short = after_c.split(".")[-1].split(":")[-1]
+            containing_tokens.add(short)
+            containing_tokens.add(f"{mfile}#{short}")
+
+    arch = plan.get("architecture") if isinstance(plan, dict) else None
+    mods = arch.get("modules") if isinstance(arch, dict) and isinstance(arch.get("modules"), list) else []
+    for cp in critical_ports:
+        cp_s = cp.strip()
+        if not cp_s:
+            continue
+        if cp_s in containing_tokens:
+            return cp_s
+        for mod in mods:
+            if not isinstance(mod, dict):
+                continue
+            mod_id = str(mod.get("id") or "").strip()
+            pref = _norm_rel(mod.get("path_prefix", ""))
+            if pref and not _matches_whitelist(mfile, [pref]):
+                continue
+            for port in mod.get("ports") or []:
+                if not isinstance(port, dict) or port.get("op") == "remove":
+                    continue
+                pname = str(port.get("name") or "").strip()
+                psyms = [str(x).strip() for x in (port.get("symbols") or []) if str(x).strip()]
+                aliases = {
+                    pname,
+                    f"{mod_id}.{pname}",
+                    f"{mod_id}:{pname}",
+                    f"{mod_id}#{pname}",
+                    *psyms,
+                    *(s.split("::")[-1].split(".")[-1].split(":")[-1] for s in psyms),
+                }
+                if cp_s not in aliases:
+                    continue
+                port_sym_tokens = set(psyms) | {s.split("::")[-1].split(".")[-1].split(":")[-1] for s in psyms}
+                if containing_tokens & port_sym_tokens:
+                    return cp_s
+                if not port_sym_tokens and pref and _matches_whitelist(mfile, [pref]):
+                    return cp_s
+    return ""
 
 
 def _strip_c_style_comments(text: str) -> str:
@@ -2889,14 +3181,17 @@ def _compute_synth_ctx_key(
     plan_sha: str,
     harness_fp: str,
     baseline_pbt_count: int,
+    policy_fp: str = "",
 ) -> str:
     payload = {
         "schema_version": SYNTH_CHECKPOINT_SCHEMA_VERSION,
+        "taxonomy_version": SYNTH_VERDICT_TAXONOMY_VERSION,
         "cand_sha": cand_sha,
         "base_commit": base_commit,
         "plan_sha": plan_sha,
         "harness_fp": harness_fp,
         "baseline_pbt_count": int(baseline_pbt_count),
+        "policy_fp": policy_fp,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -2978,8 +3273,9 @@ def _build_synth_telemetry(
         if isinstance(entry, dict)
     )
     evaluated_count = len(ckpt_results)
-    killed_count = sum(1 for entry in ckpt_results.values() if isinstance(entry, dict) and entry.get("killed"))
-    survived_count = max(0, evaluated_count - killed_count)
+    killed_count = sum(1 for entry in ckpt_results.values() if isinstance(entry, dict) and entry.get("verdict") == "KILLED")
+    survived_count = sum(1 for entry in ckpt_results.values() if isinstance(entry, dict) and entry.get("verdict") == "SURVIVED")
+    invalid_count = max(0, evaluated_count - killed_count - survived_count)
     mean_core = (sum(core_secs) / float(len(core_secs))) if core_secs else 0.0
     p50_core = _compute_percentile(core_secs, 50.0)
     p90_core = _compute_percentile(core_secs, 90.0)
@@ -3001,6 +3297,7 @@ def _build_synth_telemetry(
         "total_mutants": int(total_mutants),
         "killed_count": killed_count,
         "survived_count": survived_count,
+        "invalid_count": invalid_count,
         "mean_core_sec": round(mean_core, 3),
         "p50_core_sec": round(p50_core, 3),
         "p90_core_sec": round(p90_core, 3),
@@ -3070,10 +3367,16 @@ def _load_synth_checkpoint(ckpt_path: Path, expected_ctx_key: str) -> dict | Non
         return None
     if data.get("schema_version") != SYNTH_CHECKPOINT_SCHEMA_VERSION:
         return None
+    if "taxonomy_version" in data and data.get("taxonomy_version") != SYNTH_VERDICT_TAXONOMY_VERSION:
+        return None
     if data.get("ctx_key") != expected_ctx_key:
         return None
-    if not isinstance(data.get("results"), dict):
+    results = data.get("results")
+    if not isinstance(results, dict):
         return None
+    for entry in results.values():
+        if not isinstance(entry, dict) or entry.get("verdict") not in _VALID_MUTANT_VERDICTS:
+            return None
     return data
 
 
@@ -3114,13 +3417,20 @@ def load_synth_checkpoint_summary(change_dir, repo_root=None) -> dict | None:
         if not ckpt_path.is_file():
             return None
         data = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("schema_version") != SYNTH_CHECKPOINT_SCHEMA_VERSION:
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != SYNTH_CHECKPOINT_SCHEMA_VERSION
+            or ("taxonomy_version" in data and data.get("taxonomy_version") != SYNTH_VERDICT_TAXONOMY_VERSION)
+        ):
             return None
         cand_sha = compute_cand_tree_sha256(repo, base_commit, exclude_rel_cdir=rel_cdir)
+        eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
+        policy_fp = _compute_policy_fingerprint(_resolve_effective_policy(plan, eff_cs, repo))
         if (
             data.get("cand_sha") != cand_sha
             or data.get("plan_sha") != plan_sha
             or data.get("base_commit") != base_commit
+            or data.get("policy_fp") != policy_fp
         ):
             return None
         harness_dir = eph_root / "harness"
@@ -3139,15 +3449,19 @@ def load_synth_checkpoint_summary(change_dir, repo_root=None) -> dict | None:
         telemetry = data.get("telemetry")
         if not isinstance(results, dict) or not isinstance(telemetry, dict):
             return None
+        if any(not isinstance(v, dict) or v.get("verdict") not in _VALID_MUTANT_VERDICTS for v in results.values()):
+            return None
         total = max(len(results), int(data.get("total_mutants") or 0))
         completed = len(results)
-        killed = sum(1 for v in results.values() if isinstance(v, dict) and v.get("killed"))
+        killed = sum(1 for v in results.values() if isinstance(v, dict) and v.get("verdict") == "KILLED")
+        survived = sum(1 for v in results.values() if isinstance(v, dict) and v.get("verdict") == "SURVIVED")
         return {
             "total_mutants": total,
             "completed": completed,
             "remaining": max(0, total - completed),
             "killed": killed,
-            "survived": max(0, completed - killed),
+            "survived": survived,
+            "invalid": max(0, completed - killed - survived),
             "base_suite_elapsed_sec": float(data.get("base_suite_elapsed_sec") or 0.0),
             "telemetry": telemetry,
             "updated_at": str(data.get("updated_at") or ""),
@@ -3197,16 +3511,94 @@ def _run_blind_pbt(
         eph_root=eph_root,
         timeout=timeout,
     )
+    if not ((out or "") + (err or "")).strip() and not pbt_out.is_file():
+        return None, rc, f"EMPTY_OUTPUT: blind_pbt 无任何输出 (exit={rc})"
     raw, parse_err = _parse_json_output(out, fallback_file=pbt_out)
     if not isinstance(raw, dict):
-        return None, rc, f"blind_pbt 输出非法 JSON (exit={rc}): {parse_err}; stderr={(err or '')[:200]}"
+        return None, rc, f"blind_pbt 输出非法 JSON (exit={rc}): {parse_err}; stderr={(err or '')[:260]}"
     cases = raw.get("executed_cases")
     if not isinstance(cases, int) or isinstance(cases, bool) or cases <= 0:
         return None, rc, f"blind_pbt executed_cases 必须为正整数（实际={cases}）"
     findings = raw.get("findings", [])
     if not isinstance(findings, list):
         return None, rc, "blind_pbt findings 必须为数组"
-    return {"executed_cases": cases, "findings": findings}, rc, ""
+    parsed_res: dict = {"executed_cases": cases, "findings": findings}
+    for skey in ("scenarios", "scenario_records", "executed_scenarios"):
+        if skey in raw:
+            parsed_res["scenarios"] = raw[skey]
+            break
+    return parsed_res, rc, ""
+
+
+_COMPILE_ERR_RE = re.compile(
+    r"(?:SyntaxError:|IndentationError:|TabError:|COMPILE_ERROR\b|CompileError\b"
+    r"|error\[E\d+\]:|could not compile\b|COMPILATION ERROR\b|syntax error:|error TS\d+:)"
+)
+_UNRELATED_ERR_RE = re.compile(
+    r"(?:ModuleNotFoundError:|ImportError:|FileNotFoundError:|PermissionError:|MemoryError\b"
+    r"|UNRELATED_ERROR\b|HARNESS_ERROR\b|FAKE_OR_INVALID_SCRIPT:|UNEXECUTABLE_SCRIPT:|EXEC_ERROR\b)"
+)
+_ASSERT_TOKEN_DIRECTIVE_RE = re.compile(r"^\s*#\s*OSMP_ASSERT_TOKEN:\s*(.+?)\s*$", re.MULTILINE)
+
+
+def _check_mutated_file_syntax(target_fp: Path, rel_file: str) -> tuple[bool, str]:
+    if not target_fp.is_file():
+        return True, ""
+    ext = Path(rel_file).suffix.lower()
+    if ext == ".py":
+        try:
+            src = target_fp.read_text(encoding="utf-8", errors="replace")
+            compile(src, rel_file, "exec")
+        except (SyntaxError, ValueError) as exc:
+            return False, f"COMPILE_ERROR in {rel_file}: {type(exc).__name__}: {exc}"
+    elif ext == ".json":
+        try:
+            json.loads(target_fp.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            return False, f"COMPILE_ERROR in {rel_file}: {exc}"
+    elif ext in (".sh", ".bash"):
+        chk = subprocess.run(["bash", "-n", str(target_fp)], capture_output=True, text=True)
+        if chk.returncode != 0:
+            return False, f"COMPILE_ERROR in {rel_file}: {(chk.stderr or chk.stdout).strip()[:200]}"
+    return True, ""
+
+
+def _extract_script_assert_token(script_path: Path) -> str:
+    try:
+        raw = script_path.read_bytes()[:4096]
+    except OSError:
+        return ""
+    if b"\x00" in raw:
+        return ""
+    m = _ASSERT_TOKEN_DIRECTIVE_RE.search(raw.decode("utf-8", errors="replace"))
+    return m.group(1).strip() if m else ""
+
+
+def _classify_verifier_failure(
+    rc: int,
+    out: str,
+    err: str,
+    expected_assertion: str = "",
+) -> str:
+    combined = ((out or "") + "\n" + (err or "")).strip()
+    if rc == 124:
+        return "TIMEOUT"
+    if not combined:
+        return "EMPTY_OUTPUT"
+    if rc == 0:
+        return "PASSED"
+    if rc in (126, 127) or rc < 0 or rc >= 128:
+        return "UNRELATED_ERROR"
+    if not re.search(r"\bAssertionError\b", combined):
+        if "TIMEOUT after " in (err or ""):
+            return "TIMEOUT"
+        if _COMPILE_ERR_RE.search(combined):
+            return "COMPILE_ERROR"
+        if _UNRELATED_ERR_RE.search(combined):
+            return "UNRELATED_ERROR"
+    if expected_assertion and expected_assertion not in combined:
+        return "UNRELATED_ERROR"
+    return "KILLED"
 
 
 def _script_timeout_for(name: str, default_timeout: int, script_timings: dict[str, float] | None, dynamic: bool) -> int:
@@ -3232,8 +3624,30 @@ def _run_mutation_suite_on_scratch(
     script_timings: dict[str, float] | None = None,
     timings_out: dict[str, float] | None = None,
     dynamic_timeout: bool = False,
+    detail_out: dict | None = None,
+    control_passed: set[str] | None = None,
+    expected_assertion: str = "",
 ) -> tuple[bool, str]:
-    def _run_verify(vscript: Path) -> tuple[bool, str]:
+    passed_names: list[str] = []
+    anomalies: list[tuple[str, str]] = []
+
+    def _finish(suite_ok: bool, msg: str, verdict: str, killer: str = "") -> tuple[bool, str]:
+        if detail_out is not None:
+            detail_out["verdict"] = verdict
+            detail_out["reason"] = msg
+            detail_out["killer"] = killer
+            detail_out["passed_verifiers"] = list(passed_names)
+            detail_out["anomalies"] = list(anomalies)
+        return suite_ok, msg
+
+    def _pick_anomaly() -> tuple[str, str]:
+        priority = {"COMPILE_ERROR": 0, "TIMEOUT": 1, "UNRELATED_ERROR": 2, "EMPTY_OUTPUT": 3}
+        best = min(anomalies, key=lambda item: priority.get(item[0], 9))
+        return best[0], best[1]
+
+    def _eval_verify(vscript: Path) -> tuple[str, str]:
+        if control_passed is not None and vscript.name not in control_passed:
+            return "SKIPPED", ""
         t0 = time.monotonic()
         vto = _script_timeout_for(vscript.name, timeout, script_timings, dynamic_timeout)
         vrc, vout, verr = run_harness_script(
@@ -3241,11 +3655,17 @@ def _run_mutation_suite_on_scratch(
         )
         if timings_out is not None:
             timings_out[vscript.name] = round(time.monotonic() - t0, 4)
-        if vrc != 0 or not ((vout or "") + (verr or "")).strip():
-            return False, f"{vscript.name} failed (exit={vrc})"
-        return True, ""
+        req_tok = expected_assertion or _extract_script_assert_token(vscript)
+        cls = _classify_verifier_failure(vrc, vout, verr, expected_assertion=req_tok)
+        if cls == "PASSED":
+            passed_names.append(vscript.name)
+            return "PASSED", ""
+        tail = (((vout or "") + "\n" + (verr or "")).strip())[-600:]
+        return cls, f"{vscript.name} {cls.lower()} (exit={vrc}): {tail}"
 
-    def _run_sym() -> tuple[bool, str]:
+    def _eval_sym() -> tuple[str, str]:
+        if control_passed is not None and sym_script.name not in control_passed:
+            return "SKIPPED", ""
         t0 = time.monotonic()
         sto = _script_timeout_for(sym_script.name, timeout, script_timings, dynamic_timeout)
         rc, out, err = run_harness_script(
@@ -3253,11 +3673,17 @@ def _run_mutation_suite_on_scratch(
         )
         if timings_out is not None:
             timings_out[sym_script.name] = round(time.monotonic() - t0, 4)
-        if rc != 0 or not ((out or "") + (err or "")).strip():
-            return False, f"symptom_witness failed (exit={rc}): {((out or '') + (err or ''))[-1200:]}"
-        return True, ""
+        req_tok = expected_assertion or _extract_script_assert_token(sym_script)
+        cls = _classify_verifier_failure(rc, out, err, expected_assertion=req_tok)
+        if cls == "PASSED":
+            passed_names.append(sym_script.name)
+            return "PASSED", ""
+        tail = (((out or "") + "\n" + (err or "")).strip())[-1200:]
+        return cls, f"symptom_witness {cls.lower()} (exit={rc}): {tail}"
 
-    def _run_pbt() -> tuple[bool, str]:
+    def _eval_pbt() -> tuple[str, str]:
+        if control_passed is not None and pbt_script.name not in control_passed:
+            return "SKIPPED", ""
         t0 = time.monotonic()
         pto = _script_timeout_for(pbt_script.name, timeout, script_timings, dynamic_timeout)
         pbt_data, pbt_rc, pbt_err = _run_blind_pbt(
@@ -3267,20 +3693,29 @@ def _run_mutation_suite_on_scratch(
         if timings_out is not None:
             timings_out[pbt_script.name] = round(time.monotonic() - t0, 4)
         if pbt_data is None:
-            return False, f"blind_pbt error: {pbt_err}"
+            if pbt_rc == 124 or "TIMEOUT after " in pbt_err:
+                return "TIMEOUT", f"blind_pbt timeout: {pbt_err}"
+            if pbt_err.startswith("EMPTY_OUTPUT:"):
+                return "EMPTY_OUTPUT", pbt_err
+            if _COMPILE_ERR_RE.search(pbt_err):
+                return "COMPILE_ERROR", f"blind_pbt compile_error: {pbt_err}"
+            return "UNRELATED_ERROR", f"blind_pbt error: {pbt_err}"
         if len(pbt_data["findings"]) > baseline_pbt_count:
-            return False, f"blind_pbt findings increased ({len(pbt_data['findings'])} > {baseline_pbt_count})"
+            fnd_dump = json.dumps(pbt_data["findings"], ensure_ascii=False)
+            req_tok = expected_assertion or _extract_script_assert_token(pbt_script)
+            if req_tok and req_tok not in fnd_dump:
+                return "UNRELATED_ERROR", f"blind_pbt findings missed expected assertion {req_tok}"
+            return "KILLED", f"blind_pbt findings increased ({len(pbt_data['findings'])} > {baseline_pbt_count})"
         if pbt_rc != 0 and len(pbt_data["findings"]) == 0:
-            return False, f"blind_pbt exited non-zero ({pbt_rc})"
-        return True, ""
+            return "UNRELATED_ERROR", f"blind_pbt exited non-zero ({pbt_rc}) with 0 findings"
+        passed_names.append(pbt_script.name)
+        return "PASSED", ""
 
+    ordered_calls: list[tuple[str, Path | None]] = []
     if matched_scripts is not None or unmatched_scripts is not None:
         for vscript in (matched_scripts or []):
-            ok_v, msg_v = _run_verify(vscript)
-            if not ok_v:
-                return False, msg_v
+            ordered_calls.append(("verify", vscript))
         if script_timings is not None:
-            # 剩余 AND 检查按实测耗时升序短路，与原集合数学等价且避免先跑重型探针
             tail_checks: list[tuple[float, int, str, str, Path | None]] = []
             for vscript in (unmatched_scripts or []):
                 tail_checks.append((float(script_timings.get(vscript.name, 5.0)), 0, vscript.name, "verify", vscript))
@@ -3288,38 +3723,673 @@ def _run_mutation_suite_on_scratch(
             tail_checks.append((float(script_timings.get(pbt_script.name, 10.0)), 2, pbt_script.name, "pbt", None))
             tail_checks.sort(key=lambda item: (item[0], item[1], item[2]))
             for _cost, _rank, _name, kind, vsp in tail_checks:
-                if kind == "verify" and vsp is not None:
-                    ok_c, msg_c = _run_verify(vsp)
-                elif kind == "symptom":
-                    ok_c, msg_c = _run_sym()
-                else:
-                    ok_c, msg_c = _run_pbt()
-                if not ok_c:
-                    return False, msg_c
-            return True, "all verification checks passed"
-        ok_s, msg_s = _run_sym()
-        if not ok_s:
-            return False, msg_s
-        for vscript in (unmatched_scripts or []):
-            ok_v, msg_v = _run_verify(vscript)
-            if not ok_v:
-                return False, msg_v
-        ok_p, msg_p = _run_pbt()
-        if not ok_p:
-            return False, msg_p
-        return True, "all verification checks passed"
+                ordered_calls.append((kind, vsp))
+        else:
+            ordered_calls.append(("symptom", None))
+            for vscript in (unmatched_scripts or []):
+                ordered_calls.append(("verify", vscript))
+            ordered_calls.append(("pbt", None))
+    else:
+        ordered_calls.append(("symptom", None))
+        for vscript in verify_scripts:
+            ordered_calls.append(("verify", vscript))
+        ordered_calls.append(("pbt", None))
 
-    ok_s, msg_s = _run_sym()
-    if not ok_s:
-        return False, msg_s
-    for vscript in verify_scripts:
-        ok_v, msg_v = _run_verify(vscript)
-        if not ok_v:
-            return False, msg_v
-    ok_p, msg_p = _run_pbt()
-    if not ok_p:
-        return False, msg_p
-    return True, "all verification checks passed"
+    is_control_mode = (control_passed is None and detail_out is not None and detail_out.get("mode") == "control")
+    for kind, vsp in ordered_calls:
+        if kind == "verify" and vsp is not None:
+            cls, msg = _eval_verify(vsp)
+            tag = vsp.name
+        elif kind == "symptom":
+            cls, msg = _eval_sym()
+            tag = "symptom_witness"
+        else:
+            cls, msg = _eval_pbt()
+            tag = "blind_pbt"
+        if cls in ("PASSED", "SKIPPED"):
+            continue
+        if is_control_mode:
+            return _finish(False, msg, cls, tag)
+        if cls in ("COMPILE_ERROR", "TIMEOUT"):
+            return _finish(False, msg, cls, tag)
+        if cls == "KILLED":
+            if anomalies:
+                av, amsg = _pick_anomaly()
+                return _finish(False, amsg, av, tag)
+            return _finish(False, msg, "KILLED", tag)
+        anomalies.append((cls, msg))
+
+    if anomalies:
+        av, amsg = _pick_anomaly()
+        return _finish(False, amsg, av, av.lower())
+    return _finish(True, "all verification checks passed", "SURVIVED", "")
+
+
+_IN_MEMORY_DISK_MARKERS = ("纯内存", "无磁盘", "no disk", "in-memory", "memory only")
+_SCENARIO_CATEGORY_KEYWORDS = (
+    ("entry_equivalence", ("entry_equivalence", "cross_entry", "entry_eq", "multi_entry")),
+    ("fault_retry", ("fault_retry", "retry", "fault")),
+    ("reopen", ("reopen", "reload", "reopen_recovery")),
+    ("subsequent_write", ("subsequent_write", "post_write", "follow_up_write", "next_write")),
+    ("session_isolation", ("session_isolation", "isolation", "session", "interleav")),
+)
+
+
+def _find_multi_entry_persistent_states(plan: dict) -> list[dict]:
+    if not isinstance(plan, dict):
+        return []
+    arch = plan.get("architecture")
+    if not isinstance(arch, dict):
+        return []
+    modules = {
+        str(m.get("id") or "").strip(): m
+        for m in (arch.get("modules") or [])
+        if isinstance(m, dict) and str(m.get("id") or "").strip()
+    }
+    edges = [e for e in (arch.get("edges") or []) if isinstance(e, dict) and e.get("op") != "remove"]
+    core_logic = plan.get("core_logic") if isinstance(plan.get("core_logic"), dict) else {}
+    sms = [sm for sm in (core_logic.get("state_machines") or []) if isinstance(sm, dict)]
+    has_persistent_sm = False
+    has_explicit_inmem_sm = False
+    all_transition_ids: list[str] = []
+    for sm in sms:
+        for tr in sm.get("transitions") or []:
+            if not isinstance(tr, dict):
+                continue
+            tid = str(tr.get("id") or "").strip()
+            if tid:
+                all_transition_ids.append(tid)
+            fp = tr.get("failure_post")
+            disk_txt = str(fp.get("disk") or "").strip().lower() if isinstance(fp, dict) else ""
+            if disk_txt and disk_txt != "-":
+                if any(mk in disk_txt for mk in _IN_MEMORY_DISK_MARKERS):
+                    has_explicit_inmem_sm = True
+                else:
+                    has_persistent_sm = True
+
+    results: list[dict] = []
+    for so in arch.get("state_ownership") or []:
+        if not isinstance(so, dict) or so.get("op") == "remove":
+            continue
+        sid = str(so.get("id") or "").strip()
+        owner_id = str(so.get("owner_module") or "").strip()
+        carrier = str(so.get("carrier") or "").strip()
+        if not sid or not owner_id or owner_id not in modules:
+            continue
+        carrier_low = carrier.lower()
+        carrier_looks_persistent = any(
+            tok in carrier_low
+            for tok in (".json", ".db", ".sqlite", ".wal", ".log", ".toml", ".yaml", ".yml", "store", "disk", "file", "session", "bus", "topology")
+        )
+        if has_explicit_inmem_sm and not has_persistent_sm and not carrier_looks_persistent:
+            continue
+        if not has_persistent_sm and not carrier_looks_persistent:
+            continue
+        mod = modules[owner_id]
+        active_ports = [
+            str(p.get("name") or "").strip()
+            for p in (mod.get("ports") or [])
+            if isinstance(p, dict) and p.get("op") != "remove" and str(p.get("name") or "").strip()
+        ]
+        caller_mods = sorted({
+            str(e.get("from") or "").strip()
+            for e in edges
+            if str(e.get("to") or "").strip() == owner_id and str(e.get("from") or "").strip()
+        })
+        entry_names = active_ports if len(active_ports) >= 2 else caller_mods
+        if len(entry_names) >= 2:
+            results.append({
+                "state_id": sid,
+                "owner_module": owner_id,
+                "entries": entry_names,
+                "transitions": list(all_transition_ids),
+            })
+    return results
+
+
+def _derive_applicable_scenarios(plan: dict, eff_cs: dict | None = None) -> list[str]:
+    explicit = []
+    for src in (eff_cs, plan.get("core_suite") if isinstance(plan, dict) else None, plan):
+        if isinstance(src, dict) and isinstance(src.get("applicable_scenarios"), list):
+            explicit = [str(x).strip() for x in src["applicable_scenarios"] if str(x).strip()]
+            if explicit:
+                break
+    ordered: list[str] = []
+    for s in explicit:
+        if s not in ordered:
+            ordered.append(s)
+    me_states = _find_multi_entry_persistent_states(plan)
+    for st_info in me_states:
+        sid = st_info["state_id"]
+        for cat_name, kw_tuple in _SCENARIO_CATEGORY_KEYWORDS:
+            already = any(any(kw in ex.lower() for kw in kw_tuple) for ex in explicit)
+            if not already:
+                derived_id = f"{sid}.{cat_name}"
+                if derived_id not in ordered:
+                    ordered.append(derived_id)
+    return ordered
+
+
+def _is_nonempty_observation(val) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (int, float)):
+        return math.isfinite(float(val))
+    if isinstance(val, list):
+        return len(val) > 0 and any(_is_nonempty_observation(x) for x in val)
+    if isinstance(val, dict):
+        return len(val) > 0 and any(_is_nonempty_observation(v) for v in val.values())
+    return False
+
+
+def _verify_blind_scenarios(
+    plan: dict,
+    eff_cs: dict | None,
+    pbt_data: dict,
+    cand_graph: dict | None = None,
+) -> tuple[list[str], list[str], list[dict]]:
+    required = _derive_applicable_scenarios(plan, eff_cs)
+    has_raw_scenarios = "scenarios" in pbt_data
+    if not required and not has_raw_scenarios:
+        return [], [], []
+
+    arch = plan.get("architecture") if isinstance(plan, dict) and isinstance(plan.get("architecture"), dict) else {}
+    known_entries: set[str] = set()
+    mod_prefixes: list[str] = []
+    for mod in arch.get("modules") or []:
+        if not isinstance(mod, dict):
+            continue
+        mid = str(mod.get("id") or "").strip()
+        if mid:
+            known_entries.add(mid)
+        mpref = _norm_rel(str(mod.get("path_prefix") or ""))
+        if mpref:
+            mod_prefixes.append(mpref)
+        for port in mod.get("ports") or []:
+            if isinstance(port, dict) and port.get("op") != "remove":
+                pn = str(port.get("name") or "").strip()
+                if pn:
+                    known_entries.add(pn)
+                    if mid:
+                        known_entries.add(f"{mid}.{pn}")
+                for sym in port.get("symbols") or []:
+                    if isinstance(sym, str) and sym.strip():
+                        known_entries.add(sym.strip())
+                        known_entries.add(sym.strip().split(".")[-1].split(":")[-1])
+    if isinstance(cand_graph, dict) and mod_prefixes:
+        for sym in cand_graph.get("symbols") or []:
+            if not isinstance(sym, dict):
+                continue
+            if not _matches_whitelist(str(sym.get("file") or ""), mod_prefixes):
+                continue
+            raw_sid = str(sym.get("id") or "").strip()
+            short_name = str(sym.get("name") or "").strip() or raw_sid.split("::")[-1].split("#")[-1].split(".")[-1].split(":")[-1].strip()
+            if short_name and not short_name.startswith("_"):
+                known_entries.add(short_name)
+                if raw_sid:
+                    known_entries.add(raw_sid)
+    core_logic = plan.get("core_logic") if isinstance(plan, dict) and isinstance(plan.get("core_logic"), dict) else {}
+    known_transitions: set[str] = set()
+    for sm in core_logic.get("state_machines") or []:
+        if not isinstance(sm, dict):
+            continue
+        sm_id = str(sm.get("id") or "").strip()
+        for tr in sm.get("transitions") or []:
+            if isinstance(tr, dict) and str(tr.get("id") or "").strip():
+                tid = str(tr["id"]).strip()
+                known_transitions.add(tid)
+                if sm_id:
+                    known_transitions.add(f"{sm_id}:{tid}")
+                    known_transitions.add(f"{sm_id}.{tid}")
+
+    me_states = _find_multi_entry_persistent_states(plan)
+    raw_list = pbt_data.get("scenarios")
+    issues: list[dict] = []
+    if not isinstance(raw_list, list) or not raw_list:
+        for req_id in required:
+            issues.append({
+                "scenario_id": req_id,
+                "reason": f"盲审未提供适用场景 {req_id} 的真实执行与观测记录",
+            })
+        return required, [], issues
+
+    seen_ids: set[str] = set()
+    seen_obs_fingerprints: dict[str, str] = {}
+    valid_ids: list[str] = []
+    required_set = set(required)
+
+    for idx, rec in enumerate(raw_list):
+        if not isinstance(rec, dict):
+            issues.append({"scenario_id": f"scenarios[{idx}]", "reason": "场景记录须为对象"})
+            continue
+        sid = str(rec.get("id") or rec.get("scenario_id") or "").strip()
+        if not sid:
+            issues.append({"scenario_id": f"scenarios[{idx}]", "reason": "场景记录缺少稳定 id"})
+            continue
+        if sid in seen_ids:
+            issues.append({"scenario_id": sid, "reason": f"场景 {sid} 重复上报（禁止以重复执行冒充场景覆盖）"})
+            continue
+        seen_ids.add(sid)
+
+        if required_set and sid not in required_set:
+            issues.append({"scenario_id": sid, "reason": f"场景标识 {sid} 与应覆盖集合不匹配"})
+            continue
+
+        if rec.get("passed") is False or rec.get("holds") is False:
+            issues.append({"scenario_id": sid, "reason": f"场景 {sid} 断言未通过"})
+            continue
+
+        if "transition" in rec and rec["transition"] is not None:
+            tr_val = str(rec["transition"]).strip()
+            if not tr_val or (known_transitions and tr_val not in known_transitions):
+                issues.append({"scenario_id": sid, "reason": f"场景 {sid} 状态转换标识 {tr_val!r} 未在已签状态机中声明"})
+                continue
+
+        rec_entries: list[str] = []
+        if "entries" in rec and isinstance(rec["entries"], list):
+            rec_entries = [str(x).strip() for x in rec["entries"] if str(x).strip()]
+        elif "entry" in rec and rec["entry"] is not None:
+            ev = str(rec["entry"]).strip()
+            if ev:
+                rec_entries = [ev]
+        if rec_entries and known_entries:
+            unknown_e = [e for e in rec_entries if e not in known_entries]
+            if unknown_e:
+                issues.append({"scenario_id": sid, "reason": f"场景 {sid} 引用未签字入口 {unknown_e}"})
+                continue
+
+        entry_obs = rec.get("entry_observations")
+        obs = rec.get("observation", rec.get("observed", rec.get("cand_observation")))
+        if obs is None and isinstance(entry_obs, dict) and entry_obs:
+            obs = entry_obs
+        inp = rec.get("input", rec.get("steps", rec.get("sequence")))
+        if not _is_nonempty_observation(obs) or (inp is not None and not _is_nonempty_observation(inp)):
+            issues.append({"scenario_id": sid, "reason": f"场景 {sid} 观测值或输入为空"})
+            continue
+
+        is_entry_eq = any(kw in sid.lower() for kw in ("entry_equivalence", "cross_entry", "entry_eq"))
+        if isinstance(entry_obs, dict):
+            if known_entries:
+                bad_eo_keys = [str(k).strip() for k in entry_obs.keys() if str(k).strip() not in known_entries]
+                if bad_eo_keys:
+                    issues.append({"scenario_id": sid, "reason": f"场景 {sid} entry_observations 含未签字入口 {bad_eo_keys}"})
+                    continue
+            if len(entry_obs) < 2 and (is_entry_eq or me_states):
+                issues.append({"scenario_id": sid, "reason": f"跨入口场景 {sid} 至少须记录 2 个入口的实际观测"})
+                continue
+            if any(not _is_nonempty_observation(v) for v in entry_obs.values()):
+                issues.append({"scenario_id": sid, "reason": f"跨入口场景 {sid} 存在空入口观测"})
+                continue
+            norm_vals = {
+                json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                for v in entry_obs.values()
+            }
+            if len(norm_vals) > 1 or rec.get("consistent") is False:
+                issues.append({"scenario_id": sid, "reason": f"跨入口场景 {sid} 不同入口观测结果不一致: {entry_obs}"})
+                continue
+        elif is_entry_eq and me_states:
+            issues.append({"scenario_id": sid, "reason": f"跨入口等价场景 {sid} 须提供 entry_observations 多入口对照观测"})
+            continue
+        elif rec.get("consistent") is False:
+            issues.append({"scenario_id": sid, "reason": f"场景 {sid} 一致性校验失败"})
+            continue
+
+        obs_fp = json.dumps({"input": inp, "obs": obs}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if obs_fp in seen_obs_fingerprints:
+            prev_sid = seen_obs_fingerprints[obs_fp]
+            issues.append({
+                "scenario_id": sid,
+                "reason": f"场景 {sid} 与 {prev_sid} 输入和观测完全雷同，拒绝重复记录冒充不同场景",
+            })
+            continue
+        seen_obs_fingerprints[obs_fp] = sid
+        valid_ids.append(sid)
+
+    valid_set = set(valid_ids)
+    for req_id in required:
+        if req_id not in valid_set and not any(it.get("scenario_id") == req_id for it in issues):
+            issues.append({"scenario_id": req_id, "reason": f"遗漏必测适用场景 {req_id}"})
+    return required, valid_ids, issues
+
+
+_STALE_CI_BUILD_RE = re.compile(
+    r"(?:\bSKIP_BUILD\b|\bUSE_STALE_BUILD\b|\bUSE_CACHED_BUILD\b|--skip-build\b|--no-build\b|\bSKIP_MEASURE)"
+    , re.IGNORECASE,
+)
+
+
+def _verify_budget_ci_execution_integrity(eff_cs: dict | None, repo: Path) -> tuple[bool, str]:
+    if not isinstance(eff_cs, dict) or eff_cs.get("op") == "remove":
+        return True, ""
+    budgets = eff_cs.get("product_budgets") or []
+    if not budgets:
+        return True, ""
+    try:
+        import yaml
+    except ImportError:
+        return False, "核验预算 CI 完整性需要 PyYAML"
+
+    by_manifest: dict[str, list[dict]] = {}
+    for b in budgets:
+        if isinstance(b, dict) and b.get("ci_manifest"):
+            by_manifest.setdefault(_norm_rel(str(b["ci_manifest"])), []).append(b)
+
+    for norm_manifest, req_budgets in by_manifest.items():
+        mpath = repo / norm_manifest
+        if not mpath.is_file():
+            return False, f"预算 CI 清单不存在: {norm_manifest}"
+        try:
+            wf = yaml.safe_load(mpath.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:
+            return False, f"预算 CI 清单解析失败: {exc}"
+        jobs = wf.get("jobs") if isinstance(wf, dict) else None
+        if not isinstance(jobs, dict):
+            return False, f"预算 CI 清单缺少 jobs: {norm_manifest}"
+
+        for budget in req_budgets:
+            m_cmd = str(budget.get("measurement_command") or "").strip()
+            art_rel = _norm_rel(str(budget.get("artifact_path") or ""))
+            target_argv = shlex.split(m_cmd, comments=True)
+            matched_valid_job = False
+            stale_reason = ""
+            for job in jobs.values():
+                if not isinstance(job, dict) or "if" in job or job.get("continue-on-error"):
+                    continue
+                job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
+                if _STALE_CI_BUILD_RE.search(json.dumps(job_env, ensure_ascii=False)):
+                    stale_reason = f"CI job 环境含跳过构建或旧构建标记: {budget['metric']}"
+                    continue
+                steps = job.get("steps")
+                if not isinstance(steps, list):
+                    continue
+                measure_idx = -1
+                for s_idx, step in enumerate(steps):
+                    if not isinstance(step, dict) or "if" in step or step.get("continue-on-error"):
+                        continue
+                    run_txt = step.get("run", "").strip() if isinstance(step.get("run"), str) else ""
+                    if not run_txt or re.search(r"[;&|`<>$\n\r]", run_txt):
+                        continue
+                    try:
+                        s_argv = shlex.split(run_txt, comments=True)
+                    except ValueError:
+                        continue
+                    if s_argv == target_argv:
+                        step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+                        if _STALE_CI_BUILD_RE.search(json.dumps(step_env, ensure_ascii=False)):
+                            stale_reason = f"CI 测量步骤含跳过/旧构建标记: {budget['metric']}"
+                            continue
+                        measure_idx = s_idx
+                        break
+                if measure_idx < 0:
+                    continue
+
+                job_uses_stale = False
+                cached_artifact_before = False
+                rebuilt_after_cache = False
+                for s_idx, step in enumerate(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    uses_txt = str(step.get("uses") or "").strip()
+                    with_dict = step.get("with") if isinstance(step.get("with"), dict) else {}
+                    run_txt = str(step.get("run") or "").strip()
+                    if s_idx < measure_idx:
+                        if "checkout" in uses_txt and isinstance(with_dict.get("ref"), str):
+                            ref_v = with_dict["ref"].strip()
+                            if ref_v and ("~" in ref_v or "^" in ref_v or ref_v in ("HEAD~1", "old", "stale", "base")):
+                                stale_reason = f"CI checkout 使用旧版本 ref={ref_v}: {budget['metric']}"
+                                job_uses_stale = True
+                                break
+                        if ("cache" in uses_txt or "download-artifact" in uses_txt) and art_rel:
+                            w_dump = json.dumps(with_dict, ensure_ascii=False)
+                            art_top = art_rel.split("/")[0]
+                            if art_rel in w_dump or art_top in w_dump:
+                                cached_artifact_before = True
+                                rebuilt_after_cache = False
+                        elif cached_artifact_before and run_txt:
+                            if art_rel in run_txt or "build" in run_txt.lower() or "compile" in run_txt.lower():
+                                rebuilt_after_cache = True
+                        if run_txt and _STALE_CI_BUILD_RE.search(run_txt):
+                            stale_reason = f"CI 步骤跳过新构建或使用旧构建: {budget['metric']}"
+                            job_uses_stale = True
+                            break
+                    elif s_idx > measure_idx and run_txt and art_rel:
+                        if (art_rel in run_txt) and any(k in run_txt.lower() for k in ("build", "compile", "bundle", "cp ", "mv ")):
+                            stale_reason = f"CI 在测量步骤之后才构建产物 {art_rel}（测量使用了旧构建）"
+                            job_uses_stale = True
+                            break
+                if job_uses_stale:
+                    continue
+                if cached_artifact_before and not rebuilt_after_cache:
+                    stale_reason = f"CI 直接复用缓存旧构建产物 {art_rel} 而未重新构建"
+                    continue
+                matched_valid_job = True
+                break
+            if not matched_valid_job:
+                return False, stale_reason or f"CI 清单 {norm_manifest} 未有效执行当前构建的预算测量: {budget['metric']}"
+    return True, ""
+
+
+def _compare_budget_threshold(val: float, operator: str, threshold: float) -> bool:
+    if operator == "<":
+        return val < threshold
+    if operator == "<=":
+        return val <= threshold
+    if operator == ">":
+        return val > threshold
+    if operator == ">=":
+        return val >= threshold
+    return False
+
+
+def _evaluate_product_budgets(
+    budgets: list[dict],
+    repo: Path,
+    tree_base_proj: Path,
+    eph_root: Path,
+    cand_sha: str,
+    changed_files: list[str],
+    expected_hashes: dict[str, str] | None = None,
+) -> tuple[bool, list[dict], list[str]]:
+    if not budgets:
+        return True, [], []
+    records: list[dict] = []
+    errors: list[str] = []
+    head_sha = _git_head(repo)
+    prod_mtimes = [
+        (repo / f).stat().st_mtime
+        for f in changed_files
+        if _is_code_file(f) and not _is_test_file(f) and (repo / f).is_file()
+    ]
+    newest_prod_mtime = max(prod_mtimes) if prod_mtimes else 0.0
+
+    for idx, budget in enumerate(budgets):
+        metric = str(budget.get("metric") or f"budget_{idx}")
+        unit = str(budget.get("unit") or "")
+        op = str(budget.get("operator") or "<")
+        threshold = float(budget.get("threshold"))
+        art_rel = _norm_rel(str(budget.get("artifact_path") or ""))
+        m_cmd = str(budget.get("measurement_command") or "").strip()
+        art_file = repo / art_rel
+        key_id = f"{idx}:{art_rel}"
+
+        if not art_rel:
+            err = f"预算 {metric} 构建产物缺失: {art_rel}"
+            errors.append(err)
+            records.append({"metric": metric, "artifact_path": art_rel, "passed": False, "error": err})
+            continue
+
+        pre_exists = art_file.is_file()
+        pre_sha = _sha256_file(art_file) if pre_exists else ""
+        exp_sha = (expected_hashes.get(key_id) or expected_hashes.get(art_rel)) if expected_hashes is not None else None
+        if expected_hashes is not None:
+            if not pre_exists:
+                err = f"预算 {metric} 构建产物缺失: {art_rel}"
+                errors.append(err)
+                records.append({"metric": metric, "artifact_path": art_rel, "passed": False, "error": err})
+                continue
+            if not exp_sha or exp_sha != pre_sha:
+                err = f"预算 {metric} 构建产物已替换或未在当前构建完成 synth 冻结 ({art_rel})"
+                errors.append(err)
+                records.append({
+                    "metric": metric,
+                    "artifact_path": art_rel,
+                    "artifact_sha256": pre_sha,
+                    "passed": False,
+                    "error": err,
+                })
+                continue
+
+        try:
+            argv = shlex.split(m_cmd, comments=True)
+        except ValueError as exc:
+            err = f"预算 {metric} 测量命令解析失败: {exc}"
+            errors.append(err)
+            records.append({"metric": metric, "artifact_path": art_rel, "artifact_sha256": pre_sha, "passed": False, "error": err})
+            continue
+
+        env = sandbox_env(eph_root, {
+            "OSMP_REPO": str(repo),
+            "OSMP_EPHEMERAL_DIR": str(eph_root),
+            "OSMP_ARTIFACT_PATH": art_rel,
+            "OSMP_ARTIFACT_SHA256": pre_sha,
+            "OSMP_CAND_TREE_SHA256": cand_sha,
+        })
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(repo),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=_resolve_core_suite_budget_sec(),
+                env=env,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            err = f"预算 {metric} 测量执行异常: {exc}"
+            errors.append(err)
+            records.append({"metric": metric, "artifact_path": art_rel, "artifact_sha256": pre_sha, "passed": False, "error": err})
+            continue
+
+        if proc.returncode != 0:
+            err = f"预算 {metric} 测量失败 (exit={proc.returncode}): {((proc.stderr or '') + ' ' + (proc.stdout or '')).strip()[:200]}"
+            errors.append(err)
+            records.append({"metric": metric, "artifact_path": art_rel, "artifact_sha256": pre_sha, "passed": False, "error": err})
+            continue
+
+        out_txt = (proc.stdout or "").strip()
+        if not out_txt:
+            err = f"预算 {metric} 测量无读数（stdout 为空）"
+            errors.append(err)
+            records.append({"metric": metric, "artifact_path": art_rel, "artifact_sha256": pre_sha, "passed": False, "error": err})
+            continue
+
+        if not art_file.is_file():
+            err = f"预算 {metric} 构建产物缺失: {art_rel}"
+            errors.append(err)
+            records.append({"metric": metric, "artifact_path": art_rel, "passed": False, "error": err})
+            continue
+
+        art_sha = _sha256_file(art_file)
+        art_mtime = art_file.stat().st_mtime
+        if expected_hashes is not None and (not exp_sha or exp_sha != art_sha):
+            err = f"预算 {metric} 构建产物已替换或未在当前构建完成 synth 冻结 ({art_rel})"
+            errors.append(err)
+            records.append({
+                "metric": metric,
+                "artifact_path": art_rel,
+                "artifact_sha256": art_sha,
+                "passed": False,
+                "error": err,
+            })
+            continue
+
+        base_art = tree_base_proj / art_rel
+        if prod_mtimes:
+            if base_art.is_file() and _sha256_file(base_art) == art_sha and art_mtime < newest_prod_mtime - 0.05:
+                err = f"预算 {metric} 使用未重编的基线旧构建产物: {art_rel}"
+                errors.append(err)
+                records.append({"metric": metric, "artifact_path": art_rel, "artifact_sha256": art_sha, "passed": False, "error": err})
+                continue
+            if art_mtime < newest_prod_mtime - 1.0:
+                err = f"预算 {metric} 构建产物过期（早于最新生产源码修改时间）: {art_rel}"
+                errors.append(err)
+                records.append({"metric": metric, "artifact_path": art_rel, "artifact_sha256": art_sha, "passed": False, "error": err})
+                continue
+
+        measured_val: float | None = None
+        stale_err = ""
+        parsed_json, _ = _parse_json_output(out_txt)
+        if isinstance(parsed_json, dict):
+            if parsed_json.get("stale") is True:
+                stale_err = f"预算 {metric} 测量报告过期/缓存旧构建读数"
+            rep_art_sha = str(parsed_json.get("artifact_sha256") or parsed_json.get("artifact_hash") or "").strip()
+            if not stale_err and rep_art_sha and rep_art_sha != art_sha:
+                stale_err = f"预算 {metric} 测量对应的构建标识 {rep_art_sha[:12]} 与当前产物 {art_sha[:12]} 不一致"
+            rep_build_id = str(parsed_json.get("build_id") or "").strip()
+            if not stale_err and rep_build_id and rep_build_id not in (art_sha, cand_sha, head_sha):
+                stale_err = f"预算 {metric} 测量 build_id={rep_build_id} 与当前构建不匹配"
+            for bk in ("cand_tree_sha256", "tree_sha256", "build_sha256", "build_hash"):
+                rep_b = str(parsed_json.get(bk) or "").strip()
+                if not stale_err and rep_b and rep_b not in (art_sha, cand_sha, head_sha):
+                    stale_err = f"预算 {metric} 测量 {bk}={rep_b[:12]} 与当前构建不匹配"
+                    break
+            for gk in ("git_head", "commit", "commit_sha"):
+                rep_g = str(parsed_json.get(gk) or "").strip()
+                if not stale_err and rep_g and head_sha and rep_g != head_sha:
+                    stale_err = f"预算 {metric} 测量 {gk}={rep_g[:12]} 与当前 HEAD 不匹配"
+                    break
+            rep_unit = str(parsed_json.get("unit") or "").strip()
+            if not stale_err and rep_unit and rep_unit != unit:
+                stale_err = f"预算 {metric} 测量单位 {rep_unit!r} 与已签契约 {unit!r} 不一致"
+            raw_v = parsed_json.get("value", parsed_json.get(metric))
+            if not isinstance(raw_v, bool) and isinstance(raw_v, (int, float)) and math.isfinite(float(raw_v)):
+                measured_val = float(raw_v)
+        elif isinstance(parsed_json, (int, float)) and not isinstance(parsed_json, bool) and math.isfinite(float(parsed_json)):
+            measured_val = float(parsed_json)
+        elif not out_txt.lstrip().startswith(("{", "[")):
+            low_out = out_txt.lower()
+            if not re.search(r"\b(?:nan|inf|-inf|infinity)\b", low_out):
+                m_num = re.search(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", out_txt)
+                if m_num:
+                    try:
+                        cand_v = float(m_num.group(0))
+                        if math.isfinite(cand_v):
+                            measured_val = cand_v
+                    except ValueError:
+                        measured_val = None
+
+        if stale_err:
+            errors.append(stale_err)
+            records.append({"metric": metric, "artifact_path": art_rel, "artifact_sha256": art_sha, "passed": False, "error": stale_err})
+            continue
+        if measured_val is None:
+            err = f"预算 {metric} 测量无有效有限数值读数: {out_txt[:120]!r}"
+            errors.append(err)
+            records.append({"metric": metric, "artifact_path": art_rel, "artifact_sha256": art_sha, "passed": False, "error": err})
+            continue
+
+        passed = _compare_budget_threshold(measured_val, op, threshold)
+        rec_item = {
+            "key": key_id,
+            "source": budget.get("source", ""),
+            "metric": metric,
+            "unit": unit,
+            "operator": op,
+            "threshold": threshold,
+            "measured_value": measured_val,
+            "artifact_path": art_rel,
+            "artifact_sha256": art_sha,
+            "passed": passed,
+        }
+        if not passed:
+            err = f"预算越界: {metric}={measured_val} {unit} 未满足 {op} {threshold} {unit} (来源: {budget.get('source', '')})"
+            rec_item["error"] = err
+            errors.append(err)
+        records.append(rec_item)
+
+    return (len(errors) == 0), records, errors
 
 
 def cmd_synth(
@@ -3727,6 +4797,7 @@ def cmd_synth(
                 fq.append(nxt)
 
     declared_port_symbols = _collect_declared_port_symbols(plan)
+    orphan_sym_spans: list[tuple[str, int, int]] = []
     for sym in changed_syms:
         sid = sym["id"]
         if sid in reachable:
@@ -3736,6 +4807,7 @@ def cmd_synth(
         if is_declared_port:
             continue
         if (not sym.get("exported", False)) or bool(prod_entry_roots):
+            orphan_sym_spans.append((sym["file"], int(sym["start_line"]), int(sym.get("end_line") or sym["start_line"])))
             counterexamples.append({
                 "id": f"CE-ORPHAN-{len(counterexamples) + 1:03d}",
                 "kind": "ORPHAN_SYMBOL",
@@ -3948,6 +5020,36 @@ def cmd_synth(
             })
         counterexamples.append(ce_item)
 
+    eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
+    eff_policy = _resolve_effective_policy(plan, eff_cs, repo)
+    policy_fp = _compute_policy_fingerprint(eff_policy)
+    req_scenarios, ok_scenarios, scenario_issues = _verify_blind_scenarios(plan, eff_cs, pbt_data, cand_graph=cand_graph)
+    calibration["required_scenarios"] = req_scenarios
+    calibration["verified_scenarios"] = ok_scenarios
+    calibration["blind_scenarios_ok"] = (len(scenario_issues) == 0)
+    for s_issue in scenario_issues:
+        s_id = str(s_issue.get("scenario_id") or "")
+        s_reason = str(s_issue.get("reason") or "")
+        subkind = (
+            "CROSS_ENTRY_INCONSISTENT"
+            if ("不一致" in s_reason or "多入口" in s_reason or "entry_observations" in s_reason)
+            else "SCENARIO_MISSING_OR_INVALID"
+        )
+        counterexamples.append({
+            "id": f"CE-SCN-{len(counterexamples) + 1:03d}",
+            "kind": "BLIND_SCENARIO_GAP",
+            "subkind": subkind,
+            "severity": "blocking",
+            "escalation": "agent_repair",
+            "scenario_id": s_id,
+            "file": "harness/blind_pbt",
+            "line": 1,
+            "summary": f"[{subkind}] 盲审场景 {s_id}: {s_reason}",
+            "repro_input": s_id,
+            "base_output": f"expected: valid execution observation for scenario {s_id}",
+            "cand_output": s_reason,
+        })
+
     # -----------------------------------------------------------------------
     # Calibrator 3: Diff 域 AST 变异击杀（在 tree-scratch 上执行）
     # -----------------------------------------------------------------------
@@ -3991,6 +5093,8 @@ def cmd_synth(
     for entry in verify_entries:
         base_script_timings[entry["script"].name] = float(entry.get("elapsed_sec", 5.0))
     base_suite_elapsed_sec = 0.0
+    control_passed_verifiers: set[str] | None = None
+    base_control_detail: dict = {"mode": "control"}
     if sym_script is not None:
         step3a_timeout = max(120, int(math.ceil(max(sym_cand_elapsed, pbt_cand_elapsed) * 3.0 + 30.0)))
         t_base_suite0 = time.monotonic()
@@ -3999,19 +5103,28 @@ def cmd_synth(
             sym_script, verify_scripts, pbt_script, baseline_pbt_count,
             timeout=step3a_timeout,
             timings_out=base_script_timings,
+            detail_out=base_control_detail,
         )
         base_suite_elapsed_sec = round(time.monotonic() - t_base_suite0, 3)
+        control_passed_verifiers = set(base_control_detail.get("passed_verifiers") or [])
         if not base_suite_ok:
+            ctrl_verdict = str(base_control_detail.get("verdict") or "UNRELATED_ERROR")
+            ctrl_code = (
+                f"CALIBRATION_FAIL:{ctrl_verdict}"
+                if ctrl_verdict in _VALID_MUTANT_VERDICTS
+                else "CALIBRATION_FAIL:MUTATOR_FAKE"
+            )
             hard_blocks.append({
                 "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
-                "code": "CALIBRATION_FAIL:MUTATOR_FAKE",
+                "code": ctrl_code,
+                "verdict": ctrl_verdict,
                 "file": "tree-scratch",
-                "message": f"未变异 tree-scratch 验证套件未通过: {base_suite_reason}",
+                "message": f"未变异 tree-scratch 验证套件未通过 ({ctrl_verdict}): {base_suite_reason}",
             })
             _write_counterexamples(cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes, hard_blocks, counterexamples, calibration)
             if fail(
                 lines,
-                f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — 未变异 tree-scratch 验证套件失败: {base_suite_reason} (✗R46)",
+                f"osmp:变异探针失格 {ctrl_code} — 未变异 tree-scratch 验证套件失败 ({ctrl_verdict}): {base_suite_reason} (✗R46)",
                 "osmp:变异探针失格",
             ) != 0:
                 record_attempt(cdir, "synth", False, "; ".join(lines))
@@ -4075,6 +5188,7 @@ def cmd_synth(
             mut_bad += fail(lines, f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — manifest.json 解析失败: {exc} (✗R46)", "osmp:变异探针失格")
 
     validated_mutants: list[dict] = []
+    invalid_mutants_pre: list[dict] = []
     covered_hunk_indices: set[int] = set()
     if raw_mutants is not None:
         if substantive_hunks and not raw_mutants:
@@ -4085,6 +5199,13 @@ def cmd_synth(
                 "message": "存在实质代码 Diff Hunk 但 mutants 列表为空",
             })
             mut_bad += fail(lines, "osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — 存在实质代码 Diff 但未产出任何变异体 (✗R46)", "osmp:变异探针失格")
+
+        _pref_proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--show-prefix"],
+            capture_output=True, text=True,
+        )
+        _git_prefix = _pref_proc.stdout.strip().strip("/") if _pref_proc.returncode == 0 else ""
+        _git_apply_dir_args = [f"--directory={_git_prefix}"] if _git_prefix else []
 
         for idx, m in enumerate(raw_mutants):
             if not isinstance(m, dict):
@@ -4126,12 +5247,22 @@ def cmd_synth(
                 mut_bad += fail(lines, f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — 变异体 {mid} 补丁文件目标不匹配 {mfile} (✗R46)", "osmp:变异探针失格")
                 continue
 
+            touched_lines = sorted(touched_map[mfile])
+            if not _is_code_file(mfile) or _is_test_file(mfile):
+                invalid_mutants_pre.append({
+                    "id": mid,
+                    "file": mfile,
+                    "line": touched_lines[0] if touched_lines else 1,
+                    "verdict": "NON_PRODUCTION_TARGET",
+                    "reason": f"变异体 {mid} 目标 {mfile} 非生产代码文件",
+                })
+                continue
+
             file_diff_ranges = [
                 (h["cand_start"], h["cand_end"])
                 for h in diff_hunks.get(mfile, [])
                 if h["substantive"]
             ]
-            touched_lines = sorted(touched_map[mfile])
             out_of_range = [
                 ln for ln in touched_lines
                 if not any(s <= ln <= e for s, e in file_diff_ranges)
@@ -4150,7 +5281,8 @@ def cmd_synth(
                 )
                 continue
 
-            apply_flags = ["git", "-C", str(tree_scratch_proj), "apply"]
+            _m_dir_args = _git_apply_dir_args if (_git_prefix and not mfile.startswith(_git_prefix + "/")) else []
+            apply_flags = ["git", "-C", str(tree_scratch_proj), "apply", *_m_dir_args]
             check_proc = subprocess.run([*apply_flags, "--check", str(patch_path)], capture_output=True, text=True)
             use_unidiff_zero = False
             if check_proc.returncode != 0 and is_zero_ctx:
@@ -4159,17 +5291,13 @@ def cmd_synth(
                     check_proc = z_proc
                     use_unidiff_zero = True
             if check_proc.returncode != 0:
-                hard_blocks.append({
-                    "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
-                    "code": "CALIBRATION_FAIL:MUTATOR_FAKE",
+                invalid_mutants_pre.append({
+                    "id": mid,
                     "file": mfile,
-                    "message": f"变异体 {mid} git apply --check 失败: {(check_proc.stderr or check_proc.stdout).strip()[:200]}",
+                    "line": touched_lines[0],
+                    "verdict": "APPLY_FAILED",
+                    "reason": f"git apply --check 失败: {(check_proc.stderr or check_proc.stdout).strip()[:200]}",
                 })
-                mut_bad += fail(
-                    lines,
-                    f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — 变异体 {mid} 无法干净应用到 tree-scratch (✗R46)",
-                    "osmp:变异探针失格",
-                )
                 continue
 
             target_fp = tree_scratch_proj / mfile
@@ -4179,16 +5307,17 @@ def cmd_synth(
             try:
                 app_proc = subprocess.run(apply_cmd, capture_output=True, text=True)
                 if app_proc.returncode != 0:
-                    hard_blocks.append({
-                        "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
-                        "code": "CALIBRATION_FAIL:MUTATOR_FAKE",
+                    invalid_mutants_pre.append({
+                        "id": mid,
                         "file": mfile,
-                        "message": f"变异体 {mid} 应用补丁失败",
+                        "line": touched_lines[0],
+                        "verdict": "APPLY_FAILED",
+                        "reason": f"git apply 失败: {(app_proc.stderr or app_proc.stdout).strip()[:200]}",
                     })
-                    mut_bad += fail(lines, f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — 变异体 {mid} 应用失败 (✗R46)", "osmp:变异探针失格")
                     continue
                 after_bytes = target_fp.read_bytes() if target_fp.is_file() else b""
                 after_norm = _normalized_code_sha256(after_bytes, mfile)
+                pre_syn_ok, pre_syn_err = _check_mutated_file_syntax(target_fp, mfile)
             finally:
                 _restore_scratch_files(tree_scratch_proj, [mfile], cand_snapshot, tree_base_proj)
 
@@ -4213,27 +5342,45 @@ def cmd_synth(
             validated_mutants.append({
                 "id": mid,
                 "file": mfile,
-                "line": int(m.get("line") or touched_lines[0]),
+                "line": touched_lines[0],
+                "touched_lines": touched_lines,
+                "expected_assertion": str(m.get("expected_assertion") or "").strip(),
+                "pre_syn_ok": pre_syn_ok,
+                "pre_syn_err": pre_syn_err,
                 "patch_path": patch_path,
                 "patch_text": patch_text,
                 "use_unidiff_zero": use_unidiff_zero,
             })
 
+        pre_invalid_tags = ", ".join(sorted({it["verdict"] for it in invalid_mutants_pre}))
         for h_idx, shunk in enumerate(substantive_hunks):
             if h_idx not in covered_hunk_indices:
+                suffix = f" (invalid={pre_invalid_tags})" if pre_invalid_tags else ""
                 hard_blocks.append({
                     "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
                     "code": "CALIBRATION_FAIL:MUTATOR_FAKE",
                     "file": shunk["file"],
-                    "message": f"实质代码 Diff Hunk {shunk['file']}:{shunk['cand_start']}-{shunk['cand_end']} 缺少变异体覆盖",
+                    "message": f"实质代码 Diff Hunk {shunk['file']}:{shunk['cand_start']}-{shunk['cand_end']} 缺少可应用非伪变异体覆盖{suffix}",
                 })
                 mut_bad += fail(
                     lines,
-                    f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — Diff Hunk {shunk['file']}:{shunk['cand_start']}-{shunk['cand_end']} 未被任何变异体覆盖 (✗R46)",
+                    f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — Diff Hunk {shunk['file']}:{shunk['cand_start']}-{shunk['cand_end']} 未被任何可应用生产变异体覆盖{suffix} (✗R46)",
                     "osmp:变异探针失格",
                 )
 
     if mut_bad != 0:
+        if invalid_mutants_pre:
+            pre_counts: dict[str, int] = {}
+            for it in invalid_mutants_pre:
+                pre_counts[it["verdict"]] = pre_counts.get(it["verdict"], 0) + 1
+            calibration["verdict_counts"] = pre_counts
+            calibration["invalid_mutants"] = invalid_mutants_pre
+            calibration["mutants_invalid"] = len(invalid_mutants_pre)
+            calibration["mutants_valid"] = 0
+            calibration["mutants_total"] = len(validated_mutants) + len(invalid_mutants_pre)
+            calibration["mutants_killed"] = 0
+            calibration["mutants_survived"] = 0
+            calibration["mutation_kill_rate"] = 0.0
         _write_counterexamples(cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes, hard_blocks, counterexamples, calibration)
         record_attempt(cdir, "synth", False, "; ".join(lines))
         return 1, lines, "\n".join(lines) + "\n"
@@ -4244,7 +5391,9 @@ def cmd_synth(
     mut_keys = [_mutant_content_key(m["file"], m["patch_text"]) for m in sorted_mutants]
     reverse_impact_map = _build_reverse_file_impact_map(cand_graph, repo=tree_scratch_proj)
     harness_fp = _compute_harness_fingerprint(verify_scripts, sym_script, pbt_script, mutator_script)
-    ctx_key = _compute_synth_ctx_key(cand_sha, base_commit, plan_sha, harness_fp, baseline_pbt_count)
+    ctx_key = _compute_synth_ctx_key(
+        cand_sha, base_commit, plan_sha, harness_fp, baseline_pbt_count, policy_fp=policy_fp
+    )
     ckpt_path = _synth_checkpoint_path(eph_root)
 
     _cleanup_stale_worker_worktrees(repo, eph_root, dirs["cache"])
@@ -4255,13 +5404,13 @@ def cmd_synth(
     ckpt_results: dict[str, dict] = {}
     if isinstance(prev_ckpt, dict) and isinstance(prev_ckpt.get("results"), dict):
         for mk, entry in prev_ckpt["results"].items():
-            if mk in valid_mut_key_set and isinstance(entry, dict) and "killed" in entry:
+            if mk in valid_mut_key_set and isinstance(entry, dict) and entry.get("verdict") in _VALID_MUTANT_VERDICTS:
                 ckpt_results[mk] = dict(entry)
 
-    results_by_idx: dict[int, bool] = {}
+    results_by_idx: dict[int, str] = {}
     for idx, mk in enumerate(mut_keys):
         if mk in ckpt_results:
-            results_by_idx[idx] = bool(ckpt_results[mk]["killed"])
+            results_by_idx[idx] = str(ckpt_results[mk]["verdict"])
     reused_count = len(results_by_idx)
     pending_indices = [idx for idx in range(len(sorted_mutants)) if idx not in results_by_idx]
 
@@ -4332,6 +5481,8 @@ def cmd_synth(
         )
         payload = {
             "schema_version": SYNTH_CHECKPOINT_SCHEMA_VERSION,
+            "taxonomy_version": SYNTH_VERDICT_TAXONOMY_VERSION,
+            "policy_fp": policy_fp,
             "ctx_key": ctx_key,
             "cand_sha": cand_sha,
             "plan_sha": plan_sha,
@@ -4354,21 +5505,26 @@ def cmd_synth(
             pass
         return tel
 
-    def _eval_mutant(idx: int, slot: tuple[int, Path, dict, Path]) -> tuple[int, bool, float, str]:
+    def _eval_mutant(idx: int, slot: tuple[int, Path, dict, Path]) -> tuple[int, str, float, str, str]:
         _slot_id, w_proj, w_snap, w_pbt_dir = slot
         mut = sorted_mutants[idx]
         t_m0 = time.monotonic()
         try:
+            _m_dir_args = _git_apply_dir_args if (_git_prefix and not mut["file"].startswith(_git_prefix + "/")) else []
             apply_cmd = [
                 "git", "-C", str(w_proj), "apply",
+                *_m_dir_args,
                 *(["--unidiff-zero"] if mut["use_unidiff_zero"] else []),
                 str(mut["patch_path"]),
             ]
             try:
                 proc = subprocess.run(apply_cmd, capture_output=True, text=True)
                 if proc.returncode != 0:
-                    return idx, True, time.monotonic() - t_m0, "apply_failed"
-                suite_passed = False
+                    return idx, "APPLY_FAILED", time.monotonic() - t_m0, "apply_failed", (proc.stderr or proc.stdout).strip()[:300]
+                if not mut.get("pre_syn_ok", True):
+                    return idx, "COMPILE_ERROR", time.monotonic() - t_m0, "syntax_check", str(mut.get("pre_syn_err") or "COMPILE_ERROR")
+                verdict = "SURVIVED"
+                killer_tag = ""
                 suite_reason = ""
                 if sym_script is not None:
                     mut_rel = _norm_rel(mut["file"])
@@ -4377,6 +5533,7 @@ def cmd_synth(
                         mut["file"],
                         impacted_files=reverse_impact_map.get(mut_rel, {mut_rel}),
                     )
+                    mut_detail: dict = {}
                     suite_passed, suite_reason = _run_mutation_suite_on_scratch(
                         w_proj, tree_base_proj, eph_root, dirs["harness"],
                         sym_script, verify_scripts, pbt_script, baseline_pbt_count,
@@ -4386,9 +5543,15 @@ def cmd_synth(
                         pbt_out_dir=w_pbt_dir,
                         script_timings=base_script_timings,
                         dynamic_timeout=True,
+                        detail_out=mut_detail,
+                        control_passed=control_passed_verifiers,
+                        expected_assertion=mut.get("expected_assertion", ""),
                     )
-                killer_tag = "" if suite_passed else (suite_reason.split()[0] if suite_reason else "killed")
-                return idx, (not suite_passed), time.monotonic() - t_m0, killer_tag
+                    verdict = str(mut_detail.get("verdict") or ("SURVIVED" if suite_passed else "KILLED"))
+                    if verdict not in _VALID_MUTANT_VERDICTS:
+                        verdict = "UNRELATED_ERROR"
+                    killer_tag = str(mut_detail.get("killer") or ("" if verdict == "SURVIVED" else verdict.lower()))
+                return idx, verdict, time.monotonic() - t_m0, killer_tag, suite_reason
             finally:
                 _restore_scratch_files(w_proj, [mut["file"]], w_snap, tree_base_proj)
         finally:
@@ -4479,16 +5642,18 @@ def cmd_synth(
                     )
                     for fut in done_set:
                         in_flight.pop(fut, None)
-                        r_idx, is_killed, core_sec, killer_tag = fut.result()
-                        results_by_idx[r_idx] = is_killed
+                        r_idx, verdict, core_sec, killer_tag, detail_reason = fut.result()
+                        results_by_idx[r_idx] = verdict
                         m_obj = sorted_mutants[r_idx]
                         ckpt_results[mut_keys[r_idx]] = {
                             "id": m_obj["id"],
                             "file": m_obj["file"],
                             "line": m_obj["line"],
-                            "killed": bool(is_killed),
+                            "verdict": verdict,
+                            "killed": (verdict == "KILLED"),
                             "core_sec": round(core_sec, 4),
                             "killer": killer_tag,
+                            "reason": detail_reason,
                         }
                         evaluated_now += 1
                         now_ts = time.monotonic()
@@ -4516,8 +5681,8 @@ def cmd_synth(
                             or evaluated_now == len(target_indices)
                         ):
                             cur_done = len(results_by_idx)
-                            cur_killed = sum(1 for v in results_by_idx.values() if v)
-                            cur_survived = cur_done - cur_killed
+                            cur_killed = sum(1 for v in results_by_idx.values() if v == "KILLED")
+                            cur_survived = sum(1 for v in results_by_idx.values() if v == "SURVIVED")
                             elapsed_run = max(0.05, now_ts - t_synth0)
                             rate_pm = float(evaluated_now) * 60.0 / elapsed_run
                             rem_all = max(0, len(sorted_mutants) - cur_done)
@@ -4560,7 +5725,7 @@ def cmd_synth(
     if len(results_by_idx) < len(sorted_mutants):
         done_n = len(results_by_idx)
         rem_n = len(sorted_mutants) - done_n
-        killed_so_far = sum(1 for v in results_by_idx.values() if v)
+        killed_so_far = sum(1 for v in results_by_idx.values() if v == "KILLED")
         kill_pct = (100.0 * float(killed_so_far) / float(done_n)) if done_n > 0 else 0.0
         est_rem_sec = _estimate_remaining_synth_sec(
             rem_n,
@@ -4623,53 +5788,210 @@ def cmd_synth(
             partial_lines.extend(lines)
         return ret_rc, lines, "\n".join(partial_lines) + "\n"
 
-    eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
-    min_kill_rate = _resolve_min_mutation_kill_rate(plan, eff_cs)
-    killed = sum(1 for idx in range(len(sorted_mutants)) if results_by_idx[idx])
-    survived = len(sorted_mutants) - killed
-    total_muts = len(validated_mutants)
-    kill_rate = (killed / total_muts) if total_muts > 0 else 1.0
-    calibration["mutation_kill_rate"] = round(kill_rate, 4)
+    verdict_counts: dict[str, int] = {}
+    invalid_mutants: list[dict] = list(invalid_mutants_pre)
+    for it in invalid_mutants_pre:
+        vk = str(it.get("verdict") or "UNRELATED_ERROR")
+        verdict_counts[vk] = verdict_counts.get(vk, 0) + 1
+    valid_mutants_idx: list[int] = []
+    for idx, mut in enumerate(sorted_mutants):
+        v = results_by_idx[idx]
+        verdict_counts[v] = verdict_counts.get(v, 0) + 1
+        if v in _SCORABLE_MUTANT_VERDICTS:
+            valid_mutants_idx.append(idx)
+        else:
+            mk_entry = ckpt_results.get(mut_keys[idx]) or {}
+            invalid_mutants.append({
+                "id": mut["id"],
+                "file": mut["file"],
+                "line": mut["line"],
+                "verdict": v,
+                "reason": str(mk_entry.get("reason") or mk_entry.get("killer") or v),
+            })
+
+    valid_covered_hunk_indices: set[int] = set()
+    valid_touched_by_file: dict[str, set[int]] = {}
+    for idx in valid_mutants_idx:
+        mut = sorted_mutants[idx]
+        t_lines = mut.get("touched_lines") or [mut["line"]]
+        valid_touched_by_file.setdefault(mut["file"], set()).update(t_lines)
+        for h_idx, shunk in enumerate(substantive_hunks):
+            if shunk["file"] == mut["file"] and any(shunk["cand_start"] <= ln <= shunk["cand_end"] for ln in t_lines):
+                valid_covered_hunk_indices.add(h_idx)
+
+    calibration["verdict_counts"] = verdict_counts
+    calibration["mutants_total"] = len(sorted_mutants) + len(invalid_mutants_pre)
+    calibration["mutants_valid"] = len(valid_mutants_idx)
+    calibration["mutants_invalid"] = len(invalid_mutants)
+    calibration["invalid_mutants"] = invalid_mutants
+
+    uncovered_valid_hunks = [
+        shunk for h_idx, shunk in enumerate(substantive_hunks)
+        if h_idx not in valid_covered_hunk_indices
+    ]
+    if substantive_hunks and (not valid_mutants_idx or uncovered_valid_hunks):
+        calibration["mutants_killed"] = 0
+        calibration["mutants_survived"] = 0
+        calibration["mutation_kill_rate"] = 0.0
+        calibration["mutation_status"] = "NO_VALID_MUTANTS"
+        block_code = (
+            "CALIBRATION_FAIL:COMPILE_ERROR"
+            if verdict_counts.get("COMPILE_ERROR", 0) > 0
+            else "CALIBRATION_FAIL:NO_VALID_MUTANTS"
+        )
+        invalid_summary = ", ".join(
+            f"{k}={v}" for k, v in sorted(verdict_counts.items()) if k not in _SCORABLE_MUTANT_VERDICTS
+        ) or "none"
+        reasons_tail = "; ".join(
+            f"{it['id']}[{it['verdict']}]: {it['reason'][:120]}" for it in invalid_mutants[:5]
+        )
+        hb_msg = (
+            f"缺乏有效可运行生产变异样本（invalid={invalid_summary}; 未覆盖实质 hunk={len(uncovered_valid_hunks)}）"
+            + (f": {reasons_tail}" if reasons_tail else "")
+        )
+        hard_blocks.append({
+            "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
+            "code": block_code,
+            "file": (invalid_mutants[0]["file"] if invalid_mutants else uncovered_valid_hunks[0]["file"]),
+            "message": hb_msg,
+        })
+        _write_counterexamples(
+            cdir, plan["change"], base_commit, plan_sha, cand_sha,
+            cand_file_hashes, hard_blocks, counterexamples, calibration,
+        )
+        fail(lines, f"osmp:变异探针失格 {block_code} — {hb_msg} (✗R46)", "osmp:变异探针失格")
+        record_attempt(cdir, "synth", False, "; ".join(lines))
+        return 1, lines, "\n".join(lines) + "\n"
+
+    req_branches = _extract_production_diff_branches(repo, substantive_hunks)
+    covered_branches: list[str] = []
+    uncovered_branches: list[dict] = []
+    for br in req_branches:
+        bfile = br["file"]
+        b_lo, b_hi = int(br["start_line"]), int(br["end_line"])
+        if any(b_lo <= ln <= b_hi for ln in valid_touched_by_file.get(bfile, set())):
+            covered_branches.append(br["id"])
+        else:
+            uncovered_branches.append(br)
+            counterexamples.append({
+                "id": f"CE-BR-{len(counterexamples) + 1:03d}",
+                "kind": "UNCOVERED_BRANCH",
+                "severity": "blocking",
+                "escalation": "agent_repair",
+                "branch_id": br["id"],
+                "file": bfile,
+                "line": b_lo,
+                "summary": f"生产差异分支 {br['id']} ({bfile}:{b_lo}-{b_hi}, {br['kind']}) 未被任何有效生产变异体覆盖",
+                "repro_input": br["id"],
+                "base_output": "expected: at least one runnable production mutant touching this branch",
+                "cand_output": "actual: branch uncovered by valid production mutants",
+            })
+    calibration["branches_total"] = len(req_branches)
+    calibration["branches_covered"] = len(covered_branches)
+    calibration["uncovered_branches"] = [b["id"] for b in uncovered_branches]
+
+    def _in_orphan_span(mut: dict) -> bool:
+        if not orphan_sym_spans:
+            return False
+        mfile = mut["file"]
+        t_lines = mut.get("touched_lines") or [mut["line"]]
+        return bool(t_lines) and all(
+            any(of == mfile and os_ln <= ln <= oe_ln for of, os_ln, oe_ln in orphan_sym_spans)
+            for ln in t_lines
+        )
+
+    reachable_valid_idx = [idx for idx in valid_mutants_idx if not _in_orphan_span(sorted_mutants[idx])]
+    scorable_idx = reachable_valid_idx if reachable_valid_idx else valid_mutants_idx
+    min_kill_rate = eff_policy["min_mutation_kill_rate"]
+    killed = sum(1 for idx in valid_mutants_idx if results_by_idx[idx] == "KILLED")
+    survived = sum(1 for idx in valid_mutants_idx if results_by_idx[idx] == "SURVIVED")
+    scorable_killed = sum(1 for idx in scorable_idx if results_by_idx[idx] == "KILLED")
+    scorable_survived = sum(1 for idx in scorable_idx if results_by_idx[idx] == "SURVIVED")
+    scorable_total = scorable_killed + scorable_survived
+    if not substantive_hunks:
+        kill_rate: float | None = None
+        calibration["mutation_kill_rate"] = None
+        calibration["mutation_status"] = "NOT_APPLICABLE"
+    else:
+        kill_rate = (scorable_killed / scorable_total) if scorable_total > 0 else 0.0
+        calibration["mutation_kill_rate"] = round(kill_rate, 4)
+        calibration["mutation_status"] = "EVALUATED"
     escalate_mutants = (
-        total_muts > 0
-        and survived > 0
-        and (killed == 0 or (min_kill_rate is not None and kill_rate + 1e-9 < min_kill_rate))
+        scorable_total > 0
+        and scorable_survived > 0
+        and (scorable_killed == 0 or (min_kill_rate is not None and kill_rate is not None and kill_rate + 1e-9 < min_kill_rate))
     )
 
-    for idx, mut in enumerate(sorted_mutants):
-        if not results_by_idx[idx]:
-            if escalate_mutants:
-                counterexamples.append({
-                    "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
-                    "kind": "SURVIVING_MUTANT",
-                    "severity": "blocking",
-                    "escalation": "agent_repair",
-                    "mutant_id": mut["id"],
-                    "file": mut["file"],
-                    "line": mut["line"],
-                    "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存且变异击杀率未达门限 ({killed}/{total_muts})，需补强验证或消解逻辑缺陷",
-                    "repro_input": mut["patch_text"],
-                    "patch_diff": mut["patch_text"],
-                    "base_output": "expected: verification suite fails on mutant",
-                    "cand_output": "actual: verification suite passed (mutant survived)",
-                })
-            else:
-                counterexamples.append({
-                    "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
-                    "kind": "SURVIVING_MUTANT",
-                    "severity": "soft",
-                    "escalation": "engineering",
-                    "auto_disposition": "engineering_coverage_ledger",
-                    "default_waive_reason": "局部快验未锁死的细粒度分支或常量微调，已自动归入工程覆盖附录账本",
-                    "mutant_id": mut["id"],
-                    "file": mut["file"],
-                    "line": mut["line"],
-                    "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存（验证套件假绿或存在冗余死分支）",
-                    "repro_input": mut["patch_text"],
-                    "patch_diff": mut["patch_text"],
-                    "base_output": "expected: verification suite fails on mutant",
-                    "cand_output": "actual: verification suite passed (mutant survived)",
-                })
+    for idx in valid_mutants_idx:
+        if results_by_idx[idx] != "SURVIVED":
+            continue
+        mut = sorted_mutants[idx]
+        matched_cp = _match_critical_port_for_mutant(mut, eff_policy["critical_ports"], plan, cand_syms_by_file)
+        if matched_cp:
+            counterexamples.append({
+                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+                "kind": "SURVIVING_MUTANT",
+                "severity": "blocking",
+                "escalation": "agent_repair",
+                "critical_port": matched_cp,
+                "mutant_id": mut["id"],
+                "file": mut["file"],
+                "line": mut["line"],
+                "summary": f"关键端口 {matched_cp} 的 Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存（独立阻断）",
+                "repro_input": mut["patch_text"],
+                "patch_diff": mut["patch_text"],
+                "base_output": "expected: verification suite fails on critical port mutant",
+                "cand_output": "actual: verification suite passed (critical port mutant survived)",
+            })
+        elif reachable_valid_idx and _in_orphan_span(mut):
+            counterexamples.append({
+                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+                "kind": "SURVIVING_MUTANT",
+                "severity": "soft",
+                "escalation": "engineering",
+                "auto_disposition": "engineering_coverage_ledger",
+                "default_waive_reason": "不可达孤岛符号内的变异体幸存，已自动归入工程覆盖附录账本",
+                "mutant_id": mut["id"],
+                "file": mut["file"],
+                "line": mut["line"],
+                "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存（不可达孤岛符号）",
+                "repro_input": mut["patch_text"],
+                "patch_diff": mut["patch_text"],
+                "base_output": "expected: verification suite fails on mutant",
+                "cand_output": "actual: verification suite passed (mutant survived)",
+            })
+        elif escalate_mutants:
+            counterexamples.append({
+                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+                "kind": "SURVIVING_MUTANT",
+                "severity": "blocking",
+                "escalation": "agent_repair",
+                "mutant_id": mut["id"],
+                "file": mut["file"],
+                "line": mut["line"],
+                "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存且变异击杀率未达门限 ({scorable_killed}/{scorable_total})",
+                "repro_input": mut["patch_text"],
+                "patch_diff": mut["patch_text"],
+                "base_output": "expected: verification suite fails on mutant",
+                "cand_output": "actual: verification suite passed (mutant survived)",
+            })
+        else:
+            counterexamples.append({
+                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+                "kind": "SURVIVING_MUTANT",
+                "severity": "soft",
+                "escalation": "engineering",
+                "auto_disposition": "engineering_coverage_ledger",
+                "default_waive_reason": "局部快验未锁死的细粒度分支或常量微调，已自动归入工程覆盖附录账本",
+                "mutant_id": mut["id"],
+                "file": mut["file"],
+                "line": mut["line"],
+                "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存（验证套件假绿或存在冗余死分支）",
+                "repro_input": mut["patch_text"],
+                "patch_diff": mut["patch_text"],
+                "base_output": "expected: verification suite fails on mutant",
+                "cand_output": "actual: verification suite passed (mutant survived)",
+            })
 
     if pinned_workers is not None:
         reported_workers = min(pinned_workers, max(1, len(sorted_mutants)))
@@ -4693,6 +6015,8 @@ def cmd_synth(
 
     if eff_cs is not None:
         ci_ok, ci_err = plan_ir.verify_core_suite_ci_wiring(eff_cs, repo)
+        if ci_ok:
+            ci_ok, ci_err = _verify_budget_ci_execution_integrity(eff_cs, repo)
         if not ci_ok:
             if fail(
                 lines,
@@ -4732,6 +6056,26 @@ def cmd_synth(
                     "base_output": "expected: CI-guarded core E2E suite exits 0",
                     "cand_output": f"exit={cs_rc}: {diag_tail}",
                 })
+            if eff_cs.get("product_budgets"):
+                b_ok, b_records, b_errs = _evaluate_product_budgets(
+                    eff_cs["product_budgets"], repo, tree_base_proj, eph_root, cand_sha, changed,
+                )
+                calibration["product_budgets"] = b_records
+                calibration["product_budgets_ok"] = b_ok
+                if not b_ok:
+                    for b_err in b_errs:
+                        counterexamples.append({
+                            "id": f"CE-BUD-{len(counterexamples) + 1:03d}",
+                            "kind": "PRODUCT_BUDGET_VIOLATION",
+                            "severity": "blocking",
+                            "escalation": "agent_repair",
+                            "file": (eff_cs.get("ci_manifests") or ["openspec/topology.json"])[0],
+                            "line": 1,
+                            "summary": b_err,
+                            "repro_input": "product_budgets",
+                            "base_output": "expected: product budget measurement passes signed contract",
+                            "cand_output": b_err,
+                        })
     else:
         golden_dir = repo / "golden"
         if golden_dir.is_dir():
@@ -4771,7 +6115,7 @@ def cmd_synth(
     record_attempt(cdir, "synth", True, f"counterexamples={len(counterexamples)}")
     ok(
         lines,
-        f"osmp:盲对抗合成与三大校准完成 counterexamples={len(counterexamples)} mutants={killed}/{len(validated_mutants)}",
+        f"osmp:盲对抗合成与三大校准完成 counterexamples={len(counterexamples)} mutants={killed}/{len(valid_mutants_idx)}",
         "osmp:对抗合成完成",
     )
     summary = "\n".join([
@@ -4779,7 +6123,7 @@ def cmd_synth(
         f"CHANGE: {plan['change']}",
         f"CAND_TREE_SHA256: {cand_sha}",
         f"COUNTEREXAMPLES: {len(counterexamples)}",
-        f"MUTANTS_KILLED: {killed}/{len(validated_mutants)}",
+        f"MUTANTS_KILLED: {killed}/{len(valid_mutants_idx)}",
         *lines,
     ]) + "\n"
     return 0, lines, summary
@@ -5524,14 +6868,22 @@ def _fold_topology_snapshot(repo: Path, plan: dict, cand_graph: dict, fold_laws:
             persisted_cs["ci_match_tokens"] = list(eff_cs["ci_match_tokens"])
         if eff_cs.get("min_mutation_kill_rate") is not None:
             persisted_cs["min_mutation_kill_rate"] = eff_cs["min_mutation_kill_rate"]
+        if eff_cs.get("critical_ports"):
+            persisted_cs["critical_ports"] = list(eff_cs["critical_ports"])
+        if eff_cs.get("applicable_scenarios"):
+            persisted_cs["applicable_scenarios"] = list(eff_cs["applicable_scenarios"])
+        if eff_cs.get("product_budgets"):
+            persisted_cs["product_budgets"] = copy.deepcopy(eff_cs["product_budgets"])
         if eff_cs.get("waive_orphan_golden_reason"):
             persisted_cs["waive_orphan_golden_reason"] = eff_cs["waive_orphan_golden_reason"]
         snapshot["core_suite"] = persisted_cs
     topo_file.parent.mkdir(parents=True, exist_ok=True)
-    topo_file.write_text(
+    tmp_topo = topo_file.with_name(f"{topo_file.name}.tmp.{os.getpid()}")
+    tmp_topo.write_text(
         json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    os.replace(tmp_topo, topo_file)
     return topo_file
 
 
@@ -5643,6 +6995,13 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         if bad != 0:
             return 1, lines, "\n".join(lines) + "\n"
         return 0, lines, "\n".join(lines) + "\n"
+
+    if ce_data.get("plan_sha256") != plan_sha:
+        bad += fail(
+            lines,
+            "osmp:存在未闭合反例 .osmp/counterexamples.json 与当前已签计划哈希不一致，请重跑 osmp synth (✗R48)",
+            "osmp:存在未闭合反例",
+        )
 
     if ce_data.get("hard_blocks"):
         bad += fail(lines, "osmp:存在未闭合反例 存在未清除的硬校准阻断项 (✗R48)", "osmp:存在未闭合反例")
@@ -5866,6 +7225,8 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
     eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
     if eff_cs is not None:
         ci_ok, ci_err = plan_ir.verify_core_suite_ci_wiring(eff_cs, repo)
+        if ci_ok:
+            ci_ok, ci_err = _verify_budget_ci_execution_integrity(eff_cs, repo)
         if not ci_ok:
             bad += fail(
                 lines,
@@ -5881,6 +7242,46 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                     f"osmp:核心套件回归未清 fold 阶段常驻核心端到端套件回归失败 (exit={cs_rc}): {cs_msg} (✗R46)",
                     "osmp:核心套件回归未清",
                 )
+            if eff_cs.get("product_budgets"):
+                ce_cal = ce_data.get("calibration") if isinstance(ce_data.get("calibration"), dict) else {}
+                has_frozen_budgets = ("product_budgets" in ce_cal) or ("product_budgets_ok" in ce_cal)
+                ce_budgets = ce_cal.get("product_budgets")
+                if has_frozen_budgets and (
+                    ce_cal.get("product_budgets_ok") is False
+                    or not isinstance(ce_budgets, list)
+                    or not ce_budgets
+                ):
+                    bad += fail(
+                        lines,
+                        "osmp:核心套件回归未清 fold 阶段缺少 synth 冻结的产品预算测量记录，请重跑 osmp synth (✗R46)",
+                        "osmp:核心套件回归未清",
+                    )
+                else:
+                    expected_hashes = (
+                        {
+                            str(item.get("key") or item.get("artifact_path")): str(item.get("artifact_sha256") or "")
+                            for item in ce_budgets
+                            if isinstance(item, dict) and item.get("passed")
+                        }
+                        if has_frozen_budgets
+                        else None
+                    )
+                    fold_cand_sha = compute_cand_tree_sha256(repo, base_commit, exclude_rel_cdir=rel_cdir)
+                    fb_ok, _fb_recs, fb_errs = _evaluate_product_budgets(
+                        eff_cs["product_budgets"],
+                        repo,
+                        tree_base_proj,
+                        eph_root,
+                        fold_cand_sha,
+                        changed,
+                        expected_hashes=expected_hashes,
+                    )
+                    if not fb_ok:
+                        bad += fail(
+                            lines,
+                            f"osmp:核心套件回归未清 fold 阶段产品预算复验未通过: {'; '.join(fb_errs)} (✗R46)",
+                            "osmp:核心套件回归未清",
+                        )
 
     if bad != 0:
         return 1, lines, "\n".join(lines) + "\n"

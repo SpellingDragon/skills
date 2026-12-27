@@ -607,6 +607,9 @@ def semantic_hash(plan: dict) -> str:
         locked["schema_version"] = norm.get("schema_version", 3)
         locked["expected_breaks"] = norm.get("expected_breaks", [])
         locked["allow_test_touches"] = bool(norm.get("allow_test_touches", False))
+    for key in ("min_mutation_kill_rate", "critical_ports", "applicable_scenarios"):
+        if key in norm:
+            locked[key] = norm[key]
     if isinstance(norm.get("design_brief"), dict):
         locked["design_brief"] = norm["design_brief"]
     if isinstance(norm.get("core_suite"), dict):
@@ -2403,7 +2406,7 @@ def _parse_kill_rate(val) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
     fval = float(val)
-    if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+    if not math.isfinite(fval) or not (0.0 < fval <= 1.0):
         return None
     return fval
 
@@ -2455,6 +2458,18 @@ def resolve_effective_core_suite(plan: dict, repo_root=None) -> dict | None:
     if cs is not None and not isinstance(cs, dict):
         return None
 
+    policy = {}
+    for key, default in (("min_mutation_kill_rate", 0.8), ("critical_ports", []),
+                         ("applicable_scenarios", []), ("product_budgets", [])):
+        for source in (cs, plan, base_cs):
+            if isinstance(source, dict) and key in source and source[key] is not None:
+                policy[key] = copy.deepcopy(source[key])
+                break
+        else:
+            policy[key] = default
+    policy["critical_ports"] = _norm_str_list(policy["critical_ports"])
+    policy["applicable_scenarios"] = _norm_str_list(policy["applicable_scenarios"])
+
     if isinstance(cs, dict):
         raw_op = cs.get("op")
         op = str(raw_op).strip() if _is_nonempty_str(raw_op) else ("modify" if base_cs else "add")
@@ -2473,9 +2488,6 @@ def resolve_effective_core_suite(plan: dict, repo_root=None) -> dict | None:
         ci_match_tokens = _norm_str_list(cs.get("ci_match_tokens"))
         if not ci_match_tokens and inherit_base:
             ci_match_tokens = _norm_str_list(base_cs.get("ci_match_tokens"))
-        rate = _parse_kill_rate(cs.get("min_mutation_kill_rate"))
-        if rate is None and base_cs is not None:
-            rate = _parse_kill_rate(base_cs.get("min_mutation_kill_rate"))
         waive_reason = (
             cs.get("waive_orphan_golden_reason").strip()
             if isinstance(cs.get("waive_orphan_golden_reason"), str)
@@ -2487,7 +2499,7 @@ def resolve_effective_core_suite(plan: dict, repo_root=None) -> dict | None:
             "case_paths": case_paths,
             "ci_manifests": ci_manifests,
             "ci_match_tokens": ci_match_tokens,
-            "min_mutation_kill_rate": rate,
+            **policy,
             "leaves": _norm_str_list(cs.get("leaves")),
             "waive_orphan_golden_reason": waive_reason,
         }
@@ -2506,7 +2518,7 @@ def resolve_effective_core_suite(plan: dict, repo_root=None) -> dict | None:
                 "case_paths": _norm_core_suite_paths(base_cs.get("case_paths")),
                 "ci_manifests": _norm_core_suite_paths(base_cs.get("ci_manifests")),
                 "ci_match_tokens": _norm_str_list(base_cs.get("ci_match_tokens")),
-                "min_mutation_kill_rate": _parse_kill_rate(base_cs.get("min_mutation_kill_rate")),
+                **policy,
                 "leaves": _norm_str_list(base_cs.get("leaves")),
                 "waive_orphan_golden_reason": waive_reason,
             }
@@ -2532,6 +2544,18 @@ def is_core_suite_case_path(rel_path: str, core_suite: dict | None) -> bool:
     return False
 
 
+def _direct_ci_command(command: str) -> list[str]:
+    if not isinstance(command, str) or re.search(r"[;&|`<>\n\r$]", command):
+        return []
+    try:
+        argv = shlex.split(command, comments=True)
+    except ValueError:
+        return []
+    if not argv or Path(argv[0]).name in ("echo", "printf", "true", ":", "exit", "false"):
+        return []
+    return argv
+
+
 def verify_core_suite_ci_wiring(core_suite: dict | None, repo_root) -> tuple[bool, str]:
     """核验仓库（或父 Git 仓顶层）声明的 CI 清单是否真实调用核心套件执行锚点。"""
     if not isinstance(core_suite, dict) or core_suite.get("op") == "remove":
@@ -2547,6 +2571,13 @@ def verify_core_suite_ci_wiring(core_suite: dict | None, repo_root) -> tuple[boo
     root_path = Path(repo_root).resolve()
     git_top_loaded = False
     git_top: Path | None = None
+    error = _policy_error(core_suite)
+    if error:
+        return False, error
+    budgets = core_suite.get("product_budgets", [])
+    for budget in budgets:
+        if _norm_rel_path(budget["ci_manifest"]) not in _norm_core_suite_paths(ci_manifests):
+            return False, f"预算 CI 入口未登记: {budget['ci_manifest']}"
     effective_texts: list[str] = []
 
     for manifest_rel in ci_manifests:
@@ -2581,11 +2612,38 @@ def verify_core_suite_ci_wiring(core_suite: dict | None, repo_root) -> tuple[boo
             raw_text = found_file.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             return False, f"CI 清单文件不可读: {norm_manifest} ({exc})"
-        effective_lines = [
-            line for line in raw_text.splitlines()
-            if not line.lstrip().startswith("#")
-        ]
-        effective_texts.append("\n".join(effective_lines))
+        required = [b for b in budgets if _norm_rel_path(b["ci_manifest"]) == norm_manifest]
+        if required:
+            try:
+                import yaml
+            except ImportError:
+                return False, "核验预算 CI 执行步骤需要 PyYAML"
+            try:
+                workflow = yaml.safe_load(raw_text)
+            except yaml.YAMLError as exc:
+                return False, f"CI 清单解析失败: {exc}"
+            jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+            commands = []
+            for job in jobs.values() if isinstance(jobs, dict) else ():
+                if not isinstance(job, dict) or "if" in job or job.get("continue-on-error"):
+                    continue
+                steps = job.get("steps")
+                for step in steps if isinstance(steps, list) else ():
+                    if not isinstance(step, dict) or "if" in step or step.get("continue-on-error"):
+                        continue
+                    argv = _direct_ci_command(step.get("run", "").strip() if isinstance(step.get("run"), str) else "")
+                    if argv:
+                        commands.append(argv)
+            for budget in required:
+                if _direct_ci_command(budget["measurement_command"]) not in commands:
+                    return False, f"CI 清单 {norm_manifest} 缺少直接测量步骤: {budget['metric']}"
+            effective_texts.extend(" ".join(cmd) for cmd in commands)
+        else:
+            for line in raw_text.splitlines():
+                command = re.sub(r"^\s*(?:-\s*)?(?:run:\s*)?", "", line)
+                argv = _direct_ci_command(command)
+                if argv:
+                    effective_texts.append(" ".join(argv))
 
     expected_tokens = match_tokens if match_tokens else [runner_cmd]
     missing_tokens = [
@@ -2597,7 +2655,43 @@ def verify_core_suite_ci_wiring(core_suite: dict | None, repo_root) -> tuple[boo
     return True, ""
 
 
+def _policy_error(policy: dict) -> str:
+    rate = policy.get("min_mutation_kill_rate")
+    if rate is not None and _parse_kill_rate(rate) is None:
+        return f"min_mutation_kill_rate={rate!r} 须为 (0, 1] 数值"
+    for key in ("critical_ports", "applicable_scenarios"):
+        ids = policy.get(key, [])
+        if not isinstance(ids, list) or any(not _is_nonempty_str(x) or x != x.strip() for x in ids) or len(ids) != len(set(ids)):
+            return f"{key} 须为无重复的非空字符串 ID 列表"
+    budgets = policy.get("product_budgets", [])
+    if not isinstance(budgets, list):
+        return "product_budgets 须为列表"
+    for index, budget in enumerate(budgets):
+        label = f"product_budgets[{index}]"
+        if not isinstance(budget, dict):
+            return f"{label} 须为对象"
+        for key in ("source", "metric", "unit", "measurement_command"):
+            if not _is_nonempty_str(budget.get(key)):
+                return f"{label}.{key} 缺失或为空"
+        for key in ("ci_manifest", "artifact_path"):
+            if not _is_safe_core_suite_rel_path(budget.get(key)):
+                return f"{label}.{key} 须为仓库内相对路径"
+        if budget.get("operator") not in ("<", "<=", ">", ">="):
+            return f"{label}.operator 非法"
+        limit = budget.get("threshold")
+        if type(limit) not in (int, float) or (isinstance(limit, float) and not math.isfinite(limit)):
+            return f"{label}.threshold 须为有限数值"
+        if not _direct_ci_command(budget["measurement_command"]):
+            return f"{label}.measurement_command 须为直接执行的测量命令"
+    return ""
+
+
 def _check_core_suite_contract(plan: dict, lines: list[str]) -> int:
+    if "product_budgets" in plan:
+        return fail(lines, "plan:product_budgets 请在 core_suite 中声明", "plan:核心套件契约非法")
+    error = _policy_error(plan)
+    if error:
+        return fail(lines, f"plan:{error}", "plan:核心套件契约非法")
     if "core_suite" not in plan or plan.get("core_suite") is None:
         return 0
     cs = plan.get("core_suite")
@@ -2635,13 +2729,12 @@ def _check_core_suite_contract(plan: dict, lines: list[str]) -> int:
             if not isinstance(tokens, list) or any(not _is_nonempty_str(t) for t in tokens):
                 bad += fail(lines, "plan:core_suite.ci_match_tokens 须为非空字符串列表", "plan:核心套件契约非法")
 
-    if "min_mutation_kill_rate" in cs and cs.get("min_mutation_kill_rate") is not None:
-        if _parse_kill_rate(cs.get("min_mutation_kill_rate")) is None:
-            bad += fail(
-                lines,
-                f"plan:core_suite.min_mutation_kill_rate={cs.get('min_mutation_kill_rate')!r} 须为 0.0~1.0 数值",
-                "plan:核心套件契约非法",
-            )
+    error = _policy_error(cs)
+    if error:
+        bad += fail(lines, f"plan:core_suite.{error}", "plan:核心套件契约非法")
+    for key in ("min_mutation_kill_rate", "critical_ports", "applicable_scenarios"):
+        if key in plan and cs.get(key) is not None and plan[key] != cs[key]:
+            bad += fail(lines, f"plan:{key} 与 core_suite 冲突", "plan:核心套件契约非法")
     return bad
 
 
@@ -2675,6 +2768,9 @@ def _check_core_suite_repo_guards(
                 )
 
     if eff_cs is not None and cs_self_bad == 0:
+        error = _policy_error(eff_cs)
+        if error:
+            return fail(lines, f"plan:core_suite.{error}", "plan:核心套件契约非法")
         all_touched_files: set[str] = set()
         if isinstance(domains, list):
             for dom in domains:
@@ -4844,10 +4940,10 @@ def _synthesize_tradeoffs_from_adrs(adrs: list[dict], fallback_goal: str) -> lis
             "adr_id": adr_id,
             "unit_id": f"unit:adr:{adr_id}",
             "high_risk": bool(adr.get("high_risk")),
-            "topic": _clip_brief_text(_clean_text(adr.get("title")), 240) or f"关键决策 {adr_id}",
-            "chosen": _clip_brief_text(_clean_text(adr.get("decision")), 240) or "采纳既定方案",
-            "rejected": _clip_brief_text("；".join(rej_parts), 240) if rej_parts else "未声明显式否定方案",
-            "impact": _clip_brief_text(_clean_text(adr.get("tradeoff")), 240) or "按决策边界承担相应迁移成本",
+            "topic": strip_coding_noise(_clean_text(adr.get("title"))) or f"关键决策 {adr_id}",
+            "chosen": strip_coding_noise(_clean_text(adr.get("decision"))) or "采纳既定方案",
+            "rejected": strip_coding_noise("；".join(rej_parts)) if rej_parts else "未声明显式否定方案",
+            "impact": strip_coding_noise(_clean_text(adr.get("tradeoff"))) or "按决策边界承担相应迁移成本",
         })
     if not items:
         items.append({
@@ -4855,7 +4951,7 @@ def _synthesize_tradeoffs_from_adrs(adrs: list[dict], fallback_goal: str) -> lis
             "unit_id": "unit:adr:ADR-AUTO",
             "high_risk": False,
             "topic": "延续既有核心契约边界",
-            "chosen": _clip_brief_text(fallback_goal, 240) or "按计划目标推进",
+            "chosen": strip_coding_noise(fallback_goal) or "按计划目标推进",
             "rejected": "未声明额外备选方案",
             "impact": "影响限定在已声明模块变更范围内",
         })

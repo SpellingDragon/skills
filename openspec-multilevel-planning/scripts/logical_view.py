@@ -2795,10 +2795,10 @@ def _build_explainer_doc(
     comparison_rows: list[dict] = []
     for idx, row in enumerate(ordered_adr_rows):
         adr_id = str(row.get("adr_id") or f"ADR-{idx + 1}")
-        topic = _clean_brief_plain(row.get("topic") or adr_id, limit=36, fallback=adr_id)
-        chosen = _clean_brief_plain(row.get("chosen"), limit=90, fallback="采纳既定方案")
-        rejected = _clean_brief_plain(row.get("rejected"), limit=90, fallback="未声明否定备选")
-        impact = _clean_brief_plain(row.get("impact"), limit=90, fallback="限定在既定模块边界")
+        topic = _clean_brief_plain(row.get("topic") or adr_id, fallback=adr_id)
+        chosen = _clean_brief_plain(row.get("chosen"), fallback="采纳既定方案")
+        rejected = _clean_brief_plain(row.get("rejected"), fallback="未声明否定备选")
+        impact = _clean_brief_plain(row.get("impact"), fallback="限定在既定模块边界")
         comparison_rows.append({
             "id": id_reg.claim(f"tr_row_{idx + 1}_{adr_id}"),
             "label": _escape_inline_md(topic),
@@ -2998,7 +2998,7 @@ _DOCK_CSS = """
   .ask-button, .js .ask-button.interactive, .ask-floating, [data-follow-up-ui], #explainer-follow-up-dialog, .follow-up-bar, [aria-controls^="explainer-follow-up-"], .follow-up-controls, .ask-dialog { display: none !important; }
   .table-scroll { width: 100%; overflow-x: auto; }
   .osmp-tradeoffs-table { width: 100%; border-collapse: collapse; }
-  .osmp-tradeoffs-table th, .osmp-tradeoffs-table td { vertical-align: middle; }
+  .osmp-tradeoffs-table th, .osmp-tradeoffs-table td { vertical-align: top; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
   .osmp-tradeoffs-table .osmp-unit-notes { margin: 6px 0 0; }
   tr.osmp-tradeoff-row.osmp-focused { outline: 2px solid #2563eb; outline-offset: -1px; background: rgba(37, 99, 235, 0.08); }
   details.osmp-contract-appendix {

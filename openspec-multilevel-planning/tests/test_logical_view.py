@@ -588,12 +588,25 @@ class TestLogicalView(unittest.TestCase):
             "memory": "内存: 缓冲清空零残留",
             "retry": "重试: 允许安全幂等重试",
         }
+        long_topic = "单一满宽原生对比表完整承接长议题标题而不因三十六字硬上限发生省略截断导致审阅失真"
+        long_chosen = (
+            "第四幕使用单一满宽原生对比表完整呈现全部关键决策细节，无论是超过九十字的采纳方案阐述还是跨模块协同约束，"
+            "均在主视口表格单元内自然折行展示而绝不追加省略号截断尾段关键信息。"
+        )
+        long_rejected = (
+            "逐条生成窄栏小岔路图或对单元格施加九十字硬裁剪（一旦决策理由包含多段前提条件与定量阈值说明，"
+            "后半句核心否定依据就会被无声截断并迫使审阅者翻查原始文件）。"
+        )
+        long_impact = (
+            "显著提升高层审阅可读性并消除二次编译失真，所有在两百四十字契约上限内的取舍理由、淘汰短板与外部边界影响"
+            "均可一屏完整核对。"
+        )
         plan["design_brief"]["tradeoffs"].append({
             "adr_id": "ADR-2",
-            "topic": "单一原生对比表承接全部取舍决策",
-            "chosen": "第四幕使用单一原生对比表。",
-            "rejected": "逐条生成小岔路图（文字截断严重）。",
-            "impact": "提高可读性并消除二次编译。",
+            "topic": long_topic,
+            "chosen": long_chosen,
+            "rejected": long_rejected,
+            "impact": long_impact,
         })
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -678,6 +691,10 @@ class TestLogicalView(unittest.TestCase):
             thead_text = _visible_text(thead_m.group(1))
             for col_kw in ("采纳", "放弃", "影响", "拍板确认"):
                 self.assertIn(col_kw, thead_text)
+            act4_text = _visible_text(act4_sec)
+            for full_cell in (long_topic, long_chosen, long_rejected, long_impact):
+                self.assertIn(full_cell, act4_text)
+            self.assertNotIn("…", act4_text)
 
             adr_units = [u["unit_id"] for u in plan_ir.derive_review_units(plan) if u["kind"] == "adr"]
             self.assertGreaterEqual(len(adr_units), 2, f"期望至少 2 条 ADR 单元，实得 {adr_units}")
