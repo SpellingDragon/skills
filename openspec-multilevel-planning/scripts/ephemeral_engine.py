@@ -44,8 +44,12 @@ DEFAULT_CORE_SUITE_MAX_SEC = 120.0
 DEFAULT_MIN_MUTATION_KILL_RATE = 0.8
 DEFAULT_SYNTH_PILOT_SIZE = 12
 DEFAULT_SYNTH_PILOT_THRESHOLD = 24
+DEFAULT_MAX_MUTANTS_PER_BRANCH = 2
+DEFAULT_SYNTH_DENSITY_CAP_THRESHOLD = 64
 SYNTH_CHECKPOINT_SCHEMA_VERSION = 2
 SYNTH_VERDICT_TAXONOMY_VERSION = 2
+_MTIME_LOCK = threading.Lock()
+_LAST_MUTANT_MTIME_NS = 0
 _VALID_MUTANT_VERDICTS = frozenset({
     "KILLED",
     "SURVIVED",
@@ -314,19 +318,171 @@ def ensure_ephemeral_dirs(eph_root: Path) -> dict[str, Path]:
 def sandbox_env(eph_root: Path, extra: dict = None) -> dict:
     """构造共享仓外编译缓存的子进程环境变量字典。"""
     cache_dir = Path(eph_root).resolve() / "cache"
+    build_seed_dir = cache_dir / "build-seed"
+    ccache_dir = cache_dir / "ccache"
     cache_dir.mkdir(parents=True, exist_ok=True)
+    build_seed_dir.mkdir(parents=True, exist_ok=True)
+    ccache_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPYCACHEPREFIX"] = str(cache_dir / "pycache")
     env["GOCACHE"] = str(cache_dir / "gocache")
+    env["CCACHE_DIR"] = str(ccache_dir)
     env["CARGO_TARGET_DIR"] = str(cache_dir / "cargo-target")
+    env["CARGO_INCREMENTAL"] = os.environ.get("OSMP_CARGO_INCREMENTAL", "1")
     env["OSMP_SANDBOX_CACHE"] = str(cache_dir)
+    env["OSMP_WORKER_BUILD_DIR"] = str(build_seed_dir)
     env["OSMP_SKIP_AUTO_VIEW_RENDER"] = "1"
     if extra:
         for k, v in extra.items():
             if v is not None:
                 env[str(k)] = str(v)
     return env
+
+
+def _bump_file_mtime_monotonic(path: Path) -> None:
+    global _LAST_MUTANT_MTIME_NS
+    try:
+        st = path.stat()
+    except OSError:
+        return
+    now_ns = time.time_ns()
+    with _MTIME_LOCK:
+        target_ns = max(now_ns, int(getattr(st, "st_mtime_ns", 0)) + 2_000_000, _LAST_MUTANT_MTIME_NS + 1_000_000)
+        _LAST_MUTANT_MTIME_NS = target_ns
+    try:
+        os.utime(path, ns=(target_ns, target_ns))
+    except OSError:
+        pass
+
+
+def _compute_per_worker_build_jobs(cpu_count: int, active_workers: int) -> int:
+    raw_override = os.environ.get("OSMP_BUILD_JOBS", "").strip()
+    if raw_override:
+        try:
+            val = int(raw_override)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    cores = max(1, int(cpu_count or os.cpu_count() or 4))
+    budget_cores = max(1, int(math.floor(float(cores) * RESOURCE_UTIL_LIMIT)))
+    return max(1, budget_cores // max(1, int(active_workers)))
+
+
+def _clone_dir_cow_or_fast(src: Path, dst: Path) -> bool:
+    if not src.is_dir():
+        return False
+    if dst.exists():
+        shutil.rmtree(dst, ignore_errors=True)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        proc = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True, text=True)
+        if proc.returncode == 0 and dst.is_dir():
+            return True
+        shutil.rmtree(dst, ignore_errors=True)
+    elif os.name == "posix":
+        proc = subprocess.run(["cp", "--reflink=always", "-a", str(src), str(dst)], capture_output=True, text=True)
+        if proc.returncode == 0 and dst.is_dir():
+            return True
+        shutil.rmtree(dst, ignore_errors=True)
+    try:
+        usage = shutil.disk_usage(str(dst.parent))
+        if usage.total > 0 and (float(usage.free) / float(usage.total)) >= RESOURCE_RESERVE_RATIO:
+            total_bytes = 0
+            limit_bytes = int(float(usage.free) * 0.15)
+            within_limit = True
+            for root, _dirs, files in os.walk(src):
+                for fn in files:
+                    try:
+                        total_bytes += (Path(root) / fn).stat().st_size
+                    except OSError:
+                        pass
+                    if total_bytes > limit_bytes:
+                        within_limit = False
+                        break
+                if not within_limit:
+                    break
+            if within_limit:
+                shutil.copytree(src, dst, symlinks=True)
+                return True
+    except OSError:
+        shutil.rmtree(dst, ignore_errors=True)
+    dst.mkdir(parents=True, exist_ok=True)
+    return False
+
+
+def _init_worker_build_slot(eph_root: Path, slot_id: int) -> dict[str, Path]:
+    cache_dir = Path(eph_root).resolve() / "cache"
+    slot_root = cache_dir / "worker-slots" / f"slot-{slot_id}"
+    slot_root.mkdir(parents=True, exist_ok=True)
+    cargo_dst = slot_root / "cargo-target"
+    build_dst = slot_root / "build"
+    pycache_dst = slot_root / "pycache"
+    pycache_dst.mkdir(parents=True, exist_ok=True)
+
+    cargo_seed = cache_dir / "cargo-target"
+    cargo_marker = slot_root / ".cargo_seeded"
+    if cargo_seed.is_dir() and not cargo_marker.is_file():
+        _clone_dir_cow_or_fast(cargo_seed, cargo_dst)
+        try:
+            cargo_marker.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        cargo_dst.mkdir(parents=True, exist_ok=True)
+
+    build_seed = cache_dir / "build-seed"
+    build_marker = slot_root / ".build_seeded"
+    if build_seed.is_dir() and any(build_seed.iterdir()) and not build_marker.is_file():
+        _clone_dir_cow_or_fast(build_seed, build_dst)
+        try:
+            build_marker.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        build_dst.mkdir(parents=True, exist_ok=True)
+
+    return {
+        "root": slot_root,
+        "cargo_target": cargo_dst,
+        "build": build_dst,
+        "pycache": pycache_dst,
+    }
+
+
+def _build_worker_mutant_env(
+    slot_dirs: dict[str, Path],
+    slot_id: int,
+    build_jobs: int,
+    mut: dict | None = None,
+    mut_key: str = "",
+    pkg_name: str = "",
+    pkg_dir: str = "",
+) -> dict[str, str]:
+    jobs_s = str(max(1, int(build_jobs)))
+    inc_val = os.environ.get("OSMP_CARGO_INCREMENTAL", "1")
+    extra = {
+        "OSMP_WORKER_SLOT": str(slot_id),
+        "OSMP_WORKER_CACHE_DIR": str(slot_dirs["root"]),
+        "OSMP_WORKER_BUILD_DIR": str(slot_dirs["build"]),
+        "OSMP_BUILD_JOBS": jobs_s,
+        "CARGO_TARGET_DIR": str(slot_dirs["cargo_target"]),
+        "CARGO_INCREMENTAL": inc_val,
+        "CARGO_BUILD_JOBS": jobs_s,
+        "CMAKE_BUILD_PARALLEL_LEVEL": jobs_s,
+        "PYTHONPYCACHEPREFIX": str(slot_dirs["pycache"]),
+    }
+    if mut is not None:
+        extra["OSMP_MUTANT_ID"] = str(mut.get("id") or "")
+        extra["OSMP_MUTANT_FILE"] = str(mut.get("file") or "")
+    if mut_key:
+        extra["OSMP_MUTANT_KEY"] = mut_key
+    if pkg_name:
+        extra["OSMP_MUTANT_PACKAGE"] = pkg_name
+    if pkg_dir:
+        extra["OSMP_MUTANT_PACKAGE_DIR"] = pkg_dir
+    return extra
 
 
 def _read_attempt_entries(cdir: Path) -> list[dict]:
@@ -1757,7 +1913,707 @@ def _parse_unified0_diff(tree: Path, base_commit: str, rel_cdir: str = "") -> tu
                     "substantive": _lines_have_substantive_code(content_lines),
                 })
 
+    _annotate_diff_hunks_mutability(tree, hunks_by_file)
     return hunks_by_file, new_files
+
+
+_RUST_INLINE_TEST_ATTR_RE = re.compile(
+    r"^\s*#\[\s*(?:"
+    r"cfg\s*\([^)]*\btest\b[^)]*\)"
+    r"|(?:[A-Za-z_]\w*::)*test(?:\s*\([^)]*\))?"
+    r"|rstest(?:\s*\([^)]*\))?"
+    r"|quickcheck(?:\s*\([^)]*\))?"
+    r")\s*\]"
+)
+_JS_VITEST_INLINE_RE = re.compile(r"^\s*if\s*\(\s*import\.meta\.vitest\b")
+_ZIG_INLINE_TEST_RE = re.compile(r'^\s*test(?:\s+"(?:[^"\\]|\\.)*")?\s*\{')
+_D_INLINE_TEST_RE = re.compile(r"^\s*unittest\s*(?:\{|//|$)")
+_NON_EXEC_DECL_LINE_RE = re.compile(
+    r"^(?:"
+    r"[{}(),;]+"
+    r"|(?:pub(?:\s*\([^)]*\))?\s+)?(?:use\s+.+;|mod\s+[A-Za-z_]\w*\s*;|extern\s+crate\s+.+;)"
+    r"|package\s+[A-Za-z_][\w./-]*\s*;?"
+    r"|import\s+(?:static\s+|type\s+)?(?:[A-Za-z0-9_.*{}\s,:/\"'@-]+)\s*;?"
+    r"|export\s+type\s+.+"
+    r"|export\s*\{[^}]*\}\s*from\s*['\"][^'\"]+['\"]\s*;?"
+    r"|using\s+(?:static\s+)?[A-Za-z_][\w.:=\s]*;"
+    r"|#\s*(?:include\s+[<\"].+[>\"]|pragma\b.*|ifndef\s+\w+|endif\b.*)"
+    r"|@[A-Za-z_][\w.]*(?:\([^;{}]*\))?"
+    r"|(?:pub(?:\s*\([^)]*\))?\s+|export\s+)?type\s+[A-Za-z_]\w*(?:<[^;{}]*>)?\s*=\s*[^;{}=]+;?"
+    r")$"
+)
+
+
+def _line_in_spans(line_no: int, spans: list[tuple[int, int]]) -> bool:
+    for lo, hi in spans:
+        if lo <= line_no <= hi:
+            return True
+        if lo > line_no:
+            break
+    return False
+
+
+def _all_lines_in_spans(lines: list[int], spans: list[tuple[int, int]]) -> bool:
+    return bool(lines) and bool(spans) and all(_line_in_spans(ln, spans) for ln in lines)
+
+
+def _merge_line_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    ordered = sorted((min(a, b), max(a, b)) for a, b in spans)
+    merged = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _scan_brace_item_end_line(file_lines: list[str], start_idx: int, is_rust: bool = False) -> int:
+    """从 start_idx (0-based) 起扫描附着声明（跳过额外属性/注释），返回其 { ... } 块或 `;` 结束的 1-based 行号。"""
+    n_lines = len(file_lines)
+    depth = 0
+    saw_open_brace = False
+    attr_bracket_depth = 0
+    in_block_comment = 0
+    i_ln = start_idx
+    while i_ln < n_lines:
+        line = file_lines[i_ln]
+        j = 0
+        m = len(line)
+        while j < m:
+            if in_block_comment > 0:
+                if is_rust and line[j:j + 2] == "/*":
+                    in_block_comment += 1
+                    j += 2
+                    continue
+                if line[j:j + 2] == "*/":
+                    in_block_comment -= 1
+                    j += 2
+                    continue
+                j += 1
+                continue
+            ch = line[j]
+            nxt = line[j + 1] if j + 1 < m else ""
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = 1
+                j += 2
+                continue
+            if is_rust and ch in ("r", "b", "c"):
+                raw_m = re.match(r"^(?:b?r|cr)(#*)\"", line[j:])
+                if raw_m:
+                    hashes = raw_m.group(1)
+                    close_seq = '"' + hashes
+                    j += len(raw_m.group(0))
+                    found_raw_end = False
+                    while i_ln < n_lines:
+                        cur_l = file_lines[i_ln]
+                        pos = cur_l.find(close_seq, j)
+                        if pos != -1:
+                            j = pos + len(close_seq)
+                            line = cur_l
+                            m = len(line)
+                            found_raw_end = True
+                            break
+                        i_ln += 1
+                        j = 0
+                    if not found_raw_end:
+                        return n_lines
+                    continue
+            if ch == '"':
+                j += 1
+                while j < m:
+                    if line[j] == "\\":
+                        j += 2
+                        continue
+                    if line[j] == '"':
+                        j += 1
+                        break
+                    j += 1
+                continue
+            if ch == "'":
+                if is_rust:
+                    ch_m = re.match(r"^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'", line[j:])
+                    if ch_m:
+                        j += len(ch_m.group(0))
+                        continue
+                    lt_m = re.match(r"^'[A-Za-z_]\w*", line[j:])
+                    if lt_m:
+                        j += len(lt_m.group(0))
+                        continue
+                    j += 1
+                    continue
+                else:
+                    j += 1
+                    while j < m:
+                        if line[j] == "\\":
+                            j += 2
+                            continue
+                        if line[j] == "'":
+                            j += 1
+                            break
+                        j += 1
+                    continue
+            if not is_rust and ch == "`":
+                j += 1
+                while i_ln < n_lines:
+                    cur_l = file_lines[i_ln]
+                    cur_m = len(cur_l)
+                    closed_bt = False
+                    while j < cur_m:
+                        if cur_l[j] == "\\":
+                            j += 2
+                            continue
+                        if cur_l[j] == "`":
+                            j += 1
+                            closed_bt = True
+                            break
+                        j += 1
+                    if closed_bt:
+                        line = cur_l
+                        m = cur_m
+                        break
+                    i_ln += 1
+                    j = 0
+                continue
+            if not saw_open_brace:
+                if ch == "#" and (nxt == "[" or (nxt == "!" and j + 2 < m and line[j + 2] == "[")):
+                    attr_bracket_depth += 1
+                    j += 2 if nxt == "[" else 3
+                    continue
+                if attr_bracket_depth > 0:
+                    if ch == "[":
+                        attr_bracket_depth += 1
+                    elif ch == "]":
+                        attr_bracket_depth = max(0, attr_bracket_depth - 1)
+                    j += 1
+                    continue
+                if ch == ";":
+                    return i_ln + 1
+            if ch == "{":
+                saw_open_brace = True
+                depth += 1
+            elif ch == "}" and saw_open_brace:
+                depth -= 1
+                if depth <= 0:
+                    return i_ln + 1
+            j += 1
+        i_ln += 1
+    return n_lines
+
+
+_C_STYLE_NO_HASH_COMMENT_EXTS = frozenset({
+    ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".cs",
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".java", ".kt", ".swift", ".zig", ".d",
+})
+
+
+def _is_comment_or_blank_line_ext(line: str, in_block_comment: bool, ext: str) -> tuple[bool, bool]:
+    if ext not in _C_STYLE_NO_HASH_COMMENT_EXTS:
+        return _is_comment_or_blank_line(line, in_block_comment)
+    s = line.strip()
+    if not s:
+        return True, in_block_comment
+    if in_block_comment:
+        if "*/" in s:
+            after = s.split("*/", 1)[1].strip()
+            if not after or after.startswith(("//", "/*")):
+                return True, after.startswith("/*") and "*/" not in after
+            return False, False
+        return True, True
+    if s.startswith("//"):
+        return True, False
+    if s.startswith("/*"):
+        if "*/" in s[2:]:
+            after = s.split("*/", 1)[1].strip()
+            return (not after or after.startswith("//")), False
+        return True, True
+    if s.startswith("*"):
+        return True, False
+    return False, False
+
+
+def _detect_inline_test_spans(file_text: str, rel_file: str) -> list[tuple[int, int]]:
+    """识别生产源码文件内的语言标准内联测试块区间（1-based 闭区间），如 Rust #[cfg(test)]/#[test]、TS import.meta.vitest、Zig test{}、D unittest{}。"""
+    if not file_text:
+        return []
+    ext = Path(rel_file).suffix.lower()
+    if ext not in (".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".zig", ".d"):
+        return []
+    file_lines = file_text.splitlines()
+    n_lines = len(file_lines)
+    spans: list[tuple[int, int]] = []
+    idx = 0
+    in_block = False
+    while idx < n_lines:
+        raw_ln = file_lines[idx]
+        is_triv, in_block = _is_comment_or_blank_line_ext(raw_ln, in_block, ext)
+        if is_triv:
+            idx += 1
+            continue
+        if ext == ".rs" and _RUST_INLINE_TEST_ATTR_RE.match(raw_ln):
+            end_ln = _scan_brace_item_end_line(file_lines, idx, is_rust=True)
+            spans.append((idx + 1, max(idx + 1, end_ln)))
+            idx = max(idx + 1, end_ln)
+            continue
+        if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs") and _JS_VITEST_INLINE_RE.match(raw_ln):
+            end_ln = _scan_brace_item_end_line(file_lines, idx, is_rust=False)
+            spans.append((idx + 1, max(idx + 1, end_ln)))
+            idx = max(idx + 1, end_ln)
+            continue
+        if ext == ".zig" and _ZIG_INLINE_TEST_RE.match(raw_ln):
+            end_ln = _scan_brace_item_end_line(file_lines, idx, is_rust=False)
+            spans.append((idx + 1, max(idx + 1, end_ln)))
+            idx = max(idx + 1, end_ln)
+            continue
+        if ext == ".d" and _D_INLINE_TEST_RE.match(raw_ln):
+            end_ln = _scan_brace_item_end_line(file_lines, idx, is_rust=False)
+            spans.append((idx + 1, max(idx + 1, end_ln)))
+            idx = max(idx + 1, end_ln)
+            continue
+        idx += 1
+    return _merge_line_spans(spans)
+
+
+def _compute_non_exec_block_lines(file_lines: list[str], ext: str) -> set[int]:
+    """标记多行属性块 #[...] 与 Go/TS 多行 import (...) / import { ... } 块所在 1-based 行号集合。"""
+    non_exec: set[int] = set()
+    n = len(file_lines)
+    in_block_comment = False
+    attr_depth = 0
+    in_go_import_paren = False
+    in_js_import_brace = False
+    for idx in range(n):
+        raw = file_lines[idx]
+        is_triv, in_block_comment = _is_comment_or_blank_line_ext(raw, in_block_comment, ext)
+        if is_triv:
+            continue
+        cleaned = (_strip_hash_comments(raw) if ext == ".py" else _strip_c_style_comments(raw)).strip()
+        if not cleaned:
+            continue
+        ln_no = idx + 1
+        if attr_depth > 0:
+            non_exec.add(ln_no)
+            attr_depth += cleaned.count("[") - cleaned.count("]")
+            if attr_depth < 0:
+                attr_depth = 0
+            continue
+        if ext in (".rs", ".cs") and (cleaned.startswith("#[") or cleaned.startswith("#![")):
+            non_exec.add(ln_no)
+            delta = cleaned.count("[") - cleaned.count("]")
+            if delta > 0:
+                attr_depth = delta
+            continue
+        if ext == ".go":
+            if in_go_import_paren:
+                non_exec.add(ln_no)
+                if ")" in cleaned:
+                    in_go_import_paren = False
+                continue
+            if re.match(r"^import\s*\(\s*$", cleaned):
+                non_exec.add(ln_no)
+                in_go_import_paren = True
+                continue
+        if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+            if in_js_import_brace:
+                non_exec.add(ln_no)
+                if re.search(r"\}\s*from\s*['\"][^'\"]+['\"]\s*;?$", cleaned):
+                    in_js_import_brace = False
+                continue
+            if re.match(r"^(?:import|export)\s+(?:type\s+)?\{[^}]*$", cleaned):
+                non_exec.add(ln_no)
+                in_js_import_brace = True
+                continue
+    return non_exec
+
+
+def _py_is_type_checking_guard(test_node: ast.AST) -> bool:
+    if isinstance(test_node, ast.Name) and test_node.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test_node, ast.Attribute) and test_node.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _py_hunk_has_executable_stmt(tree: ast.AST, active_lines: set[int]) -> bool:
+    if not active_lines:
+        return False
+    min_ln, max_ln = min(active_lines), max(active_lines)
+    type_alias_cls = getattr(ast, "TypeAlias", ())
+
+    def _overlaps(node: ast.AST) -> bool:
+        lo = getattr(node, "lineno", 0)
+        hi = getattr(node, "end_lineno", lo)
+        if not lo or hi < min_ln or lo > max_ln:
+            return False
+        return any(lo <= ln <= hi for ln in active_lines)
+
+    def _walk_block(stmts: list[ast.stmt], is_body_head: bool = False) -> bool:
+        for idx_s, st in enumerate(stmts):
+            if not _overlaps(st):
+                continue
+            if isinstance(st, (ast.Import, ast.ImportFrom, ast.Pass, ast.Global, ast.Nonlocal)):
+                continue
+            if type_alias_cls and isinstance(st, type_alias_cls):
+                continue
+            if (
+                idx_s == 0
+                and is_body_head
+                and isinstance(st, ast.Expr)
+                and isinstance(st.value, ast.Constant)
+                and isinstance(st.value.value, str)
+            ):
+                continue
+            if isinstance(st, ast.AnnAssign) and st.value is None:
+                continue
+            if isinstance(st, ast.If) and _py_is_type_checking_guard(st.test):
+                if st.orelse and _walk_block(st.orelse, False):
+                    return True
+                continue
+            if isinstance(st, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                decs = getattr(st, "decorator_list", []) or []
+                if any(_overlaps(d) for d in decs):
+                    return True
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    args_obj = st.args
+                    defaults = [*(args_obj.defaults or []), *(d for d in (args_obj.kw_defaults or []) if d is not None)]
+                    if any(_overlaps(d) for d in defaults):
+                        return True
+                if _walk_block(st.body, True):
+                    return True
+                continue
+            return True
+        return False
+
+    body = getattr(tree, "body", [])
+    return _walk_block(body, True)
+
+
+def _is_non_executable_declaration_hunk(
+    file_lines: list[str],
+    hunk: dict,
+    rel_file: str,
+    inline_test_spans: list[tuple[int, int]],
+    py_tree: ast.AST | None = None,
+    non_exec_block_lines: set[int] | None = None,
+) -> bool:
+    """判定实质 Diff Hunk 是否完全由内联测试、导入/包声明、属性注解或纯类型声明构成（不含可执行生产逻辑）。"""
+    if not file_lines:
+        return True
+    ext = Path(rel_file).suffix.lower()
+    c_start = max(1, int(hunk.get("cand_start") or 1))
+    c_end = min(len(file_lines), int(hunk.get("cand_end") or c_start))
+    if c_start > c_end:
+        return True
+
+    active_lines: list[int] = []
+    in_block = False
+    for ln_no in range(1, c_end + 1):
+        is_triv, in_block = _is_comment_or_blank_line_ext(file_lines[ln_no - 1], in_block, ext)
+        if ln_no < c_start or is_triv:
+            continue
+        if _line_in_spans(ln_no, inline_test_spans):
+            continue
+        active_lines.append(ln_no)
+
+    if not active_lines:
+        return True
+
+    if ext == ".py" and py_tree is not None:
+        return not _py_hunk_has_executable_stmt(py_tree, set(active_lines))
+
+    block_lines = non_exec_block_lines if non_exec_block_lines is not None else _compute_non_exec_block_lines(file_lines, ext)
+    for ln_no in active_lines:
+        if ln_no in block_lines:
+            continue
+        raw = file_lines[ln_no - 1]
+        cleaned = (_strip_hash_comments(raw) if ext == ".py" else _strip_c_style_comments(raw)).strip()
+        if not cleaned:
+            continue
+        if not _NON_EXEC_DECL_LINE_RE.match(cleaned):
+            return False
+    return True
+
+
+def _annotate_diff_hunks_mutability(tree: Path, hunks_by_file: dict[str, list[dict]]) -> dict[str, list[tuple[int, int]]]:
+    """为每个文件的 diff hunks 标注 inline_test_only 与 mutatable，并返回各文件的内联测试块区间表。"""
+    inline_spans_by_file: dict[str, list[tuple[int, int]]] = {}
+    for rel_file, hlist in hunks_by_file.items():
+        if not _is_code_file(rel_file) or _is_test_file(rel_file):
+            for h in hlist:
+                h["mutatable"] = False
+                h["inline_test_only"] = False
+            continue
+        fpath = tree / rel_file
+        if not fpath.is_file():
+            for h in hlist:
+                h["mutatable"] = False
+                h["inline_test_only"] = False
+            continue
+        file_text = fpath.read_text(encoding="utf-8", errors="replace")
+        file_lines = file_text.splitlines()
+        ext = Path(rel_file).suffix.lower()
+        inline_spans = _detect_inline_test_spans(file_text, rel_file)
+        if inline_spans:
+            inline_spans_by_file[rel_file] = inline_spans
+        py_tree = None
+        if ext == ".py":
+            try:
+                py_tree = ast.parse(file_text)
+            except (SyntaxError, ValueError):
+                py_tree = None
+        non_exec_lines = None if ext == ".py" else _compute_non_exec_block_lines(file_lines, ext)
+        for h in hlist:
+            if not h.get("substantive"):
+                h["mutatable"] = False
+                h["inline_test_only"] = False
+                continue
+            c_start = max(1, int(h.get("cand_start") or 1))
+            c_end = min(len(file_lines), int(h.get("cand_end") or c_start))
+            non_triv_lines = [
+                ln_no for ln_no in range(c_start, c_end + 1)
+                if file_lines[ln_no - 1].strip()
+            ]
+            is_inline_only = bool(non_triv_lines) and _all_lines_in_spans(non_triv_lines, inline_spans)
+            h["inline_test_only"] = is_inline_only
+            if is_inline_only:
+                h["mutatable"] = False
+            else:
+                h["mutatable"] = not _is_non_executable_declaration_hunk(
+                    file_lines, h, rel_file, inline_spans, py_tree=py_tree, non_exec_block_lines=non_exec_lines
+                )
+    return inline_spans_by_file
+
+
+def _apply_unified_patch_in_memory(orig_bytes: bytes, patch_text: str) -> tuple[bytes | None, bool]:
+    """在内存中精确应用单文件标准 unified diff 补丁；若上下文失配或含二进制/重命名头则返回 (None, False) 交 git apply 回退。"""
+    if not patch_text:
+        return None, False
+    patch_lines = patch_text.splitlines()
+    if any(ln.startswith(("GIT binary patch", "rename from ", "rename to ", "copy from ")) for ln in patch_lines[:16]):
+        return None, False
+
+    has_crlf = b"\r\n" in orig_bytes
+    line_sep = "\r\n" if has_crlf else "\n"
+    orig_text = orig_bytes.decode("utf-8", errors="surrogateescape")
+    orig_had_trailing_nl = orig_text.endswith("\n")
+    orig_lines = orig_text.splitlines()
+
+    hunks: list[tuple[int, int, int, int, list[tuple[str, str, bool]]]] = []
+    idx = 0
+    n_pl = len(patch_lines)
+    used_zero_ctx = False
+    while idx < n_pl:
+        raw = patch_lines[idx]
+        m = _HUNK_HEADER_RE.match(raw)
+        if not m:
+            idx += 1
+            continue
+        old_start = int(m.group(1))
+        old_count = int(m.group(2)) if m.group(2) is not None else 1
+        new_start = int(m.group(3))
+        new_count = int(m.group(4)) if m.group(4) is not None else 1
+        idx += 1
+        ops: list[tuple[str, str, bool]] = []
+        ctx_seen = 0
+        rem_seen = 0
+        add_seen = 0
+        while idx < n_pl:
+            hl = patch_lines[idx]
+            if hl.startswith(("diff --git ", "--- ", "+++ ")) or _HUNK_HEADER_RE.match(hl):
+                break
+            if hl.startswith("\\"):
+                if ops:
+                    prev_op, prev_txt, _ = ops[-1]
+                    ops[-1] = (prev_op, prev_txt, True)
+                idx += 1
+                continue
+            if not hl:
+                if rem_seen + ctx_seen < old_count and add_seen + ctx_seen < new_count:
+                    ops.append((" ", "", False))
+                    ctx_seen += 1
+                    idx += 1
+                    continue
+                break
+            prefix = hl[0]
+            body = hl[1:]
+            if prefix == " ":
+                ops.append((" ", body, False))
+                ctx_seen += 1
+            elif prefix == "-":
+                ops.append(("-", body, False))
+                rem_seen += 1
+            elif prefix == "+":
+                ops.append(("+", body, False))
+                add_seen += 1
+            else:
+                return None, False
+            idx += 1
+        if (rem_seen + ctx_seen) != old_count or (add_seen + ctx_seen) != new_count:
+            return None, False
+        if ctx_seen == 0:
+            used_zero_ctx = True
+        hunks.append((old_start, old_count, new_start, new_count, ops))
+
+    if not hunks:
+        return None, False
+
+    out_lines: list[str] = []
+    cursor = 0
+    final_no_nl = not orig_had_trailing_nl and bool(orig_lines)
+    for old_start, old_count, _new_start, _new_count, ops in hunks:
+        pos = 0 if (old_count == 0 and old_start == 0) else (old_start if old_count == 0 else old_start - 1)
+        if pos < cursor or pos > len(orig_lines):
+            return None, False
+        out_lines.extend(orig_lines[cursor:pos])
+        src_i = pos
+        for op, txt, no_nl in ops:
+            if op in (" ", "-"):
+                if src_i >= len(orig_lines) or orig_lines[src_i] != txt:
+                    return None, False
+                if op == " ":
+                    out_lines.append(txt)
+                    if src_i == len(orig_lines) - 1:
+                        final_no_nl = no_nl
+                src_i += 1
+            elif op == "+":
+                out_lines.append(txt)
+                if src_i == len(orig_lines):
+                    final_no_nl = no_nl
+        cursor = src_i
+    if cursor < len(orig_lines):
+        out_lines.extend(orig_lines[cursor:])
+        final_no_nl = not orig_had_trailing_nl
+
+    if not out_lines:
+        return b"", used_zero_ctx
+    joined = line_sep.join(out_lines) + ("" if final_no_nl else line_sep)
+    return joined.encode("utf-8", errors="surrogateescape"), used_zero_ctx
+
+
+def _check_mutated_bytes_syntax(raw_bytes: bytes, rel_file: str) -> tuple[bool, str]:
+    ext = Path(rel_file).suffix.lower()
+    if ext == ".py":
+        try:
+            src = raw_bytes.decode("utf-8", errors="replace")
+            compile(src, rel_file, "exec")
+        except (SyntaxError, ValueError) as exc:
+            return False, f"COMPILE_ERROR in {rel_file}: {type(exc).__name__}: {exc}"
+    elif ext == ".json":
+        try:
+            json.loads(raw_bytes.decode("utf-8"))
+        except ValueError as exc:
+            return False, f"COMPILE_ERROR in {rel_file}: {exc}"
+    elif ext in (".sh", ".bash"):
+        chk = subprocess.run(["bash", "-n"], input=raw_bytes.decode("utf-8", errors="replace"), capture_output=True, text=True)
+        if chk.returncode != 0:
+            return False, f"COMPILE_ERROR in {rel_file}: {(chk.stderr or chk.stdout).strip()[:200]}"
+    return True, ""
+
+
+_LOW_SIGNAL_HELP_LOG_RE = re.compile(
+    r"(?:\b(?:help|about|long_about|long_help|arg_enum|value_name)\s*=|"
+    r"\b(?:println!|eprintln!|tracing::(?:trace|debug|info|warn)|log::(?:trace|debug|info|warn)|console\.(?:log|debug|info))\b)"
+)
+_HIGH_SIGNAL_OP_RE = re.compile(
+    r"(?:\b(?:return|raise|throw|break|continue|if|elif|else|match|switch|True|False|true|false|None|null|nil|Ok|Err|Some)\b"
+    r"|==|!=|<=|>=|&&|\|\||\b(?:and|or|not|in|is)\b)"
+)
+
+
+def _mutant_signal_priority(patch_text: str) -> int:
+    changed = [
+        ln[1:].strip()
+        for ln in patch_text.splitlines()
+        if (ln.startswith("+") or ln.startswith("-")) and not ln.startswith(("+++", "---"))
+    ]
+    joined = "\n".join(changed)
+    if _LOW_SIGNAL_HELP_LOG_RE.search(joined):
+        return 2
+    if _HIGH_SIGNAL_OP_RE.search(joined):
+        return 0
+    return 1
+
+
+def _resolve_max_mutants_per_branch(total_validated: int) -> int:
+    raw = os.environ.get("OSMP_MAX_MUTANTS_PER_BRANCH", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            return max(0, val)
+        except ValueError:
+            pass
+    if total_validated > DEFAULT_SYNTH_DENSITY_CAP_THRESHOLD:
+        return DEFAULT_MAX_MUTANTS_PER_BRANCH
+    return 0
+
+
+def _prune_redundant_branch_mutants(
+    validated_mutants: list[dict],
+    req_branches: list[dict],
+    mutatable_hunks: list[dict],
+    critical_ports: list[str],
+    plan: dict,
+    cand_syms_by_file: dict[str, list[dict]],
+    max_per_unit: int,
+) -> tuple[list[dict], int]:
+    """在保证 100% 生产决策分支、100% 可变异 Hunk 与 100% critical_ports 覆盖的前提下，按行为信号优先级收敛同分支冗余变异体。"""
+    if max_per_unit <= 0 or len(validated_mutants) <= max_per_unit:
+        return validated_mutants, 0
+
+    branches_by_file: dict[str, list[dict]] = {}
+    for br in req_branches:
+        branches_by_file.setdefault(br["file"], []).append(br)
+    hunks_by_file: dict[str, list[tuple[int, dict]]] = {}
+    for h_idx, h in enumerate(mutatable_hunks):
+        hunks_by_file.setdefault(h["file"], []).append((h_idx, h))
+
+    annotated: list[tuple[int, int, dict, list[str], list[int], bool]] = []
+    for orig_idx, m in enumerate(validated_mutants):
+        mfile = m["file"]
+        t_lines = m.get("touched_lines") or [m["line"]]
+        cov_br = [
+            br["id"]
+            for br in branches_by_file.get(mfile, ())
+            if any(int(br["start_line"]) <= ln <= int(br["end_line"]) for ln in t_lines)
+        ]
+        cov_hk = [
+            h_idx
+            for h_idx, h in hunks_by_file.get(mfile, ())
+            if any(int(h["cand_start"]) <= ln <= int(h["cand_end"]) for ln in t_lines)
+        ]
+        is_crit = bool(_match_critical_port_for_mutant(m, critical_ports, plan, cand_syms_by_file))
+        prio = _mutant_signal_priority(m.get("patch_text", ""))
+        annotated.append((prio, orig_idx, m, cov_br, cov_hk, is_crit))
+
+    annotated.sort(key=lambda item: (0 if item[5] else 1, item[0], item[2]["file"], item[2]["line"], item[2]["id"]))
+    br_counts: dict[str, int] = {}
+    hk_counts: dict[int, int] = {}
+    kept_indices: set[int] = set()
+
+    for _prio, orig_idx, _m, cov_br, cov_hk, is_crit in annotated:
+        need_keep = is_crit
+        if not need_keep and any(hk_counts.get(hid, 0) == 0 for hid in cov_hk):
+            need_keep = True
+        if not need_keep and cov_br and any(br_counts.get(bid, 0) < max_per_unit for bid in cov_br):
+            need_keep = True
+        if not need_keep and not cov_br and cov_hk and any(hk_counts.get(hid, 0) < max_per_unit for hid in cov_hk):
+            need_keep = True
+        if not need_keep and not cov_br and not cov_hk:
+            need_keep = True
+        if need_keep:
+            kept_indices.add(orig_idx)
+            for bid in cov_br:
+                br_counts[bid] = br_counts.get(bid, 0) + 1
+            for hid in cov_hk:
+                hk_counts[hid] = hk_counts.get(hid, 0) + 1
+
+    kept = [m for i, m in enumerate(validated_mutants) if i in kept_indices]
+    return kept, len(validated_mutants) - len(kept)
 
 
 def _norm_diff_stmt(line: str, is_py: bool) -> str:
@@ -1771,12 +2627,19 @@ def _norm_diff_stmt(line: str, is_py: bool) -> str:
     return collapsed
 
 
-def _extract_production_diff_branches(repo: Path, substantive_hunks: list[dict]) -> list[dict]:
+def _extract_production_diff_branches(
+    repo: Path,
+    substantive_hunks: list[dict],
+    inline_test_spans_by_file: dict[str, list[tuple[int, int]]] | None = None,
+) -> list[dict]:
     branches: list[dict] = []
     seen_keys: set[tuple[str, int, int, str]] = set()
     bare_keywords = frozenset({"else:", "else", "try:", "try", "finally:", "finally"})
+    spans_cache: dict[str, list[tuple[int, int]]] = dict(inline_test_spans_by_file or {})
 
     for shunk in substantive_hunks:
+        if not shunk.get("mutatable", True):
+            continue
         rel_file = _norm_rel(shunk["file"])
         if not _is_code_file(rel_file) or _is_test_file(rel_file):
             continue
@@ -1787,6 +2650,9 @@ def _extract_production_diff_branches(repo: Path, substantive_hunks: list[dict])
         file_lines = file_text.splitlines()
         if not file_lines:
             continue
+        if rel_file not in spans_cache:
+            spans_cache[rel_file] = _detect_inline_test_spans(file_text, rel_file)
+        inline_spans = spans_cache[rel_file]
         is_py = Path(rel_file).suffix.lower() == ".py"
         c_start = max(1, int(shunk["cand_start"]))
         c_end = min(len(file_lines), int(shunk["cand_end"]))
@@ -1801,14 +2667,20 @@ def _extract_production_diff_branches(repo: Path, substantive_hunks: list[dict])
             hi = min(c_end, a_end)
             if lo > hi:
                 return None
+            eff_lo = 0
+            eff_hi = 0
             has_new = False
             for ln in range(lo, hi + 1):
+                if _line_in_spans(ln, inline_spans):
+                    continue
+                if eff_lo == 0:
+                    eff_lo = ln
+                eff_hi = ln
                 ns = _norm_diff_stmt(file_lines[ln - 1], is_py)
                 if not ns or ns in bare_keywords or ns in removed_stmts:
                     continue
                 has_new = True
-                break
-            return (lo, hi) if has_new else None
+            return (eff_lo, eff_hi) if (has_new and eff_lo > 0) else None
 
         raw_arms: list[tuple[int, int, str]] = []
         if is_py:
@@ -1895,6 +2767,8 @@ def _extract_production_diff_branches(repo: Path, substantive_hunks: list[dict])
             )
             markers: list[tuple[int, str]] = []
             for ln in range(c_start, c_end + 1):
+                if _line_in_spans(ln, inline_spans):
+                    continue
                 s = _strip_c_style_comments(file_lines[ln - 1]).strip()
                 m = branch_hdr_re.match(s)
                 if m:
@@ -2491,11 +3365,13 @@ def _restore_scratch_files(scratch: Path, rel_files: list[str], snapshot: dict[s
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(raw)
+                _bump_file_mtime_monotonic(dst)
         else:
             src_base = base_tree / rel
             if src_base.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(src_base.read_bytes())
+                _bump_file_mtime_monotonic(dst)
             elif dst.exists() or dst.is_symlink():
                 dst.unlink()
                 unlinked_rels.append(rel)
@@ -2551,7 +3427,421 @@ def _collect_proven_verify_entries(harness_dir: Path, proven_orders: dict[str, d
     return ordered_entries
 
 
-def _build_reverse_file_impact_map(cand_graph: dict, repo: Path | None = None) -> dict[str, set[str]]:
+_GENERIC_ENTRY_STEMS = frozenset({
+    "main", "lib", "mod", "index", "init", "__init__", "__main__",
+})
+_SKIP_WALK_DIRS = frozenset({
+    ".git", "__pycache__", "node_modules", ".venv", "venv", "target", "dist", "build", ".tox", ".mypy_cache", ".pytest_cache",
+})
+
+
+def _parse_cargo_toml_basic(toml_path: Path) -> tuple[str, set[str], list[str]]:
+    """解析 Cargo.toml 的 package.name、依赖包名集合与本地 path 依赖列表（优先 tomllib，回退轻量段解析）。"""
+    try:
+        raw_bytes = toml_path.read_bytes()
+    except OSError:
+        return "", set(), []
+    pkg_name = ""
+    dep_names: set[str] = set()
+    dep_paths: list[str] = []
+    parsed = None
+    try:
+        import tomllib  # type: ignore[import-not-found]
+        parsed = tomllib.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except Exception:
+        parsed = None
+
+    if isinstance(parsed, dict):
+        pkg_sec = parsed.get("package")
+        if isinstance(pkg_sec, dict) and isinstance(pkg_sec.get("name"), str):
+            pkg_name = pkg_sec["name"].strip()
+
+        def _collect_dep_table(tbl: object) -> None:
+            if not isinstance(tbl, dict):
+                return
+            for k, v in tbl.items():
+                dep_key = str(k).strip()
+                if dep_key:
+                    dep_names.add(dep_key)
+                if isinstance(v, dict):
+                    real_pkg = v.get("package")
+                    if isinstance(real_pkg, str) and real_pkg.strip():
+                        dep_names.add(real_pkg.strip())
+                    p_val = v.get("path")
+                    if isinstance(p_val, str) and p_val.strip():
+                        dep_paths.append(p_val.strip())
+
+        for sec_name in ("dependencies", "dev-dependencies", "build-dependencies"):
+            _collect_dep_table(parsed.get(sec_name))
+        tgt_sec = parsed.get("target")
+        if isinstance(tgt_sec, dict):
+            for tgt_cfg in tgt_sec.values():
+                if isinstance(tgt_cfg, dict):
+                    for sec_name in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        _collect_dep_table(tgt_cfg.get(sec_name))
+        return pkg_name, dep_names, dep_paths
+
+    cur_sec = ""
+    for raw_ln in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        ln = _strip_hash_comments(raw_ln).strip()
+        if not ln:
+            continue
+        sec_m = re.match(r"^\[([^\]]+)\]$", ln)
+        if sec_m:
+            cur_sec = sec_m.group(1).strip()
+            continue
+        if cur_sec == "package":
+            nm = re.match(r'^name\s*=\s*["\']([^"\']+)["\']', ln)
+            if nm:
+                pkg_name = nm.group(1).strip()
+        elif "dependencies" in cur_sec:
+            km = re.match(r"^([A-Za-z0-9_-]+)\s*=\s*(.+)$", ln)
+            if km:
+                dep_names.add(km.group(1).strip())
+                rhs = km.group(2)
+                pm = re.search(r'\bpath\s*=\s*["\']([^"\']+)["\']', rhs)
+                if pm:
+                    dep_paths.append(pm.group(1).strip())
+                pkgm = re.search(r'\bpackage\s*=\s*["\']([^"\']+)["\']', rhs)
+                if pkgm:
+                    dep_names.add(pkgm.group(1).strip())
+    return pkg_name, dep_names, dep_paths
+
+
+def _discover_workspace_package_dag(repo_path: Path, plan: dict | None = None) -> dict:
+    """跨语言发现工作区子包/模块边界与包级依赖图（Cargo/npm/Go/Python/Maven/Gradle/CMake + plan.architecture）。"""
+    repo_root = Path(repo_path).resolve()
+    packages: dict[str, dict] = {}
+    name_to_dirs: dict[str, set[str]] = {}
+    go_modules: list[tuple[str, str]] = []
+
+    def _reg_pkg(rel_dir: str, name: str, ecosystem: str) -> None:
+        d = _norm_rel(rel_dir) if rel_dir and rel_dir != "." else ""
+        entry = packages.setdefault(d, {"dir": d, "names": set(), "ecosystems": set(), "raw_dep_names": set(), "raw_dep_dirs": set()})
+        entry["ecosystems"].add(ecosystem)
+        if name:
+            entry["names"].add(name)
+            name_to_dirs.setdefault(name, set()).add(d)
+            norm_n = name.replace("-", "_")
+            name_to_dirs.setdefault(norm_n, set()).add(d)
+
+    if repo_root.is_dir():
+        for root, dirs, files in os.walk(repo_root):
+            rel_root = _norm_rel(str(Path(root).relative_to(repo_root))) if Path(root) != repo_root else ""
+            if rel_root.startswith("openspec/") or rel_root == "openspec":
+                dirs[:] = []
+                continue
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith("."))
+            fset = set(files)
+            cur_p = Path(root)
+
+            if "Cargo.toml" in fset:
+                c_name, c_deps, c_paths = _parse_cargo_toml_basic(cur_p / "Cargo.toml")
+                if c_name:
+                    _reg_pkg(rel_root, c_name, "cargo")
+                    packages[rel_root]["raw_dep_names"].update(c_deps)
+                    for dp in c_paths:
+                        resolved_dp = (cur_p / dp).resolve()
+                        try:
+                            rel_dp = _norm_rel(str(resolved_dp.relative_to(repo_root)))
+                            packages[rel_root]["raw_dep_dirs"].add("" if rel_dp == "." else rel_dp)
+                        except ValueError:
+                            pass
+
+            if "package.json" in fset:
+                try:
+                    pj = json.loads((cur_p / "package.json").read_text(encoding="utf-8", errors="replace"))
+                except (OSError, ValueError):
+                    pj = None
+                if isinstance(pj, dict):
+                    p_name = str(pj.get("name") or "").strip()
+                    if p_name or rel_root:
+                        _reg_pkg(rel_root, p_name or Path(rel_root).name, "npm")
+                        for dsec in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                            dtbl = pj.get(dsec)
+                            if isinstance(dtbl, dict):
+                                packages[rel_root]["raw_dep_names"].update(str(k).strip() for k in dtbl.keys() if str(k).strip())
+
+            if "go.mod" in fset:
+                try:
+                    gm_txt = (cur_p / "go.mod").read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    gm_txt = ""
+                mm = re.search(r"^\s*module\s+(\S+)", gm_txt, re.MULTILINE)
+                if mm:
+                    mod_path = mm.group(1).strip()
+                    go_modules.append((rel_root, mod_path))
+                    _reg_pkg(rel_root, mod_path, "go")
+
+            if "pyproject.toml" in fset:
+                try:
+                    import tomllib  # type: ignore[import-not-found]
+                    pp = tomllib.loads((cur_p / "pyproject.toml").read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    pp = None
+                if isinstance(pp, dict) and isinstance(pp.get("project"), dict):
+                    proj = pp["project"]
+                    py_name = str(proj.get("name") or "").strip()
+                    if py_name:
+                        _reg_pkg(rel_root, py_name, "python")
+                        for dep_spec in (proj.get("dependencies") or []):
+                            if isinstance(dep_spec, str):
+                                dm = re.match(r"^\s*([A-Za-z0-9_.-]+)", dep_spec)
+                                if dm:
+                                    packages[rel_root]["raw_dep_names"].add(dm.group(1))
+
+            if "pom.xml" in fset:
+                try:
+                    pom_txt = (cur_p / "pom.xml").read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    pom_txt = ""
+                aids = re.findall(r"<artifactId>\s*([^<\s]+)\s*</artifactId>", pom_txt)
+                if aids and rel_root:
+                    _reg_pkg(rel_root, aids[0], "maven")
+                    packages[rel_root]["raw_dep_names"].update(aids[1:])
+
+            for gf in ("build.gradle", "build.gradle.kts"):
+                if gf in fset and rel_root:
+                    try:
+                        g_txt = (cur_p / gf).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        g_txt = ""
+                    _reg_pkg(rel_root, Path(rel_root).name, "gradle")
+                    for pm in re.findall(r'project\s*\(\s*["\']:([^"\']+)["\']\s*\)', g_txt):
+                        sub_dir = _norm_rel(pm.replace(":", "/"))
+                        packages[rel_root]["raw_dep_dirs"].add(sub_dir)
+                        packages[rel_root]["raw_dep_names"].add(Path(sub_dir).name)
+
+        if go_modules:
+            for gm_dir, gm_path in go_modules:
+                gm_abs = (repo_root / gm_dir) if gm_dir else repo_root
+                for root, dirs, files in os.walk(gm_abs):
+                    dirs[:] = sorted(d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith("."))
+                    go_files = [f for f in files if f.endswith(".go") and not f.endswith("_test.go")]
+                    if not go_files:
+                        continue
+                    sub_rel = _norm_rel(str(Path(root).relative_to(repo_root))) if Path(root) != repo_root else ""
+                    sub_in_mod = _norm_rel(str(Path(root).relative_to(gm_abs))) if Path(root) != gm_abs else ""
+                    full_imp = f"{gm_path}/{sub_in_mod}" if sub_in_mod else gm_path
+                    _reg_pkg(sub_rel, full_imp, "go")
+                    for gf in files:
+                        if not gf.endswith(".go"):
+                            continue
+                        try:
+                            gt = (Path(root) / gf).read_text(encoding="utf-8", errors="ignore")
+                        except OSError:
+                            continue
+                        for imp in re.findall(r'"([^"\s]+)"', gt):
+                            if imp == gm_path or imp.startswith(gm_path + "/"):
+                                packages[sub_rel]["raw_dep_names"].add(imp)
+
+    # 仅在已发现多物理子包目录，或无物理清单但 plan.architecture 声明了不同目录模块时补充架构边
+    pkg_rev_adj: dict[str, set[str]] = {d: set() for d in packages}
+    for d, info in packages.items():
+        for dep_d in info["raw_dep_dirs"]:
+            if dep_d in packages and dep_d != d:
+                pkg_rev_adj.setdefault(dep_d, set()).add(d)
+        for dep_n in info["raw_dep_names"]:
+            for target_d in name_to_dirs.get(dep_n, ()):
+                if target_d != d:
+                    pkg_rev_adj.setdefault(target_d, set()).add(d)
+            for target_d in name_to_dirs.get(dep_n.replace("-", "_"), ()):
+                if target_d != d:
+                    pkg_rev_adj.setdefault(target_d, set()).add(d)
+
+    sorted_pkg_dirs = sorted((d for d in packages.keys() if d), key=lambda x: (-len(x), x))
+    has_root_pkg = "" in packages
+
+    def _file_to_pkg(rel_file: str) -> str | None:
+        nf = _norm_rel(rel_file)
+        if not nf:
+            return None
+        for pd in sorted_pkg_dirs:
+            if nf == pd or nf.startswith(pd + "/"):
+                return pd
+        return "" if has_root_pkg else None
+
+    if isinstance(plan, dict) and isinstance(plan.get("architecture"), dict) and len(packages) >= 2:
+        arch = plan["architecture"]
+        mod_to_pkg: dict[str, str] = {}
+        for m in (arch.get("modules") or []):
+            if not isinstance(m, dict) or m.get("op") == "remove":
+                continue
+            mid = str(m.get("id") or "").strip()
+            mpref = _norm_rel(str(m.get("path_prefix") or ""))
+            if mid and mpref:
+                mp = _file_to_pkg(mpref)
+                if mp is not None:
+                    mod_to_pkg[mid] = mp
+        for edge in (arch.get("edges") or []):
+            if not isinstance(edge, dict) or edge.get("op") == "remove":
+                continue
+            p_from = mod_to_pkg.get(str(edge.get("from") or "").strip())
+            p_to = mod_to_pkg.get(str(edge.get("to") or "").strip())
+            if p_from is not None and p_to is not None and p_from != p_to:
+                pkg_rev_adj.setdefault(p_to, set()).add(p_from)
+
+    rev_pkg_closure: dict[str, set[str]] = {}
+    for pd in packages:
+        vis = {pd}
+        dq: deque[str] = deque([pd])
+        while dq:
+            cur = dq.popleft()
+            for nxt in pkg_rev_adj.get(cur, ()):
+                if nxt not in vis:
+                    vis.add(nxt)
+                    dq.append(nxt)
+        rev_pkg_closure[pd] = vis
+
+    pkg_leaf_rank: dict[str, int] = {
+        pd: max(0, len(rev_pkg_closure.get(pd, {pd})) - 1)
+        for pd in packages
+    }
+    return {
+        "packages": packages,
+        "rev_pkg_closure": rev_pkg_closure,
+        "pkg_leaf_rank": pkg_leaf_rank,
+        "file_to_pkg": _file_to_pkg,
+        "multi_package": len(packages) >= 2,
+    }
+
+
+def _is_isolated_binary_entrypoint(rel_file: str, pkg_dir: str | None) -> bool:
+    nf = _norm_rel(rel_file)
+    p = Path(nf)
+    if p.name == "__main__.py":
+        return True
+    if p.suffix.lower() == ".rs":
+        sub = nf[len(pkg_dir) + 1:] if (pkg_dir and nf.startswith(pkg_dir + "/")) else nf
+        if sub == "src/main.rs" or sub.startswith("src/bin/"):
+            return True
+    return False
+
+
+def _extract_structured_import_refs(rel_file: str, text: str) -> tuple[set[str], set[str]]:
+    """提取源码中的结构化模块导入标识符与显式文件名/相对路径引用，避免全文词干误匹配。"""
+    ext = Path(rel_file).suffix.lower()
+    mod_tokens: set[str] = set()
+    path_refs: set[str] = set()
+
+    for m_path in re.findall(r'["\']([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,6})["\']', text):
+        np = _norm_rel(m_path)
+        if np:
+            path_refs.add(np)
+            path_refs.add(Path(np).name)
+
+    if ext in (".sh", ".bash"):
+        for m_sh in re.findall(r"\b([A-Za-z0-9_./-]+\.(?:py|sh|rs|go|ts|js))\b", text):
+            np = _norm_rel(m_sh)
+            if np:
+                path_refs.add(np)
+                path_refs.add(Path(np).name)
+
+    in_go_imp = False
+    for raw_ln in text.splitlines():
+        s = raw_ln.strip()
+        if not s or s.startswith(("//", "/*", "*")):
+            continue
+        if ext == ".py":
+            if s.startswith("#"):
+                continue
+            s_clean = _strip_hash_comments(s).strip()
+            m_from = re.match(r"^from\s+([.\w]+)\s+import\s+(.+)$", s_clean)
+            if m_from:
+                mod_part = m_from.group(1).strip(".")
+                if mod_part:
+                    for seg in mod_part.split("."):
+                        if seg:
+                            mod_tokens.add(seg)
+                    path_refs.add(mod_part.replace(".", "/") + ".py")
+                imp_part = m_from.group(2).strip("()")
+                for item in imp_part.split(","):
+                    tok = item.strip().split(" as ")[0].strip()
+                    if tok and tok != "*":
+                        mod_tokens.add(tok)
+                continue
+            m_imp = re.match(r"^import\s+(.+)$", s_clean)
+            if m_imp:
+                for item in m_imp.group(1).split(","):
+                    base = item.strip().split(" as ")[0].strip()
+                    for seg in base.split("."):
+                        if seg:
+                            mod_tokens.add(seg)
+                    if "." in base:
+                        path_refs.add(base.replace(".", "/") + ".py")
+                continue
+            for m_dyn in re.findall(r"(?:import_module|SourceFileLoader)\s*\(\s*['\"]([^'\"]+)['\"]", s_clean):
+                for seg in m_dyn.strip(".").split("."):
+                    if seg:
+                        mod_tokens.add(seg)
+        elif ext == ".rs":
+            s_clean = _strip_c_style_comments(s).strip()
+            m_rs = re.match(r"^(?:pub(?:\s*\([^)]*\))?\s+)?(?:use|mod|extern\s+crate)\s+([^;{]+)", s_clean)
+            if m_rs:
+                for tok in re.findall(r"[A-Za-z_]\w*", m_rs.group(1)):
+                    if tok not in ("crate", "self", "super", "as", "pub"):
+                        mod_tokens.add(tok)
+            for m_inc in re.findall(r'(?:include!|#\[\s*path\s*=)\s*\(?\s*"([^"]+)"', s_clean):
+                np = _norm_rel(str((Path(rel_file).parent / m_inc)))
+                if np:
+                    path_refs.add(np)
+                    path_refs.add(Path(np).name)
+        elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+            s_clean = _strip_c_style_comments(s).strip()
+            for m_js in re.findall(r"""(?:from|require\s*\(|import\s*\()\s*['"]([^'"]+)['"]""", s_clean):
+                if m_js.startswith("."):
+                    resolved = _norm_rel(str(Path(rel_file).parent / m_js))
+                    if resolved:
+                        path_refs.add(resolved)
+                        for cand_ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+                            path_refs.add(resolved + cand_ext)
+                            path_refs.add(resolved + "/index" + cand_ext)
+                else:
+                    for seg in m_js.split("/"):
+                        if seg and not seg.startswith("@"):
+                            mod_tokens.add(seg)
+        elif ext == ".go":
+            s_clean = _strip_c_style_comments(s).strip()
+            if in_go_imp:
+                if ")" in s_clean:
+                    in_go_imp = False
+                for gq in re.findall(r'"([^"]+)"', s_clean):
+                    path_refs.add(gq)
+                    mod_tokens.add(gq.split("/")[-1])
+                continue
+            if re.match(r"^import\s*\(", s_clean):
+                in_go_imp = True
+                continue
+            m_go = re.match(r'^import\s+(?:[A-Za-z_]\w*\s+)?"([^"]+)"', s_clean)
+            if m_go:
+                gq = m_go.group(1)
+                path_refs.add(gq)
+                mod_tokens.add(gq.split("/")[-1])
+        elif ext in (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh"):
+            m_inc = re.match(r'^\s*#\s*include\s+[<"]([^>"]+)[>"]', s)
+            if m_inc:
+                inc_p = _norm_rel(m_inc.group(1))
+                path_refs.add(inc_p)
+                path_refs.add(Path(inc_p).name)
+                rel_inc = _norm_rel(str(Path(rel_file).parent / inc_p))
+                if rel_inc:
+                    path_refs.add(rel_inc)
+        else:
+            m_gen = re.match(r"^(?:import|using|require)\s+([A-Za-z0-9_.:/*]+)", s)
+            if m_gen:
+                for seg in re.split(r"[.:/]", m_gen.group(1)):
+                    if seg and seg != "*":
+                        mod_tokens.add(seg)
+
+    return mod_tokens, path_refs
+
+
+def _build_reverse_file_impact_map(
+    cand_graph: dict,
+    repo: Path | None = None,
+    plan: dict | None = None,
+    pkg_dag: dict | None = None,
+) -> dict[str, set[str]]:
     """构建文件级反向依赖与源码引用传递闭包：changed_file -> {可能受影响的文件集合}。"""
     rev_adj: dict[str, set[str]] = {}
     all_files: set[str] = set()
@@ -2612,6 +3902,11 @@ def _build_reverse_file_impact_map(cand_graph: dict, repo: Path | None = None) -
     if repo is not None:
         repo_path = Path(repo)
         if repo_path.is_dir():
+            active_dag = pkg_dag if isinstance(pkg_dag, dict) else _discover_workspace_package_dag(repo_path, plan=plan)
+            file_to_pkg = active_dag["file_to_pkg"]
+            rev_pkg_closure: dict[str, set[str]] = active_dag["rev_pkg_closure"]
+            multi_package: bool = bool(active_dag.get("multi_package"))
+
             proc = subprocess.run(
                 ["git", "-C", str(repo_path), "-c", "core.quotePath=false", "ls-files", "--cached", "--others", "--exclude-standard"],
                 capture_output=True, text=True,
@@ -2621,7 +3916,7 @@ def _build_reverse_file_impact_map(cand_graph: dict, repo: Path | None = None) -
             else:
                 raw_paths = []
                 for root, dirs, files in os.walk(repo_path):
-                    dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules", ".venv")]
+                    dirs[:] = [d for d in dirs if d not in _SKIP_WALK_DIRS]
                     for fn in files:
                         raw_paths.append(str((Path(root) / fn).relative_to(repo_path)))
 
@@ -2632,7 +3927,7 @@ def _build_reverse_file_impact_map(cand_graph: dict, repo: Path | None = None) -
                 if not rel or rel in seen_rel:
                     continue
                 parts = rel.split("/")
-                if ".git" in parts or "__pycache__" in parts or rel.startswith("openspec/"):
+                if any(p in _SKIP_WALK_DIRS for p in parts) or rel.startswith("openspec/"):
                     continue
                 if not (_is_code_file(rel) or _is_test_file(rel)):
                     continue
@@ -2641,32 +3936,74 @@ def _build_reverse_file_impact_map(cand_graph: dict, repo: Path | None = None) -
                     rel_candidates.append(rel)
                     all_files.add(rel)
 
-            file_texts: dict[str, str] = {}
+            parsed_refs: dict[str, tuple[set[str], set[str]]] = {}
+            files_by_pkg: dict[str, list[str]] = {}
             for rel in rel_candidates:
+                pk = file_to_pkg(rel)
+                if pk is not None:
+                    files_by_pkg.setdefault(pk, []).append(rel)
                 try:
-                    file_texts[rel] = (repo_path / rel).read_text(encoding="utf-8", errors="ignore")
+                    txt = (repo_path / rel).read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     continue
+                parsed_refs[rel] = _extract_structured_import_refs(rel, txt)
 
-            code_matchers: list[tuple[str, str, re.Pattern[str] | None]] = []
+            code_metas: list[tuple[str, str, str, str | None, bool]] = []
             for rel_a in rel_candidates:
                 if not _is_code_file(rel_a):
                     continue
                 p_a = Path(rel_a)
-                stem = p_a.stem
-                stem_re = (
-                    re.compile(rf"\b{re.escape(stem)}\b")
-                    if stem and len(stem) >= 2 and stem not in ("__init__", "__main__")
-                    else None
-                )
-                code_matchers.append((rel_a, p_a.name, stem_re))
+                pk_a = file_to_pkg(rel_a)
+                is_bin = _is_isolated_binary_entrypoint(rel_a, pk_a)
+                code_metas.append((rel_a, p_a.name, p_a.stem, pk_a, is_bin))
 
-            for rel_b, text_b in file_texts.items():
-                for rel_a, name_a, stem_re_a in code_matchers:
+            for rel_b, (mods_b, paths_b) in parsed_refs.items():
+                pk_b = file_to_pkg(rel_b)
+                b_is_test = _is_test_file(rel_b)
+                for rel_a, name_a, stem_a, pk_a, a_is_bin in code_metas:
                     if rel_a == rel_b:
                         continue
-                    if name_a in text_b or (stem_re_a is not None and stem_re_a.search(text_b) is not None):
+                    if multi_package and pk_a is not None and pk_b is not None and pk_a != pk_b:
+                        if pk_b not in rev_pkg_closure.get(pk_a, {pk_a}):
+                            continue
+                        if a_is_bin:
+                            continue
+                    if a_is_bin and pk_a == pk_b:
+                        if not b_is_test and rel_a not in paths_b:
+                            continue
+
+                    matched_ref = False
+                    if rel_a in paths_b:
+                        matched_ref = True
+                    elif stem_a not in _GENERIC_ENTRY_STEMS and name_a in paths_b:
+                        matched_ref = True
+                    elif stem_a and len(stem_a) >= 2 and stem_a not in _GENERIC_ENTRY_STEMS and stem_a in mods_b:
+                        matched_ref = True
+                    if matched_ref:
                         _add_edge(rel_a, rel_b)
+
+            # 多包工作区库级保守闭包：非二进制入口的生产源文件可影响同包及下游依赖包的文件（绝不逆流污染上游或无依赖兄弟包）
+            if multi_package:
+                for pk_a, a_files in files_by_pkg.items():
+                    downstream_pkgs = rev_pkg_closure.get(pk_a, {pk_a})
+                    lib_sources = [
+                        fa for fa in a_files
+                        if _is_code_file(fa) and not _is_test_file(fa) and not _is_isolated_binary_entrypoint(fa, pk_a)
+                    ]
+                    bin_sources = [
+                        fa for fa in a_files
+                        if _is_code_file(fa) and not _is_test_file(fa) and _is_isolated_binary_entrypoint(fa, pk_a)
+                    ]
+                    same_pkg_tests = [fb for fb in a_files if _is_test_file(fb)]
+                    for fa in bin_sources:
+                        for fb in same_pkg_tests:
+                            _add_edge(fa, fb)
+                    for dp in downstream_pkgs:
+                        target_files = files_by_pkg.get(dp, ())
+                        for fa in lib_sources:
+                            for fb in target_files:
+                                if fa != fb:
+                                    _add_edge(fa, fb)
 
     impact_map: dict[str, set[str]] = {}
     for src in sorted(all_files):
@@ -3159,12 +4496,14 @@ def _compute_harness_fingerprint(
     sym_script: Path | None,
     pbt_script: Path | None,
     mutator_script: Path | None,
+    prebuild_script: Path | None = None,
 ) -> str:
     entries: list[tuple[str, str]] = []
     for label, sp in (
         ("symptom_witness", sym_script),
         ("blind_pbt", pbt_script),
         ("diff_mutator", mutator_script),
+        ("mutant_prebuild", prebuild_script),
     ):
         if sp is not None and Path(sp).is_file():
             entries.append((label, _sha256_file(Path(sp))))
@@ -3392,7 +4731,7 @@ def estimate_substantive_hunk_count(repo: Path, base_commit: str, rel_cdir: str 
     for rel_file, hunks in diff_hunks.items():
         if not _is_code_file(rel_file) or _is_test_file(rel_file):
             continue
-        count += sum(1 for h in hunks if h.get("substantive"))
+        count += sum(1 for h in hunks if h.get("substantive") and h.get("mutatable", True))
     return count
 
 
@@ -3442,6 +4781,7 @@ def load_synth_checkpoint_summary(change_dir, repo_root=None) -> dict | None:
             _find_harness_script(harness_dir, "symptom_witness"),
             _find_harness_script(harness_dir, "blind_pbt"),
             _find_harness_script(harness_dir, "diff_mutator"),
+            prebuild_script=_find_harness_script(harness_dir, "mutant_prebuild"),
         )
         if data.get("harness_fp") != harness_fp:
             return None
@@ -3496,6 +4836,7 @@ def _run_blind_pbt(
     harness_dir: Path,
     timeout: int = 120,
     pbt_out_dir: Path | None = None,
+    extra_env: dict | None = None,
 ) -> tuple[dict | None, int, str]:
     target_dir = Path(pbt_out_dir) if pbt_out_dir is not None else harness_dir
     if pbt_out_dir is not None:
@@ -3510,6 +4851,7 @@ def _run_blind_pbt(
         cwd=run_cwd,
         eph_root=eph_root,
         timeout=timeout,
+        extra_env=extra_env,
     )
     if not ((out or "") + (err or "")).strip() and not pbt_out.is_file():
         return None, rc, f"EMPTY_OUTPUT: blind_pbt 无任何输出 (exit={rc})"
@@ -3627,9 +4969,13 @@ def _run_mutation_suite_on_scratch(
     detail_out: dict | None = None,
     control_passed: set[str] | None = None,
     expected_assertion: str = "",
+    extra_env: dict | None = None,
+    prebuild_script: Path | None = None,
+    mut_file: str = "",
 ) -> tuple[bool, str]:
     passed_names: list[str] = []
     anomalies: list[tuple[str, str]] = []
+    active_env = dict(extra_env or {})
 
     def _finish(suite_ok: bool, msg: str, verdict: str, killer: str = "") -> tuple[bool, str]:
         if detail_out is not None:
@@ -3645,13 +4991,41 @@ def _run_mutation_suite_on_scratch(
         best = min(anomalies, key=lambda item: priority.get(item[0], 9))
         return best[0], best[1]
 
+    if prebuild_script is not None and prebuild_script.is_file():
+        if control_passed is None or prebuild_script.name in control_passed:
+            pb_t0 = time.monotonic()
+            pb_to = _script_timeout_for(prebuild_script.name, max(timeout, 60), script_timings, dynamic_timeout)
+            pb_args = ["--repo", str(scratch)]
+            if mut_file:
+                pb_args.extend(["--file", mut_file])
+            pb_rc, pb_out, pb_err = run_harness_script(
+                prebuild_script, pb_args, cwd=scratch, eph_root=eph_root, timeout=pb_to, extra_env=active_env
+            )
+            if timings_out is not None:
+                timings_out[prebuild_script.name] = round(time.monotonic() - pb_t0, 4)
+            if pb_rc == 0:
+                passed_names.append(prebuild_script.name)
+                active_env["OSMP_MUTANT_PREBUILT"] = "1"
+            else:
+                pb_comb = (((pb_out or "") + "\n" + (pb_err or "")).strip())
+                if pb_rc == 124:
+                    pb_cls = "TIMEOUT"
+                elif pb_rc in (126, 127) or pb_rc < 0 or pb_rc >= 128 or _UNRELATED_ERR_RE.search(pb_comb):
+                    pb_cls = "UNRELATED_ERROR"
+                elif re.search(r"\bAssertionError\b", pb_comb):
+                    pb_cls = _classify_verifier_failure(pb_rc, pb_out, pb_err, expected_assertion=expected_assertion)
+                else:
+                    pb_cls = "COMPILE_ERROR"
+                pb_tail = pb_comb[-600:]
+                return _finish(False, f"{prebuild_script.name} {pb_cls.lower()} (exit={pb_rc}): {pb_tail}", pb_cls, prebuild_script.name)
+
     def _eval_verify(vscript: Path) -> tuple[str, str]:
         if control_passed is not None and vscript.name not in control_passed:
             return "SKIPPED", ""
         t0 = time.monotonic()
         vto = _script_timeout_for(vscript.name, timeout, script_timings, dynamic_timeout)
         vrc, vout, verr = run_harness_script(
-            vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=vto
+            vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=vto, extra_env=active_env
         )
         if timings_out is not None:
             timings_out[vscript.name] = round(time.monotonic() - t0, 4)
@@ -3669,7 +5043,7 @@ def _run_mutation_suite_on_scratch(
         t0 = time.monotonic()
         sto = _script_timeout_for(sym_script.name, timeout, script_timings, dynamic_timeout)
         rc, out, err = run_harness_script(
-            sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=sto
+            sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=sto, extra_env=active_env
         )
         if timings_out is not None:
             timings_out[sym_script.name] = round(time.monotonic() - t0, 4)
@@ -3688,7 +5062,7 @@ def _run_mutation_suite_on_scratch(
         pto = _script_timeout_for(pbt_script.name, timeout, script_timings, dynamic_timeout)
         pbt_data, pbt_rc, pbt_err = _run_blind_pbt(
             pbt_script, tree_base, scratch, eph_root, harness_dir,
-            timeout=pto, pbt_out_dir=pbt_out_dir,
+            timeout=pto, pbt_out_dir=pbt_out_dir, extra_env=active_env,
         )
         if timings_out is not None:
             timings_out[pbt_script.name] = round(time.monotonic() - t0, 4)
@@ -4576,14 +5950,24 @@ def cmd_synth(
 
     slicer_bad = 0
     substantive_hunks: list[dict] = []
+    mutatable_hunks: list[dict] = []
+    inline_spans_by_file: dict[str, list[tuple[int, int]]] = {}
     for rel_file in sorted(diff_hunks.keys()):
         if not _is_code_file(rel_file) or _is_test_file(rel_file):
             continue
+        fpath_cand = repo / rel_file
+        if fpath_cand.is_file():
+            inline_spans = _detect_inline_test_spans(fpath_cand.read_text(encoding="utf-8", errors="replace"), rel_file)
+            if inline_spans:
+                inline_spans_by_file[rel_file] = inline_spans
         file_sub_hunks = [h for h in diff_hunks[rel_file] if h["substantive"]]
         if not file_sub_hunks:
             continue
         substantive_hunks.extend(file_sub_hunks)
-        if not cand_syms_by_file.get(rel_file):
+        file_mut_hunks = [h for h in file_sub_hunks if h.get("mutatable", True)]
+        mutatable_hunks.extend(file_mut_hunks)
+        has_prod_hunk = any(not h.get("inline_test_only", False) for h in file_sub_hunks)
+        if has_prod_hunk and not cand_syms_by_file.get(rel_file):
             hard_blocks.append({
                 "id": f"HB-SLICER-{len(hard_blocks) + 1:03d}",
                 "code": "CALIBRATION_FAIL:SLICER_INCOMPLETE",
@@ -5088,6 +6472,15 @@ def cmd_synth(
         for e in sorted(verify_entries, key=lambda e: (float(e.get("elapsed_sec", 5.0)), e["script"].name))
     ]
 
+    prebuild_script = _find_harness_script(dirs["harness"], "mutant_prebuild")
+    if prebuild_script is not None:
+        is_pb_fake, pb_fake_reason = _is_fake_noop_script(prebuild_script)
+        if is_pb_fake:
+            if fail(lines, f"osmp:探针脚本失格 mutant_prebuild 为假脚本: {pb_fake_reason} (✗R46)", "osmp:探针脚本失格") != 0:
+                record_attempt(cdir, "synth", False, "; ".join(lines))
+                return 1, lines, "\n".join(lines) + "\n"
+            return 0, lines, "\n".join(lines) + "\n"
+
     # Step 3a: 未变异 tree-scratch 全套验证先验全绿，同时记录各脚本真实基线耗时供 Step 3d 成本排序与动态超时
     base_script_timings: dict[str, float] = {}
     for entry in verify_entries:
@@ -5095,6 +6488,13 @@ def cmd_synth(
     base_suite_elapsed_sec = 0.0
     control_passed_verifiers: set[str] | None = None
     base_control_detail: dict = {"mode": "control"}
+    host_cpu_count = max(1, os.cpu_count() or 4)
+    warmup_jobs = _compute_per_worker_build_jobs(host_cpu_count, 1)
+    warmup_env = {
+        "OSMP_BUILD_JOBS": str(warmup_jobs),
+        "CARGO_BUILD_JOBS": str(warmup_jobs),
+        "CMAKE_BUILD_PARALLEL_LEVEL": str(warmup_jobs),
+    }
     if sym_script is not None:
         step3a_timeout = max(120, int(math.ceil(max(sym_cand_elapsed, pbt_cand_elapsed) * 3.0 + 30.0)))
         t_base_suite0 = time.monotonic()
@@ -5104,6 +6504,8 @@ def cmd_synth(
             timeout=step3a_timeout,
             timings_out=base_script_timings,
             detail_out=base_control_detail,
+            extra_env=warmup_env,
+            prebuild_script=prebuild_script,
         )
         base_suite_elapsed_sec = round(time.monotonic() - t_base_suite0, 3)
         control_passed_verifiers = set(base_control_detail.get("passed_verifiers") or [])
@@ -5187,16 +6589,20 @@ def cmd_synth(
             })
             mut_bad += fail(lines, f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — manifest.json 解析失败: {exc} (✗R46)", "osmp:变异探针失格")
 
+    req_branches = _extract_production_diff_branches(
+        repo, mutatable_hunks, inline_test_spans_by_file=inline_spans_by_file
+    )
     validated_mutants: list[dict] = []
     invalid_mutants_pre: list[dict] = []
     covered_hunk_indices: set[int] = set()
+    pruned_redundant_count = 0
     if raw_mutants is not None:
-        if substantive_hunks and not raw_mutants:
+        if mutatable_hunks and not raw_mutants:
             hard_blocks.append({
                 "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
                 "code": "CALIBRATION_FAIL:MUTATOR_FAKE",
                 "file": "mutants/manifest.json",
-                "message": "存在实质代码 Diff Hunk 但 mutants 列表为空",
+                "message": "存在实质可执行代码 Diff Hunk 但 mutants 列表为空",
             })
             mut_bad += fail(lines, "osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — 存在实质代码 Diff 但未产出任何变异体 (✗R46)", "osmp:变异探针失格")
 
@@ -5206,6 +6612,10 @@ def cmd_synth(
         )
         _git_prefix = _pref_proc.stdout.strip().strip("/") if _pref_proc.returncode == 0 else ""
         _git_apply_dir_args = [f"--directory={_git_prefix}"] if _git_prefix else []
+        orig_file_cache: dict[str, tuple[bytes, str]] = {}
+        mutatable_ranges_by_file: dict[str, list[tuple[int, int]]] = {}
+        for mh in mutatable_hunks:
+            mutatable_ranges_by_file.setdefault(mh["file"], []).append((mh["cand_start"], mh["cand_end"]))
 
         for idx, m in enumerate(raw_mutants):
             if not isinstance(m, dict):
@@ -5258,6 +6668,17 @@ def cmd_synth(
                 })
                 continue
 
+            file_inline_spans = inline_spans_by_file.get(mfile, [])
+            if file_inline_spans and _all_lines_in_spans(touched_lines, file_inline_spans):
+                invalid_mutants_pre.append({
+                    "id": mid,
+                    "file": mfile,
+                    "line": touched_lines[0] if touched_lines else 1,
+                    "verdict": "NON_PRODUCTION_TARGET",
+                    "reason": f"变异体 {mid} 位于文件内联测试块中 ({mfile}:{touched_lines[0]})",
+                })
+                continue
+
             file_diff_ranges = [
                 (h["cand_start"], h["cand_end"])
                 for h in diff_hunks.get(mfile, [])
@@ -5281,45 +6702,67 @@ def cmd_synth(
                 )
                 continue
 
-            _m_dir_args = _git_apply_dir_args if (_git_prefix and not mfile.startswith(_git_prefix + "/")) else []
-            apply_flags = ["git", "-C", str(tree_scratch_proj), "apply", *_m_dir_args]
-            check_proc = subprocess.run([*apply_flags, "--check", str(patch_path)], capture_output=True, text=True)
-            use_unidiff_zero = False
-            if check_proc.returncode != 0 and is_zero_ctx:
-                z_proc = subprocess.run([*apply_flags, "--unidiff-zero", "--check", str(patch_path)], capture_output=True, text=True)
-                if z_proc.returncode == 0:
-                    check_proc = z_proc
-                    use_unidiff_zero = True
-            if check_proc.returncode != 0:
+            file_mut_ranges = mutatable_ranges_by_file.get(mfile, [])
+            if not any(any(s <= ln <= e for s, e in file_mut_ranges) for ln in touched_lines):
                 invalid_mutants_pre.append({
                     "id": mid,
                     "file": mfile,
-                    "line": touched_lines[0],
-                    "verdict": "APPLY_FAILED",
-                    "reason": f"git apply --check 失败: {(check_proc.stderr or check_proc.stdout).strip()[:200]}",
+                    "line": touched_lines[0] if touched_lines else 1,
+                    "verdict": "NON_PRODUCTION_TARGET",
+                    "reason": f"变异体 {mid} 仅触及非可执行导入/属性/纯类型声明块 ({mfile}:{touched_lines[0]})",
                 })
                 continue
 
-            target_fp = tree_scratch_proj / mfile
-            orig_bytes = target_fp.read_bytes() if target_fp.is_file() else b""
-            before_norm = _normalized_code_sha256(orig_bytes, mfile)
-            apply_cmd = [*apply_flags, *(["--unidiff-zero"] if use_unidiff_zero else []), str(patch_path)]
-            try:
-                app_proc = subprocess.run(apply_cmd, capture_output=True, text=True)
-                if app_proc.returncode != 0:
+            if mfile not in orig_file_cache:
+                target_fp0 = tree_scratch_proj / mfile
+                ob0 = target_fp0.read_bytes() if target_fp0.is_file() else b""
+                orig_file_cache[mfile] = (ob0, _normalized_code_sha256(ob0, mfile))
+            orig_bytes, before_norm = orig_file_cache[mfile]
+
+            mem_after_bytes, mem_zero_ctx = _apply_unified_patch_in_memory(orig_bytes, patch_text)
+            if mem_after_bytes is not None:
+                use_unidiff_zero = bool(is_zero_ctx and mem_zero_ctx)
+                after_bytes = mem_after_bytes
+                after_norm = _normalized_code_sha256(after_bytes, mfile)
+                pre_syn_ok, pre_syn_err = _check_mutated_bytes_syntax(after_bytes, mfile)
+            else:
+                _m_dir_args = _git_apply_dir_args if (_git_prefix and not mfile.startswith(_git_prefix + "/")) else []
+                apply_flags = ["git", "-C", str(tree_scratch_proj), "apply", *_m_dir_args]
+                check_proc = subprocess.run([*apply_flags, "--check", str(patch_path)], capture_output=True, text=True)
+                use_unidiff_zero = False
+                if check_proc.returncode != 0 and is_zero_ctx:
+                    z_proc = subprocess.run([*apply_flags, "--unidiff-zero", "--check", str(patch_path)], capture_output=True, text=True)
+                    if z_proc.returncode == 0:
+                        check_proc = z_proc
+                        use_unidiff_zero = True
+                if check_proc.returncode != 0:
                     invalid_mutants_pre.append({
                         "id": mid,
                         "file": mfile,
                         "line": touched_lines[0],
                         "verdict": "APPLY_FAILED",
-                        "reason": f"git apply 失败: {(app_proc.stderr or app_proc.stdout).strip()[:200]}",
+                        "reason": f"git apply --check 失败: {(check_proc.stderr or check_proc.stdout).strip()[:200]}",
                     })
                     continue
-                after_bytes = target_fp.read_bytes() if target_fp.is_file() else b""
-                after_norm = _normalized_code_sha256(after_bytes, mfile)
-                pre_syn_ok, pre_syn_err = _check_mutated_file_syntax(target_fp, mfile)
-            finally:
-                _restore_scratch_files(tree_scratch_proj, [mfile], cand_snapshot, tree_base_proj)
+
+                target_fp = tree_scratch_proj / mfile
+                apply_cmd = [*apply_flags, *(["--unidiff-zero"] if use_unidiff_zero else []), str(patch_path)]
+                try:
+                    app_proc = subprocess.run(apply_cmd, capture_output=True, text=True)
+                    if app_proc.returncode != 0:
+                        invalid_mutants_pre.append({
+                            "id": mid,
+                            "file": mfile,
+                            "line": touched_lines[0],
+                            "verdict": "APPLY_FAILED",
+                            "reason": f"git apply 失败: {(app_proc.stderr or app_proc.stdout).strip()[:200]}",
+                        })
+                        continue
+                    after_bytes = target_fp.read_bytes() if target_fp.is_file() else b""
+                    after_norm = _normalized_code_sha256(after_bytes, mfile)
+                    pre_syn_ok, pre_syn_err = _check_mutated_file_syntax(target_fp, mfile)
+                finally:
+                    _restore_scratch_files(tree_scratch_proj, [mfile], cand_snapshot, tree_base_proj)
 
             if before_norm == after_norm:
                 hard_blocks.append({
@@ -5335,7 +6778,7 @@ def cmd_synth(
                 )
                 continue
 
-            for h_idx, shunk in enumerate(substantive_hunks):
+            for h_idx, shunk in enumerate(mutatable_hunks):
                 if shunk["file"] == mfile and any(shunk["cand_start"] <= ln <= shunk["cand_end"] for ln in touched_lines):
                     covered_hunk_indices.add(h_idx)
 
@@ -5353,7 +6796,7 @@ def cmd_synth(
             })
 
         pre_invalid_tags = ", ".join(sorted({it["verdict"] for it in invalid_mutants_pre}))
-        for h_idx, shunk in enumerate(substantive_hunks):
+        for h_idx, shunk in enumerate(mutatable_hunks):
             if h_idx not in covered_hunk_indices:
                 suffix = f" (invalid={pre_invalid_tags})" if pre_invalid_tags else ""
                 hard_blocks.append({
@@ -5386,11 +6829,39 @@ def cmd_synth(
         return 1, lines, "\n".join(lines) + "\n"
 
     # Step 3d: 资源感知自适应并发 + 增量断点续跑 + 可选小批量试跑/时间片暂停
+    max_per_unit = _resolve_max_mutants_per_branch(len(validated_mutants))
+    if max_per_unit > 0:
+        validated_mutants, pruned_redundant_count = _prune_redundant_branch_mutants(
+            validated_mutants,
+            req_branches,
+            mutatable_hunks,
+            eff_policy["critical_ports"],
+            plan,
+            cand_syms_by_file,
+            max_per_unit=max_per_unit,
+        )
+    calibration["mutants_pruned_redundant"] = pruned_redundant_count
     calibration["mutants_total"] = len(validated_mutants)
-    sorted_mutants = sorted(validated_mutants, key=lambda x: (x["id"], x["file"], x["line"]))
+
+    pkg_dag = _discover_workspace_package_dag(tree_scratch_proj, plan=plan)
+    file_to_pkg = pkg_dag["file_to_pkg"]
+    pkg_leaf_rank = pkg_dag["pkg_leaf_rank"]
+    pkg_info_map = pkg_dag["packages"]
+
+    def _locality_sort_key(mut_item: dict) -> tuple[int, str, str, int, str]:
+        mf = _norm_rel(mut_item["file"])
+        pd = file_to_pkg(mf)
+        rank = int(pkg_leaf_rank.get(pd, 0)) if pd is not None else 0
+        return (rank, pd or "", mf, int(mut_item["line"]), str(mut_item["id"]))
+
+    sorted_mutants = sorted(validated_mutants, key=_locality_sort_key)
     mut_keys = [_mutant_content_key(m["file"], m["patch_text"]) for m in sorted_mutants]
-    reverse_impact_map = _build_reverse_file_impact_map(cand_graph, repo=tree_scratch_proj)
-    harness_fp = _compute_harness_fingerprint(verify_scripts, sym_script, pbt_script, mutator_script)
+    reverse_impact_map = _build_reverse_file_impact_map(
+        cand_graph, repo=tree_scratch_proj, plan=plan, pkg_dag=pkg_dag
+    )
+    harness_fp = _compute_harness_fingerprint(
+        verify_scripts, sym_script, pbt_script, mutator_script, prebuild_script=prebuild_script
+    )
     ctx_key = _compute_synth_ctx_key(
         cand_sha, base_commit, plan_sha, harness_fp, baseline_pbt_count, policy_fp=policy_fp
     )
@@ -5505,33 +6976,65 @@ def cmd_synth(
             pass
         return tel
 
-    def _eval_mutant(idx: int, slot: tuple[int, Path, dict, Path]) -> tuple[int, str, float, str, str]:
-        _slot_id, w_proj, w_snap, w_pbt_dir = slot
+    def _eval_mutant(idx: int, slot: tuple[int, Path, dict, Path, dict[str, Path]]) -> tuple[int, str, float, str, str]:
+        _slot_id, w_proj, w_snap, w_pbt_dir, w_slot_dirs = slot
         mut = sorted_mutants[idx]
         t_m0 = time.monotonic()
         try:
-            _m_dir_args = _git_apply_dir_args if (_git_prefix and not mut["file"].startswith(_git_prefix + "/")) else []
-            apply_cmd = [
-                "git", "-C", str(w_proj), "apply",
-                *_m_dir_args,
-                *(["--unidiff-zero"] if mut["use_unidiff_zero"] else []),
-                str(mut["patch_path"]),
-            ]
+            mut_rel = _norm_rel(mut["file"])
+            target_fp = w_proj / mut_rel
+            snap_orig = w_snap.get(mut["file"])
+            if snap_orig is None and mut_rel in w_snap:
+                snap_orig = w_snap[mut_rel]
+            applied_in_mem = False
+            if isinstance(snap_orig, (bytes, bytearray)):
+                mem_patched, _ = _apply_unified_patch_in_memory(bytes(snap_orig), mut["patch_text"])
+                if mem_patched is not None:
+                    try:
+                        target_fp.parent.mkdir(parents=True, exist_ok=True)
+                        target_fp.write_bytes(mem_patched)
+                        _bump_file_mtime_monotonic(target_fp)
+                        applied_in_mem = True
+                    except OSError:
+                        applied_in_mem = False
             try:
-                proc = subprocess.run(apply_cmd, capture_output=True, text=True)
-                if proc.returncode != 0:
-                    return idx, "APPLY_FAILED", time.monotonic() - t_m0, "apply_failed", (proc.stderr or proc.stdout).strip()[:300]
+                if not applied_in_mem:
+                    _m_dir_args = _git_apply_dir_args if (_git_prefix and not mut["file"].startswith(_git_prefix + "/")) else []
+                    apply_cmd = [
+                        "git", "-C", str(w_proj), "apply",
+                        *_m_dir_args,
+                        *(["--unidiff-zero"] if mut["use_unidiff_zero"] else []),
+                        str(mut["patch_path"]),
+                    ]
+                    proc = subprocess.run(apply_cmd, capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        return idx, "APPLY_FAILED", time.monotonic() - t_m0, "apply_failed", (proc.stderr or proc.stdout).strip()[:300]
+                    if target_fp.is_file():
+                        _bump_file_mtime_monotonic(target_fp)
                 if not mut.get("pre_syn_ok", True):
                     return idx, "COMPILE_ERROR", time.monotonic() - t_m0, "syntax_check", str(mut.get("pre_syn_err") or "COMPILE_ERROR")
                 verdict = "SURVIVED"
                 killer_tag = ""
                 suite_reason = ""
                 if sym_script is not None:
-                    mut_rel = _norm_rel(mut["file"])
                     matched_s, unmatched_s = _order_verify_scripts_for_mutant(
                         verify_entries,
                         mut["file"],
                         impacted_files=reverse_impact_map.get(mut_rel, {mut_rel}),
+                    )
+                    cur_cpu = int(controller.last_resources.get("cpu_count") or host_cpu_count)
+                    per_worker_jobs = _compute_per_worker_build_jobs(cur_cpu, controller.current_workers)
+                    pk_dir = file_to_pkg(mut_rel) or ""
+                    pk_names = sorted(pkg_info_map.get(pk_dir, {}).get("names") or ()) if pk_dir in pkg_info_map else []
+                    pk_name = pk_names[0] if pk_names else ""
+                    slot_env = _build_worker_mutant_env(
+                        w_slot_dirs,
+                        _slot_id,
+                        per_worker_jobs,
+                        mut=mut,
+                        mut_key=mut_keys[idx],
+                        pkg_name=pk_name,
+                        pkg_dir=pk_dir,
                     )
                     mut_detail: dict = {}
                     suite_passed, suite_reason = _run_mutation_suite_on_scratch(
@@ -5546,6 +7049,9 @@ def cmd_synth(
                         detail_out=mut_detail,
                         control_passed=control_passed_verifiers,
                         expected_assertion=mut.get("expected_assertion", ""),
+                        extra_env=slot_env,
+                        prebuild_script=prebuild_script,
+                        mut_file=mut["file"],
                     )
                     verdict = str(mut_detail.get("verdict") or ("SURVIVED" if suite_passed else "KILLED"))
                     if verdict not in _VALID_MUTANT_VERDICTS:
@@ -5573,7 +7079,8 @@ def cmd_synth(
             pbt_dir_0 = dirs["cache"] / "pbt-worker-0"
             pbt_dir_0.mkdir(parents=True, exist_ok=True)
             extra_pbt_dirs.append(pbt_dir_0)
-            slot_queue.put((0, tree_scratch_proj, cand_snapshot, pbt_dir_0))
+            slot_dirs_0 = _init_worker_build_slot(eph_root, 0)
+            slot_queue.put((0, tree_scratch_proj, cand_snapshot, pbt_dir_0, slot_dirs_0))
             provisioned_slots = 1
             pool_max = max(1, controller.max_pool_workers())
             provision_ceiling = pool_max
@@ -5593,7 +7100,8 @@ def cmd_synth(
                 w_pbt_dir = dirs["cache"] / f"pbt-worker-{w_idx}"
                 w_pbt_dir.mkdir(parents=True, exist_ok=True)
                 extra_pbt_dirs.append(w_pbt_dir)
-                slot_queue.put((w_idx, w_proj, w_snap, w_pbt_dir))
+                w_slot_dirs = _init_worker_build_slot(eph_root, w_idx)
+                slot_queue.put((w_idx, w_proj, w_snap, w_pbt_dir, w_slot_dirs))
                 provisioned_slots += 1
                 return True
 
@@ -5815,7 +7323,7 @@ def cmd_synth(
         mut = sorted_mutants[idx]
         t_lines = mut.get("touched_lines") or [mut["line"]]
         valid_touched_by_file.setdefault(mut["file"], set()).update(t_lines)
-        for h_idx, shunk in enumerate(substantive_hunks):
+        for h_idx, shunk in enumerate(mutatable_hunks):
             if shunk["file"] == mut["file"] and any(shunk["cand_start"] <= ln <= shunk["cand_end"] for ln in t_lines):
                 valid_covered_hunk_indices.add(h_idx)
 
@@ -5826,10 +7334,10 @@ def cmd_synth(
     calibration["invalid_mutants"] = invalid_mutants
 
     uncovered_valid_hunks = [
-        shunk for h_idx, shunk in enumerate(substantive_hunks)
+        shunk for h_idx, shunk in enumerate(mutatable_hunks)
         if h_idx not in valid_covered_hunk_indices
     ]
-    if substantive_hunks and (not valid_mutants_idx or uncovered_valid_hunks):
+    if mutatable_hunks and (not valid_mutants_idx or uncovered_valid_hunks):
         calibration["mutants_killed"] = 0
         calibration["mutants_survived"] = 0
         calibration["mutation_kill_rate"] = 0.0
@@ -5863,7 +7371,6 @@ def cmd_synth(
         record_attempt(cdir, "synth", False, "; ".join(lines))
         return 1, lines, "\n".join(lines) + "\n"
 
-    req_branches = _extract_production_diff_branches(repo, substantive_hunks)
     covered_branches: list[str] = []
     uncovered_branches: list[dict] = []
     for br in req_branches:
@@ -5908,7 +7415,7 @@ def cmd_synth(
     scorable_killed = sum(1 for idx in scorable_idx if results_by_idx[idx] == "KILLED")
     scorable_survived = sum(1 for idx in scorable_idx if results_by_idx[idx] == "SURVIVED")
     scorable_total = scorable_killed + scorable_survived
-    if not substantive_hunks:
+    if not mutatable_hunks and not valid_mutants_idx:
         kill_rate: float | None = None
         calibration["mutation_kill_rate"] = None
         calibration["mutation_status"] = "NOT_APPLICABLE"

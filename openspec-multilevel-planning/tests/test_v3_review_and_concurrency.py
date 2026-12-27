@@ -1238,5 +1238,581 @@ class TestModernH5ReviewAndWaveConcurrency(unittest.TestCase):
         self.assertTrue(all(len(wo["leaves"]) == 1 and wo["weight"] == 1.0 for wo in computed_2_full))
 
 
+class TestV3PolyglotSynthEfficiency(unittest.TestCase):
+    def test_polyglot_workspace_package_dag_and_binary_entrypoint_firewall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Rust Cargo workspace: core <- server <- cli (leaf binary main.rs)
+            cargo_root = root / "rust_ws"
+            (cargo_root / "crates/core/src").mkdir(parents=True)
+            (cargo_root / "crates/server/src").mkdir(parents=True)
+            (cargo_root / "crates/cli/src").mkdir(parents=True)
+            (cargo_root / "crates/cli/tests").mkdir(parents=True)
+            (cargo_root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n', encoding="utf-8")
+            (cargo_root / "crates/core/Cargo.toml").write_text(
+                '[package]\nname = "demo-core"\nversion = "0.1.0"\n', encoding="utf-8"
+            )
+            (cargo_root / "crates/server/Cargo.toml").write_text(
+                '[package]\nname = "demo-server"\nversion = "0.1.0"\n[dependencies]\ndemo-core = { path = "../core" }\n',
+                encoding="utf-8",
+            )
+            (cargo_root / "crates/cli/Cargo.toml").write_text(
+                '[package]\nname = "demo-cli"\nversion = "0.1.0"\n[dependencies]\ndemo-server = { path = "../server" }\n',
+                encoding="utf-8",
+            )
+            # Deliberately include the word "main" in core & server to verify no naive stem false-positive
+            (cargo_root / "crates/core/src/lib.rs").write_text(
+                "// main core library documentation mentioning main loop\npub fn core_calc(v: i32) -> i32 { v + 1 }\n",
+                encoding="utf-8",
+            )
+            (cargo_root / "crates/server/src/lib.rs").write_text(
+                "use demo_core::core_calc;\npub fn serve_main_bus(x: i32) -> i32 { core_calc(x) }\n",
+                encoding="utf-8",
+            )
+            (cargo_root / "crates/cli/src/main.rs").write_text(
+                "use demo_server::serve_main_bus;\nfn main() { println!(\"{}\", serve_main_bus(1)); }\n",
+                encoding="utf-8",
+            )
+            (cargo_root / "crates/cli/tests/cli_e2e.rs").write_text(
+                "#[test]\nfn runs_cli() { assert_eq!(1 + 1, 2); }\n",
+                encoding="utf-8",
+            )
+
+            dag = ephemeral_engine._discover_workspace_package_dag(cargo_root)
+            self.assertTrue(dag["multi_package"])
+            self.assertEqual(dag["pkg_leaf_rank"]["crates/cli"], 0)
+            self.assertGreater(dag["pkg_leaf_rank"]["crates/core"], dag["pkg_leaf_rank"]["crates/server"])
+            self.assertGreater(dag["pkg_leaf_rank"]["crates/server"], dag["pkg_leaf_rank"]["crates/cli"])
+
+            impact = ephemeral_engine._build_reverse_file_impact_map({}, repo=cargo_root, pkg_dag=dag)
+            cli_impact = impact["crates/cli/src/main.rs"]
+            self.assertIn("crates/cli/src/main.rs", cli_impact)
+            self.assertIn("crates/cli/tests/cli_e2e.rs", cli_impact)
+            self.assertNotIn("crates/core/src/lib.rs", cli_impact)
+            self.assertNotIn("crates/server/src/lib.rs", cli_impact)
+
+            core_impact = impact["crates/core/src/lib.rs"]
+            self.assertIn("crates/server/src/lib.rs", core_impact)
+            self.assertIn("crates/cli/src/main.rs", core_impact)
+
+            # 2. TypeScript / npm workspace: packages/shared <- packages/web
+            ts_root = root / "ts_ws"
+            (ts_root / "packages/shared/src").mkdir(parents=True)
+            (ts_root / "packages/web/src").mkdir(parents=True)
+            (ts_root / "packages/shared/package.json").write_text(
+                json.dumps({"name": "@acme/shared", "version": "1.0.0"}), encoding="utf-8"
+            )
+            (ts_root / "packages/web/package.json").write_text(
+                json.dumps({"name": "@acme/web", "version": "1.0.0", "dependencies": {"@acme/shared": "workspace:*"}}),
+                encoding="utf-8",
+            )
+            (ts_root / "packages/shared/src/index.ts").write_text(
+                "// index helper mentioning web app\nexport const add = (a: number, b: number) => a + b;\n",
+                encoding="utf-8",
+            )
+            (ts_root / "packages/web/src/index.ts").write_text(
+                "import { add } from '@acme/shared';\nexport const boot = () => add(1, 2);\n",
+                encoding="utf-8",
+            )
+            ts_dag = ephemeral_engine._discover_workspace_package_dag(ts_root)
+            ts_impact = ephemeral_engine._build_reverse_file_impact_map({}, repo=ts_root, pkg_dag=ts_dag)
+            self.assertNotIn("packages/shared/src/index.ts", ts_impact["packages/web/src/index.ts"])
+            self.assertIn("packages/web/src/index.ts", ts_impact["packages/shared/src/index.ts"])
+
+    def test_polyglot_inline_test_and_non_executable_declaration_hunk_exemption(self):
+        rust_src = """use std::collections::HashMap;
+#[allow(dead_code)]
+pub type AliasMap = HashMap<String, i32>;
+
+pub fn classify<'static_lt>(x: i32) -> &'static str {
+    let brace_char = '{';
+    let raw = r#"fake { brace"#;
+    let _ = (brace_char, raw);
+    if x > 0 {
+        "pos"
+    } else {
+        "non_pos"
+    }
+}
+
+pub fn unchanged_anchor() -> i32 {
+    7
+}
+
+#[cfg(test)]
+#[allow(clippy::all)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_pos() {
+        let s: &'static str = classify(1);
+        if s.is_empty() {
+            panic!("empty {{}}");
+        }
+        assert_eq!(s, "pos");
+    }
+}
+"""
+        rs_spans = ephemeral_engine._detect_inline_test_spans(rust_src, "crates/core/src/lib.rs")
+        self.assertEqual(rs_spans, [(20, 32)])
+
+        ts_src = """import type { Config } from './types';
+export function run(x: number): number {
+    return x > 0 ? x : 0;
+}
+if (import.meta.vitest) {
+    const { it, expect } = import.meta.vitest;
+    it('runs', () => { expect(run(2)).toBe(2); });
+}
+"""
+        ts_spans = ephemeral_engine._detect_inline_test_spans(ts_src, "src/run.ts")
+        self.assertEqual(ts_spans, [(5, 8)])
+
+        zig_src = """pub fn double(x: i32) i32 {
+    return x * 2;
+}
+test "double works" {
+    if (double(2) != 4) unreachable;
+}
+"""
+        zig_spans = ephemeral_engine._detect_inline_test_spans(zig_src, "src/math.zig")
+        self.assertEqual(zig_spans, [(4, 6)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = _init_git_repo(repo)
+            rs_file = repo / "src/lib.rs"
+            rs_file.parent.mkdir(parents=True)
+            rs_file.write_text(
+                """pub fn classify<'static_lt>(x: i32) -> &'static str {
+    "zero"
+}
+
+pub fn unchanged_anchor() -> i32 {
+    7
+}
+""",
+                encoding="utf-8",
+            )
+            py_file = repo / "src/mod_a.py"
+            py_file.write_text("def f(x):\n    return x\n", encoding="utf-8")
+            _commit_all(repo, env, "base")
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+            rs_file.write_text(rust_src, encoding="utf-8")
+            py_file.write_text(
+                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import os\n\ndef f(x):\n    return x\n",
+                encoding="utf-8",
+            )
+
+            hunks, _ = ephemeral_engine._parse_unified0_diff(repo, base_sha)
+            rs_hunks = hunks["src/lib.rs"]
+            decl_hunk = next(h for h in rs_hunks if h["cand_start"] == 1)
+            prod_hunk = next(h for h in rs_hunks if any('if x > 0' in ln for ln in h["added_lines"]))
+            test_hunk = next(h for h in rs_hunks if h["cand_start"] >= 19)
+            self.assertFalse(decl_hunk["mutatable"], "纯 use/属性/type 别名 hunk 不应强制要求变异")
+            self.assertTrue(prod_hunk["mutatable"], "真实生产控制流 hunk 必须要求变异")
+            self.assertFalse(test_hunk["mutatable"], "内联 #[cfg(test)] 块不应强制要求变异")
+            self.assertTrue(test_hunk["inline_test_only"])
+
+            py_hunks = hunks["src/mod_a.py"]
+            self.assertTrue(all(not h["mutatable"] for h in py_hunks), "纯 import + TYPE_CHECKING hunk 不应强制要求变异")
+
+            branches = ephemeral_engine._extract_production_diff_branches(
+                repo, [h for hlist in hunks.values() for h in hlist if h["substantive"]]
+            )
+            self.assertTrue(all(b["start_line"] < 20 for b in branches), f"内联测试分支不得混入生产分支集: {branches}")
+            self.assertGreaterEqual(len(branches), 2)
+
+    def test_in_memory_patch_applier_and_branch_density_convergence(self):
+        orig = b"line1\nline2\nline3\nline4\n"
+        patch = (
+            "diff --git a/a.py b/a.py\n"
+            "--- a/a.py\n"
+            "+++ b/a.py\n"
+            "@@ -1,4 +1,4 @@\n"
+            " line1\n"
+            "-line2\n"
+            "+line2_mut\n"
+            " line3\n"
+            " line4\n"
+        )
+        out_bytes, zero_ctx = ephemeral_engine._apply_unified_patch_in_memory(orig, patch)
+        self.assertEqual(out_bytes, b"line1\nline2_mut\nline3\nline4\n")
+        self.assertFalse(zero_ctx)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "m.rs"
+            fp.write_text("fn a() {}\n", encoding="utf-8")
+            t1 = fp.stat().st_mtime_ns
+            ephemeral_engine._bump_file_mtime_monotonic(fp)
+            t2 = fp.stat().st_mtime_ns
+            ephemeral_engine._bump_file_mtime_monotonic(fp)
+            t3 = fp.stat().st_mtime_ns
+            self.assertLess(t1, t2)
+            self.assertLess(t2, t3)
+
+        req_branches = [{"id": "src/main.rs:10-20:if", "file": "src/main.rs", "start_line": 10, "end_line": 20, "kind": "if"}]
+        mutatable_hunks = [{"file": "src/main.rs", "cand_start": 10, "cand_end": 25}]
+        raw_muts = []
+        for i in range(12):
+            is_help = i < 8
+            ptxt = (
+                f'-#[arg(help = "msg {i}")]\n+#[arg(help = "mut {i}")]\n'
+                if is_help
+                else f"-if count > {i} {{\n+if count <= {i} {{\n"
+            )
+            raw_muts.append({
+                "id": f"m{i:02d}",
+                "file": "src/main.rs",
+                "line": 12,
+                "touched_lines": [12],
+                "patch_text": ptxt,
+            })
+        kept, pruned = ephemeral_engine._prune_redundant_branch_mutants(
+            raw_muts, req_branches, mutatable_hunks, [], {}, {}, max_per_unit=2
+        )
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(pruned, 10)
+        self.assertTrue(all("if count" in m["patch_text"] for m in kept), "应优先保留高判别力控制流变异并淘汰 help 文案变异")
+
+    def test_e2e_worker_build_slots_dynamic_jobs_prebuild_reuse_and_nonprod_filtering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            eph_override = root / "eph"
+            (repo / "crates/core/src").mkdir(parents=True)
+            (repo / "crates/cli/src").mkdir(parents=True)
+            env = _init_git_repo(repo)
+
+            (repo / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n', encoding="utf-8")
+            (repo / "crates/core/Cargo.toml").write_text('[package]\nname = "mcore"\nversion = "0.1.0"\n', encoding="utf-8")
+            (repo / "crates/cli/Cargo.toml").write_text(
+                '[package]\nname = "mcli"\nversion = "0.1.0"\n[dependencies]\nmcore = { path = "../core" }\n',
+                encoding="utf-8",
+            )
+            (repo / "crates/core/src/lib.rs").write_text(
+                "// main doc word in core\npub fn base_offset() -> i32 { 10 }\n", encoding="utf-8"
+            )
+            (repo / "crates/cli/src/main.rs").write_text(
+                "pub fn eval_cli(x: i32) -> i32 {\n    x\n}\n", encoding="utf-8"
+            )
+            _commit_all(repo, env, "init")
+
+            cdir = repo / "openspec/changes/polyglot-fast"
+            cdir.mkdir(parents=True)
+            plan = make_valid_v3_plan("polyglot-fast")
+            plan.setdefault("f_gates", {})["allowed_roots"] = ["crates"]
+            plan["domains"] = [
+                {
+                    "id": "01-core",
+                    "milestone": "core",
+                    "responsibility": "基础偏移计算",
+                    "depends_on": [],
+                    "interface": "mcore.base_offset",
+                    "forbidden": "禁止反向依赖 cli",
+                    "capability": "core",
+                    "design_notes": "单叶聚焦 crates/core/src/lib.rs",
+                    "leaves": [{
+                        "id": "01.1",
+                        "goal": "维护 crates/core/src/lib.rs 中 base_offset",
+                        "symptom_ids": ["S1"],
+                        "depends_on": [],
+                        "touches": ["crates/core/src/lib.rs"],
+                        "weight": 1.0,
+                        "verify": "python3 harness/wo_WO-01-core_01_1_verify.py test_core_pos test_core_neg",
+                        "anchors": {
+                            "pos": ["test_core_pos"],
+                            "neg": ["test_core_neg"],
+                            "consumer": "crates/cli/src/main.rs#eval_cli",
+                        },
+                    }],
+                },
+                {
+                    "id": "02-cli",
+                    "milestone": "cli",
+                    "responsibility": "命令行正数加倍入口",
+                    "depends_on": [],
+                    "interface": "mcli.eval_cli",
+                    "forbidden": "禁止跳过正数守卫",
+                    "capability": "cli",
+                    "design_notes": "单叶聚焦 crates/cli/src/main.rs",
+                    "leaves": [{
+                        "id": "02.1",
+                        "goal": "实现 crates/cli/src/main.rs 正数加倍分支",
+                        "symptom_ids": ["S1"],
+                        "depends_on": ["01-core#01.1"],
+                        "touches": ["crates/cli/src/main.rs"],
+                        "weight": 1.0,
+                        "verify": "python3 harness/wo_WO-02-cli_02_1_verify.py test_cli_pos test_cli_neg",
+                        "anchors": {
+                            "pos": ["test_cli_pos"],
+                            "neg": ["test_cli_neg"],
+                            "consumer": "crates/cli/src/main.rs#eval_cli",
+                        },
+                    }],
+                },
+            ]
+            plan["adrs"][0]["leaves"] = ["01-core#01.1", "02-cli#02.1"]
+            plan["contracts"] = [
+                {
+                    "id": "C1",
+                    "kind": "MUST",
+                    "capability": "core",
+                    "domain": "01-core",
+                    "title": "基础库常量稳定",
+                    "when": "调用 base_offset",
+                    "then": "返回基础偏移值",
+                    "witness": "test",
+                    "leaf": "01-core#01.1",
+                    "test": "test_core_pos",
+                    "command": "python3 harness/wo_WO-01-core_01_1_verify.py test_core_pos",
+                    "red_log": "-",
+                    "mutation": "-",
+                    "require": "-",
+                    "forbid": "-",
+                },
+                {
+                    "id": "C2",
+                    "kind": "MUST",
+                    "capability": "cli",
+                    "domain": "02-cli",
+                    "title": "CLI 正数分支加倍",
+                    "when": "输入正整数",
+                    "then": "返回两倍值",
+                    "witness": "test",
+                    "leaf": "02-cli#02.1",
+                    "test": "test_cli_pos",
+                    "command": "python3 harness/wo_WO-02-cli_02_1_verify.py test_cli_pos",
+                    "red_log": "-",
+                    "mutation": "-",
+                    "require": "-",
+                    "forbid": "-",
+                },
+            ]
+            plan["architecture"] = {
+                "strict_edges": False,
+                "modules": [
+                    {
+                        "id": "mcore",
+                        "path_prefix": "crates/core",
+                        "role": "基础库",
+                        "op": "modify",
+                        "leaves": ["01-core#01.1"],
+                        "ports": [{"name": "base_offset", "signature": "base_offset() -> i32", "symbols": ["base_offset"], "op": "modify", "breaking": False, "leaves": ["01-core#01.1"]}],
+                    },
+                    {
+                        "id": "mcli",
+                        "path_prefix": "crates/cli",
+                        "role": "命令行入口",
+                        "op": "modify",
+                        "leaves": ["02-cli#02.1"],
+                        "ports": [{"name": "eval_cli", "signature": "eval_cli(x) -> i32", "symbols": ["eval_cli"], "op": "modify", "breaking": False, "leaves": ["02-cli#02.1"]}],
+                    },
+                ],
+                "edges": [{"from": "mcli", "to": "mcore", "contract": "base_offset", "op": "keep", "reason": "cli calls core", "leaves": []}],
+                "forbidden_edges": [],
+                "state_ownership": [
+                    {
+                        "id": "cli_eval_rule",
+                        "kind": "authority",
+                        "carrier": "crates/cli/src/main.rs#eval_cli",
+                        "owner_module": "mcli",
+                        "derived_from": "-",
+                        "invalidated_by": "-",
+                        "rebuilt_by": "-",
+                        "op": "modify",
+                        "leaves": ["02-cli#02.1"],
+                    }
+                ],
+            }
+            plan["core_logic"]["sequences"][0]["participants"] = ["Caller", "mcli", "mcore"]
+            plan["core_logic"]["sequences"][0]["shared_prefix"] = [{"from": "Caller", "to": "mcli", "action": "调用 eval_cli"}]
+            plan["core_logic"]["sequences"][0]["fork"]["branch_before"] = [{"from": "mcli", "to": "mcore", "action": "原样返回"}]
+            plan["core_logic"]["sequences"][0]["fork"]["branch_after"] = [{"from": "mcli", "to": "mcore", "action": "正数加倍返回"}]
+            plan["core_logic"]["sequences"][0]["shared_suffix"] = [{"from": "mcli", "to": "Caller", "action": "输出结果"}]
+            plan["core_logic"]["sequences"][0]["leaves"] = ["02-cli#02.1"]
+            plan["core_logic"]["state_machines"][0]["transitions"][0]["leaves"] = ["02-cli#02.1"]
+            plan.pop("design_brief", None)
+            (cdir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            old_eph = os.environ.get("OSMP_EPHEMERAL_ROOT")
+            os.environ["OSMP_EPHEMERAL_ROOT"] = str(eph_override)
+            try:
+                eph_dir = ephemeral_engine.ephemeral_root_of(repo, "polyglot-fast")
+                dirs = ephemeral_engine.ensure_ephemeral_dirs(eph_dir)
+                harness = dirs["harness"]
+                core_invocations_log = root / "core_verify_calls.log"
+
+                _write_exec(
+                    harness / "probe_slice.py",
+                    """#!/usr/bin/env python3
+import json, sys
+out = {
+    "symbols": [
+        {"id": "crates/core/src/lib.rs:base_offset", "file": "crates/core/src/lib.rs", "start_line": 2, "end_line": 2, "exported": True},
+        {"id": "crates/cli/src/main.rs:eval_cli", "file": "crates/cli/src/main.rs", "start_line": 3, "end_line": 9, "exported": True},
+    ],
+    "call_edges": [["crates/cli/src/main.rs:eval_cli", "crates/core/src/lib.rs:base_offset"]],
+    "state_rw": [],
+    "entry_roots": ["crates/cli/src/main.rs:eval_cli"],
+}
+print(json.dumps(out))
+""",
+                )
+                _write_exec(
+                    harness / "probe_trace.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"executed_cases": 1, "invariants": [{"id": "i1", "holds": True, "value": 1, "file": "crates/core/src/lib.rs", "line": 2}]}))\n',
+                )
+                _write_exec(
+                    harness / "symptom_witness.py",
+                    """#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+repo = Path(sys.argv[sys.argv.index("--repo") + 1])
+txt = (repo / "crates/cli/src/main.rs").read_text(encoding="utf-8")
+assert "x * 2" in txt, "AssertionError: missing x * 2 behavior"
+print("SYMPTOM_GREEN prebuilt=" + os.environ.get("OSMP_MUTANT_PREBUILT", "0"))
+""",
+                )
+                rc_p, _, _ = ephemeral_engine.cmd_probe(cdir, repo_root=repo)
+                self.assertEqual(rc_p, 0)
+                norm = plan_ir.normalize_plan(plan)
+                rc_s, s_lines = ephemeral_engine.sign_v3(
+                    cdir, plan_ir.semantic_hash(norm), plan_ir.review_ack_digest(norm), repo_root=repo
+                )
+                self.assertEqual(rc_s, 0, "\n".join(s_lines))
+
+                # Candidate edits: prove WO-01 on core first, then edit cli main.rs and prove WO-02
+                (repo / "crates/core/src/lib.rs").write_text(
+                    "// main doc word in core\npub fn base_offset() -> i32 { 10 }\n", encoding="utf-8"
+                )
+                cand_cli = """use std::fmt::Display;
+
+pub fn eval_cli(x: i32) -> i32 {
+    if x > 0 {
+        x * 2
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_cli() {
+        assert_eq!(eval_cli(3), 6);
+    }
+}
+"""
+
+                _write_exec(
+                    harness / "wo_WO-01-core_01_1_verify.py",
+                    f"""#!/usr/bin/env python3
+import os
+from pathlib import Path
+mut_id = os.environ.get("OSMP_MUTANT_ID", "")
+if mut_id:
+    with open({str(core_invocations_log)!r}, "a", encoding="utf-8") as fp:
+        fp.write(mut_id + "\\n")
+print("CORE_OK")
+""",
+                )
+                _write_exec(
+                    harness / "wo_WO-02-cli_02_1_verify.py",
+                    """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+repo = Path(sys.argv[sys.argv.index("--repo") + 1])
+txt = (repo / "crates/cli/src/main.rs").read_text(encoding="utf-8")
+if os.environ.get("OSMP_MUTANT_ID"):
+    assert os.environ.get("OSMP_MUTANT_PREBUILT") == "1", "AssertionError: prebuild did not run"
+    assert os.environ.get("CARGO_INCREMENTAL") == "1", "AssertionError: incremental disabled"
+    assert "worker-slots/slot-" in os.environ.get("CARGO_TARGET_DIR", ""), "AssertionError: slot target missing"
+    assert int(os.environ.get("OSMP_BUILD_JOBS", "0")) >= 1, "AssertionError: build jobs missing"
+    built = Path(os.environ["OSMP_WORKER_BUILD_DIR"]) / "prebuilt_snapshot.txt"
+    assert built.is_file() and built.read_text(encoding="utf-8") == txt, "AssertionError: prebuilt artifact mismatch"
+assert "x * 2" in txt and "else {\\n        0" in txt, "AssertionError: cli contract violated"
+print("CLI_OK")
+""",
+                )
+                _write_exec(
+                    harness / "mutant_prebuild.py",
+                    """#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+repo = Path(sys.argv[sys.argv.index("--repo") + 1])
+txt = (repo / "crates/cli/src/main.rs").read_text(encoding="utf-8")
+if "SYNTAX_BROKEN_TOKEN" in txt:
+    sys.stderr.write("error[E0425]: cannot find value SYNTAX_BROKEN_TOKEN\\n")
+    sys.exit(101)
+bdir = Path(os.environ["OSMP_WORKER_BUILD_DIR"])
+bdir.mkdir(parents=True, exist_ok=True)
+(bdir / "prebuilt_snapshot.txt").write_text(txt, encoding="utf-8")
+print("PREBUILD_OK")
+""",
+                )
+                rc_d1, d1_lines, _ = ephemeral_engine.done_v3(cdir, "WO-01-core_01_1", repo_root=repo)
+                self.assertEqual(rc_d1, 0, "\n".join(d1_lines))
+                (repo / "crates/cli/src/main.rs").write_text(cand_cli, encoding="utf-8")
+                rc_d2, d2_lines, _ = ephemeral_engine.done_v3(cdir, "WO-02-cli_02_1", repo_root=repo)
+                self.assertEqual(rc_d2, 0, "\n".join(d2_lines))
+
+                _write_exec(
+                    harness / "blind_pbt.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"executed_cases": 4, "findings": []}))\n',
+                )
+                _write_exec(
+                    harness / "diff_mutator.py",
+                    """#!/usr/bin/env python3
+import difflib, json, sys
+from pathlib import Path
+out_dir = Path(sys.argv[sys.argv.index("--out") + 1])
+cand = Path(sys.argv[sys.argv.index("--cand") + 1])
+orig = (cand / "crates/cli/src/main.rs").read_text(encoding="utf-8")
+
+def mk(mid, line, old, new):
+    mod = orig.replace(old, new, 1)
+    diff = "".join(difflib.unified_diff(
+        orig.splitlines(keepends=True), mod.splitlines(keepends=True),
+        fromfile="a/crates/cli/src/main.rs", tofile="b/crates/cli/src/main.rs", n=1,
+    ))
+    pf = f"{mid}.patch"
+    (out_dir / pf).write_text(diff, encoding="utf-8")
+    return {"id": mid, "file": "crates/cli/src/main.rs", "line": line, "patch": pf}
+
+muts = [
+    mk("m_use_dummy", 1, "use std::fmt::Display;", "use std::fmt::{Display, Debug};"),
+    mk("m_inline_test", 16, "assert_eq!(eval_cli(3), 6);", "assert_eq!(eval_cli(3), 999);"),
+    mk("m_compile_err", 5, "x * 2", "SYNTAX_BROKEN_TOKEN"),
+    mk("m_branch_if", 5, "x * 2", "x * 3"),
+    mk("m_branch_else", 7, "        0", "        -1"),
+]
+(out_dir / "manifest.json").write_text(json.dumps({"mutants": muts}), encoding="utf-8")
+""",
+                )
+
+                rc_syn, syn_lines, _ = ephemeral_engine.cmd_synth(cdir, repo_root=repo)
+                self.assertEqual(rc_syn, 0, "\n".join(syn_lines))
+                ce = json.loads((cdir / ".osmp/counterexamples.json").read_text(encoding="utf-8"))
+                cal = ce["calibration"]
+                self.assertEqual(cal["verdict_counts"].get("KILLED"), 2)
+                self.assertEqual(cal["verdict_counts"].get("NON_PRODUCTION_TARGET"), 2)
+                self.assertEqual(cal["verdict_counts"].get("COMPILE_ERROR"), 1)
+                self.assertEqual(cal["mutants_valid"], 2)
+                self.assertEqual(cal["mutation_kill_rate"], 1.0)
+                self.assertEqual(cal["uncovered_branches"], [])
+                self.assertFalse(
+                    core_invocations_log.exists(),
+                    "叶子包 crates/cli/src/main.rs 的变异绝不应调用上游 crates/core 的验证脚本",
+                )
+            finally:
+                if old_eph is None:
+                    os.environ.pop("OSMP_EPHEMERAL_ROOT", None)
+                else:
+                    os.environ["OSMP_EPHEMERAL_ROOT"] = old_eph
+
+
 if __name__ == "__main__":
     unittest.main()
