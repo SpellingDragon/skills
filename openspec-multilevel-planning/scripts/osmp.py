@@ -69,7 +69,7 @@ STEP_TASK_ROUTING = {
     "SUBAGENT_IMPLEMENTATION": (
         "SUBAGENT",
         "implement",
-        "一般情况下主代理仅履行 Ω 编排职责，严禁亲自编写工单叶代码；请按九要素派发令并发分派 implement 子代理（每张 WORK_ORDER 一名），回收五段战报并完成五查与轮间集成后重跑 osmp step。",
+        "一般情况下主代理仅履行 Ω 编排职责，严禁亲自编写工单叶代码；请按九要素派发令并发分派 implement 子代理（每张 WORK_ORDER 一名），并明确要求：① wo_*_verify 禁在 set -e 下裸写 out=\"$(test_cmd)\"（须捕获退出码原样打印输出再退出），验证公共入口与可观测行为而非 grep 私有函数名；② 异步/网络/进程测试须设内部硬超时（<=5-10s）并监听后台任务 panic，IPC/PID 文件须原子写（tmp+replace），发信号前须等就绪屏障；③ 修改共享格式化/转义/序列化前须先核查既有契约与消费者断言（✗R11）；④ 必须等待全部前台/后台验证与 osmp done 彻底完成并确认 exit=0 后再输出五段战报（严禁后台命令未结束即退出）。",
     ),
     "SUBAGENT_READONLY_AUDIT": (
         "SUBAGENT",
@@ -99,12 +99,12 @@ STEP_TASK_ROUTING = {
     "SUBAGENT_BLIND_ADVERSARY": (
         "SUBAGENT",
         "blind-adversary",
-        "主代理仅履行 Ω 职责：按视野隔离包络并发分派 ① blind-adversary 子代理（须以只读 tree-base（BLIND_WORKTREE_ROOT）作为唯一工作根，仅准读 tree-base + plan.json 契约 + probe.json 基线不变量，严禁挂载或读取候选树源码 Tree_cand ✗R47）写 harness/blind_pbt，② diff-mutator 子代理对 git diff 写 harness/diff_mutator，随后运行 osmp synth <change-dir>。",
+        "主代理仅履行 Ω 职责：按视野隔离包络并发分派 ① blind-adversary 子代理（须以只读 tree-base（BLIND_WORKTREE_ROOT）作为唯一工作根，仅准读 tree-base + plan.json 契约 + probe.json 基线不变量，严禁挂载或读取候选树源码 Tree_cand ✗R47；测试脚本同守内部硬超时、原子写 IPC、就绪屏障后再发信号及禁止 set -e 裸捕获吞输出）写 harness/blind_pbt，② diff-mutator 子代理对 git diff 写 harness/diff_mutator；脚本落盘后先执行零熔断预检 osmp check-harness <change-dir> 校验脚本防呆、100% Hunk 覆盖与变异体语法，通过后再运行 osmp synth <change-dir>。",
     ),
     "SUBAGENT_COUNTEREXAMPLE_REPAIR": (
         "SUBAGENT",
         "implement",
-        "严禁将代码级调用链、文件行号或执行期反例推给人类审阅！主代理仅履行 Ω 职责：请定位违规叶工单重开修复代码（osmp done -> osmp synth 直至反例清零）；仅当确需变更原签字高层设计边界（如新增 expected_breaks 或修改 ADR）时，方可回退修订 plan.json 重走规划期高层设计审阅。",
+        "严禁将代码级调用链、文件行号或执行期反例推给人类审阅！主代理仅履行 Ω 职责：须通过一等命令 osmp reopen <change-dir> --order <WO> [--cascade] 事务化重开违规叶工单（严禁手删 .osmp/proven/*.json 或用 cp -p 挪动/还原下游文件导致 R17 与陈旧 mtime），修复后走 osmp done -> osmp synth 直至反例清零；仅当确需变更原签字高层设计边界（如新增 expected_breaks 或修改 ADR）时，方可回退修订 plan.json 重走规划期高层设计审阅。",
     ),
     "HUMAN_RULING_CHECKPOINT": (
         "HUMAN_VIA_OMEGA",
@@ -979,6 +979,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
                 f"EXEC_NOTE: pilot runs {pilot_n} stratified mutants plus all pre-checks and persists them to the reusable checkpoint; "
                 "rerun osmp step afterward for an empirically calibrated full-run EXEC_HINT (OSMP_SYNTH_WORKERS adapts automatically to live host resources)"
             )
+            out_lines.append(f"PREFLIGHT_CMD: bash {vq} osmp check-harness {cq}")
             out_lines.append(f"NEXT: bash {vq} osmp synth {cq} --pilot")
             out_lines.append(f"FULL_SYNTH_CMD: bash {vq} osmp synth {cq}")
         else:
@@ -1001,6 +1002,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
                 "EXEC_NOTE: timeout_ms is a caller-side watchdog with no artificial cap; "
                 "OSMP_SYNTH_WORKERS adapts automatically to live host CPU/memory/throughput and progress is checkpointed incrementally"
             )
+            out_lines.append(f"PREFLIGHT_CMD: bash {vq} osmp check-harness {cq}")
             out_lines.append(f"NEXT: bash {vq} osmp synth {cq}")
         return rc, v3_lines, "\n".join(out_lines) + "\n"
 
@@ -3177,13 +3179,13 @@ def main(argv=None) -> int:
         return rc
 
     valid_subcmds = (
-        "doctor", "probe", "step", "sign", "feedback", "done", "synth", "rule", "fold",
-        "compile", "view", "status", "review",
+        "doctor", "probe", "step", "sign", "feedback", "done", "reopen", "check-harness",
+        "synth", "rule", "fold", "compile", "view", "status", "review",
     )
     if len(args) < 2 or args[0] not in valid_subcmds:
         print(
-            "usage: osmp.py <doctor|probe|step|sign|feedback|done|synth|rule|fold|compile|view|status|review> [change-dir] "
-            "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] "
+            "usage: osmp.py <doctor|probe|step|sign|feedback|done|reopen|check-harness|synth|rule|fold|compile|view|status|review> [change-dir] "
+            "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] [--cascade] "
             "[--pilot [N]] [--time-budget SEC] "
             "[--feedback-json JSON] [--rulings-json JSON | --rulings-file PATH] [--repo DIR] "
             "[--host HOST] [--port PORT] [--no-browser] [--once]"
@@ -3399,6 +3401,46 @@ def main(argv=None) -> int:
             return 2
         rc, _, out = cmd_done(change_dir, args[at + 1], repo_root=repo)
         sys.stdout.write(out)
+        return rc
+
+    if subcmd == "reopen":
+        order_ids = []
+        cascade = False
+        idx = 2
+        while idx < len(args):
+            tok = args[idx]
+            if tok in ("--repo", "--repo-root"):
+                idx += 2
+                continue
+            if tok == "--order":
+                if idx + 1 >= len(args):
+                    print("usage: osmp.py reopen <change-dir> --order <WO-id> [--order <WO-id2> ...] [--cascade] [--repo DIR]", file=sys.stderr)
+                    return 2
+                order_ids.append(args[idx + 1])
+                idx += 2
+                continue
+            if tok.startswith("--order="):
+                val = tok.split("=", 1)[1].strip()
+                if val:
+                    order_ids.append(val)
+                idx += 1
+                continue
+            if tok == "--cascade":
+                cascade = True
+                idx += 1
+                continue
+            print(f"unknown argument for reopen: {tok}", file=sys.stderr)
+            return 2
+        if not order_ids:
+            print("usage: osmp.py reopen <change-dir> --order <WO-id> [--order <WO-id2> ...] [--cascade] [--repo DIR]", file=sys.stderr)
+            return 2
+        rc, lines, out = ephemeral_engine.cmd_reopen(change_dir, order_ids, cascade=cascade, repo_root=repo)
+        sys.stdout.write(_render_v3_cli_output(rc, lines, out))
+        return rc
+
+    if subcmd == "check-harness":
+        rc, lines, out = ephemeral_engine.cmd_check_harness(change_dir, repo_root=repo)
+        sys.stdout.write(_render_v3_cli_output(rc, lines, out))
         return rc
 
     if subcmd == "compile":

@@ -679,6 +679,234 @@ def _is_fake_noop_script(script_path: Path) -> tuple[bool, str]:
     return False, ""
 
 
+_SHELL_RUNNER_CAPTURE_CMDS = frozenset({
+    "cargo", "pytest", "go", "npm", "pnpm", "yarn", "npx", "vitest", "jest", "mocha",
+    "mvn", "gradle", "dotnet", "ctest", "cmake", "make", "ninja", "zig", "rustc",
+    "javac", "tsc", "swift", "rspec", "bundle", "phpunit", "mix", "bazel", "buck2",
+    "deno", "bun", "node",
+})
+_SHELL_PYTHON_CAPTURE_CMDS = frozenset({"python", "python3", "pypy3"})
+_SHELL_OUTPUT_VAR_HINT_RE = re.compile(
+    r"^(?:out|output|res|result|log|logs|stdout|stderr|combined|verify|test|check|run|cmd)(?:_|$)",
+    re.IGNORECASE,
+)
+_SHELL_PYTHON_TEST_HINT_RE = re.compile(
+    r"(?:-m\s+(?:pytest|unittest)\b|\bassert\b|\bsys\.exit\b|\bsubprocess\b|\.py\b|\bverify\b|\btest_)",
+)
+_SHELL_ASSIGN_SUBST_RE = re.compile(
+    r"^(?:(?:local|export|readonly|declare(?:\s+-[A-Za-z]+)*)\s+)?([A-Za-z_][A-Za-z0-9_]*)\+?=\s*\"?\$\("
+)
+_SHELL_BENIGN_CAPTURE_CMDS = frozenset({
+    "cd", "pwd", "dirname", "basename", "realpath", "readlink", "mktemp", "date",
+    "uname", "nproc", "sysctl", "id", "whoami", "which", "command", "type",
+    "head", "tail", "wc", "cut", "tr", "sed", "awk", "jq", "printf", "echo",
+    "cat", "ls", "find", "stat", "sha256sum", "shasum", "md5", "env", "printenv",
+    "git", "grep", "egrep", "fgrep", "rg", "sort", "uniq", "seq", "expr",
+})
+_STATIC_GREP_CMD_RE = re.compile(r"(?:^|[;&|(\s])(?:grep|egrep|fgrep|rg)\b")
+_RUNTIME_EXEC_HINT_RE = re.compile(
+    r"\b(?:cargo|pytest|python3?|go\s+(?:test|run|build)|npm|pnpm|yarn|npx|vitest|jest|mocha|"
+    r"node|deno|bun|mvn|gradle|gradlew|dotnet|ctest|cmake|make|ninja|zig|rustc|javac|tsc|"
+    r"swift|rspec|bundle|phpunit|mix|bazel|buck2|curl|wget|subprocess|os\.system|importlib)\b"
+)
+
+
+def _strip_shell_comment(line: str) -> str:
+    in_sq = False
+    in_dq = False
+    esc = False
+    for i, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            continue
+        if ch == "#" and not in_sq and not in_dq:
+            if i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&(":
+                return line[:i]
+    return line
+
+
+def _extract_first_shell_cmd(body: str) -> tuple[str, str]:
+    s = body.strip()
+    while s.startswith("("):
+        s = s[1:].lstrip()
+    try:
+        toks = shlex.split(s, posix=True)
+    except ValueError:
+        toks = s.split()
+    idx = 0
+    while idx < len(toks):
+        tok = toks[idx]
+        if tok in ("env", "time", "nice", "nohup", "command"):
+            idx += 1
+            continue
+        if "=" in tok and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            idx += 1
+            continue
+        if tok == "timeout" and idx + 1 < len(toks):
+            idx += 2
+            continue
+        break
+    if idx >= len(toks):
+        return "", ""
+    first = toks[idx]
+    second = toks[idx + 1] if idx + 1 < len(toks) else ""
+    return first, second
+
+
+def _is_risky_capture_command(var_name: str, body: str) -> bool:
+    first, second = _extract_first_shell_cmd(body)
+    if not first:
+        return False
+    base = Path(first).name
+    if base in _SHELL_RUNNER_CAPTURE_CMDS:
+        if base == "go" and second not in ("test", "run", "build", "vet"):
+            return False
+        return True
+    if base == "gradlew":
+        return True
+    if base in _SHELL_PYTHON_CAPTURE_CMDS:
+        return bool(_SHELL_OUTPUT_VAR_HINT_RE.match(var_name) or _SHELL_PYTHON_TEST_HINT_RE.search(body))
+    if base in ("bash", "sh", "zsh") and (".sh" in body or "verify" in body or "test" in body):
+        return True
+    if base in _SHELL_BENIGN_CAPTURE_CMDS:
+        return False
+    if first.startswith(("./", "$", "${")) and _SHELL_OUTPUT_VAR_HINT_RE.match(var_name):
+        return True
+    return False
+
+
+def _lint_harness_script_hygiene(script_path: Path, is_verify_script: bool = False) -> tuple[list[str], list[str]]:
+    """静态检查验证/探针脚本反模式：拦截 set -e 下未保护的测试命令捕获吞输出，提示纯静态 grep 脆锚。"""
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not script_path.is_file():
+        return errors, warnings
+    try:
+        raw = script_path.read_bytes()
+    except OSError:
+        return errors, warnings
+    if b"\x00" in raw[:8192]:
+        return errors, warnings
+
+    text = raw.decode("utf-8", errors="replace")
+    raw_lines = text.splitlines()
+    shebang = raw_lines[0].strip() if raw_lines and raw_lines[0].startswith("#!") else ""
+    ext = script_path.suffix.lower()
+    is_python = ("python" in shebang.lower()) or ext == ".py"
+    is_shell = (
+        any(tok in shebang.lower() for tok in ("/sh", " sh", "bash", "zsh", "dash", "ksh"))
+        or ext == ".sh"
+        or (not shebang and ext == "" and not is_python)
+    )
+
+    if is_shell:
+        errexit = bool(re.search(r"(?:^|\s)-[A-Za-z]*e[A-Za-z]*(?:\s|$)", shebang))
+        has_err_or_exit_trap = bool(re.search(r"^\s*trap\s+.+\b(?:ERR|EXIT)\b", text, re.MULTILINE))
+        heredoc_delim: str | None = None
+        i = 0
+        n_lines = len(raw_lines)
+        while i < n_lines:
+            ln = raw_lines[i]
+            if heredoc_delim is not None:
+                if ln.strip() == heredoc_delim:
+                    heredoc_delim = None
+                i += 1
+                continue
+            code = _strip_shell_comment(ln).strip()
+            if not code:
+                i += 1
+                continue
+            hd = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", code)
+            if hd:
+                heredoc_delim = hd.group(1)
+            if re.match(r"^set\s+-[A-Za-z]*e", code) or re.match(r"^set\s+-o\s+errexit\b", code):
+                errexit = True
+            elif re.match(r"^set\s+\+[A-Za-z]*e", code) or re.match(r"^set\s+\+o\s+errexit\b", code):
+                errexit = False
+
+            if errexit and not re.match(r"^(?:if|elif|while|until)\b", code):
+                m_asgn = _SHELL_ASSIGN_SUBST_RE.match(code)
+                if m_asgn:
+                    var_name = m_asgn.group(1)
+                    start_ln = i + 1
+                    open_pos = code.find("$(")
+                    depth = 0
+                    buf_parts: list[str] = []
+                    j = i
+                    close_line_tail = ""
+                    while j < n_lines:
+                        seg = _strip_shell_comment(raw_lines[j])
+                        pos_start = (open_pos + 2) if j == i else 0
+                        if j == i:
+                            depth = 1
+                        k = pos_start
+                        closed_at = -1
+                        while k < len(seg):
+                            ch = seg[k]
+                            if ch == "\\" and k + 1 < len(seg):
+                                k += 2
+                                continue
+                            if ch == "(":
+                                depth += 1
+                            elif ch == ")":
+                                depth -= 1
+                                if depth == 0:
+                                    closed_at = k
+                                    break
+                            k += 1
+                        if closed_at >= 0:
+                            buf_parts.append(seg[pos_start:closed_at])
+                            close_line_tail = seg[closed_at + 1 :]
+                            break
+                        buf_parts.append(seg[pos_start:])
+                        j += 1
+                    inner_body = "\n".join(buf_parts).strip()
+                    tail_guarded = ("||" in close_line_tail) or bool(re.search(r"\|\|\s*(?:true|:|\w+=)", inner_body))
+                    trap_dumps_var = has_err_or_exit_trap and (f"${var_name}" in text or f"${{{var_name}" in text)
+                    if not tail_guarded and not trap_dumps_var and _is_risky_capture_command(var_name, inner_body):
+                        errors.append(
+                            f"{script_path.name}:{start_ln} 在 set -e 下未保护的命令捕获 {var_name}=\"$(...)\" "
+                            f"会在测试/构建失败时立即退出并吞掉输出（引发 EMPTY_OUTPUT 误判）；"
+                            f"请改为 rc=0; {var_name}=\"$(<cmd> 2>&1)\" || rc=$?; printf '%s\\n' \"${var_name}\"; exit \"$rc\""
+                        )
+                    i = max(i, j)
+            i += 1
+
+        if is_verify_script:
+            non_comment = "\n".join(
+                _strip_shell_comment(ln) for ln in raw_lines if ln.strip() and not ln.strip().startswith("#")
+            )
+            if _STATIC_GREP_CMD_RE.search(non_comment) and not _RUNTIME_EXEC_HINT_RE.search(non_comment):
+                warnings.append(
+                    f"{script_path.name} 仅包含静态源码文本检索（grep/rg），未执行被测代码；重构私有函数名易脆断，应优先验证公共入口与可观测行为不变量"
+                )
+    elif is_python and is_verify_script:
+        has_file_scan = bool(re.search(r"\.(?:read_text|read_bytes)\s*\(|open\s*\(", text))
+        has_runtime = bool(
+            re.search(
+                r"\b(?:subprocess|importlib|exec|eval|sys\.path|urllib|http\.client|socket|asyncio)\b"
+                r"|^\s*(?:from\s+(?!pathlib\b|re\b|os\b|sys\b|json\b|typing\b|__future__\b)\w+|import\s+(?!pathlib\b|re\b|os\b|sys\b|json\b|typing\b)\w+)",
+                text,
+                re.MULTILINE,
+            )
+        )
+        if has_file_scan and not has_runtime:
+            warnings.append(
+                f"{script_path.name} 仅静态读取源码文本未导入或运行被测目标；重构私有符号名易脆断，应优先验证公共入口与可观测行为不变量"
+            )
+
+    return errors, warnings
+
+
 def _resolve_script_argv(script_path: Path, args: list[str]) -> tuple[list[str] | None, str]:
     if not script_path.is_file():
         return None, f"脚本不存在: {script_path}"
@@ -1545,8 +1773,146 @@ def _merged_proven_file_hashes(proven_orders: dict[str, dict], exclude_wo: str =
     return merged
 
 
+def _reopen_preserved_hashes_path(cdir: Path) -> Path:
+    return Path(cdir) / ".osmp" / "reopen_preserved_hashes.json"
+
+
+def _load_reopen_preserved_hashes(cdir: Path) -> dict[str, dict]:
+    p = _reopen_preserved_hashes_path(cdir)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    files = data.get("files") if isinstance(data.get("files"), dict) else data
+    out: dict[str, dict] = {}
+    for rel, info in files.items():
+        norm = _norm_rel(str(rel))
+        if not norm:
+            continue
+        if isinstance(info, str):
+            out[norm] = {"hash": info, "owner_wo": ""}
+        elif isinstance(info, dict) and isinstance(info.get("hash"), str):
+            out[norm] = {"hash": info["hash"], "owner_wo": str(info.get("owner_wo") or "")}
+    return out
+
+
+def _save_reopen_preserved_hashes(cdir: Path, mapping: dict[str, dict]) -> None:
+    p = _reopen_preserved_hashes_path(cdir)
+    if not mapping:
+        if p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "updated_at": _utc_now(),
+        "files": dict(sorted(mapping.items())),
+    }
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _mtime_guard_path(eph_root: Path) -> Path:
+    return Path(eph_root) / "cache" / "mtime_guard.json"
+
+
+def _load_mtime_guard(eph_root: Path) -> dict:
+    p = _mtime_guard_path(eph_root)
+    if not p.is_file():
+        return {"files": {}, "watermark_ns": 0}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"files": {}, "watermark_ns": 0}
+    if not isinstance(data, dict):
+        return {"files": {}, "watermark_ns": 0}
+    files = data.get("files") if isinstance(data.get("files"), dict) else {}
+    wm = int(data.get("watermark_ns") or 0)
+    return {"files": dict(files), "watermark_ns": wm}
+
+
+def _save_mtime_guard(eph_root: Path, state: dict) -> None:
+    p = _mtime_guard_path(eph_root)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _guard_and_refresh_stale_mtimes(
+    repo: Path,
+    eph_root: Path,
+    tracked_rels: list[str],
+    focus_rels: set[str],
+    bump_watermark: bool = False,
+) -> list[str]:
+    """检测内容变更但 mtime 未前进（如 cp -p / stash 还原）的文件并单调抬升 mtime，防增量构建复用旧二进制。"""
+    state = _load_mtime_guard(eph_root)
+    files_map: dict = state["files"]
+    watermark_ns = int(state.get("watermark_ns") or 0)
+    refreshed: list[str] = []
+
+    for rel in sorted(set(_norm_rel(r) for r in tracked_rels if _norm_rel(r))):
+        fp = repo / rel
+        if not fp.is_file():
+            files_map.pop(rel, None)
+            continue
+        try:
+            st = fp.stat()
+            cur_mtime_ns = int(st.st_mtime_ns)
+            cur_sha = _file_hash_or_absent(fp)
+        except OSError:
+            continue
+
+        prev = files_map.get(rel)
+        needs_bump = False
+        target_floor_ns = 0
+        if rel in focus_rels:
+            if isinstance(prev, dict):
+                prev_sha = str(prev.get("sha256") or "")
+                prev_mtime_ns = int(prev.get("mtime_ns") or 0)
+                if prev_sha and prev_sha != cur_sha and cur_mtime_ns <= prev_mtime_ns:
+                    needs_bump = True
+                    target_floor_ns = max(prev_mtime_ns, watermark_ns)
+                elif watermark_ns > 0 and cur_mtime_ns < watermark_ns and prev_sha != cur_sha:
+                    needs_bump = True
+                    target_floor_ns = watermark_ns
+            elif watermark_ns > 0 and cur_mtime_ns < watermark_ns:
+                needs_bump = True
+                target_floor_ns = watermark_ns
+
+        if needs_bump:
+            try:
+                now_ns = time.time_ns()
+                new_ns = max(now_ns, cur_mtime_ns + 1_000_000_000, target_floor_ns + 1_000_000_000)
+                os.utime(fp, ns=(new_ns, new_ns))
+                cur_mtime_ns = int(fp.stat().st_mtime_ns)
+                refreshed.append(rel)
+            except OSError:
+                pass
+
+        files_map[rel] = {
+            "sha256": cur_sha,
+            "mtime_ns": max(cur_mtime_ns, int(prev.get("mtime_ns") or 0) if isinstance(prev, dict) else 0),
+        }
+
+    if bump_watermark:
+        watermark_ns = max(watermark_ns, time.time_ns())
+    state["files"] = files_map
+    state["watermark_ns"] = watermark_ns
+    _save_mtime_guard(eph_root, state)
+    return refreshed
+
+
 def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], str]:
-    """v3 沙箱工单交单围栏：核基线、防测试驻留、防越界与哈希漂移、跑工单验证脚本并写 proven 收据。"""
+    """v3 沙箱工单交单围栏：核基线、防测试驻留、防越界与哈希漂移、探针防呆、mtime 护栏、冷编译宽限重测并写 proven 收据。"""
     import logical_view  # lazy import to avoid circular dependency
 
     cdir = Path(change_dir).resolve()
@@ -1590,6 +1956,7 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
     changed = _candidate_changed_files(repo, base_commit, rel_cdir=rel_cdir)
     bad += _check_resident_test_files(changed, plan, lines, repo=repo)
 
+    reopen_frozen = _load_reopen_preserved_hashes(cdir)
     prev_hashes = _merged_proven_file_hashes(proven_orders, exclude_wo=order_id)
     for rel, expected_hash in sorted(prev_hashes.items()):
         if _matches_whitelist(rel, wo["touches"]):
@@ -1602,7 +1969,8 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
                 "osmp:沙箱写面越界",
             )
 
-    # 同轮就绪单写面按连通分量互斥，同仓并发时兄弟单未落账的脏文件归其自身交单围栏裁决
+    # 同轮就绪单写面按连通分量互斥，同仓并发时兄弟单未落账的脏文件归其自身交单围栏裁决；
+    # 经 osmp reopen --cascade 冻结的下游待重证文件在哈希未漂移时自动放行，篡改仍按 R17 硬拦
     sibling_touches = [rel for item in ready if item["wo_id"] != order_id for rel in item["touches"]]
     for rel in changed:
         cur_hash = _file_hash_or_absent(repo / rel)
@@ -1610,10 +1978,28 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
             continue
         if _matches_whitelist(rel, wo["touches"]) or _matches_whitelist(rel, sibling_touches):
             continue
+        frozen_info = reopen_frozen.get(rel)
+        if frozen_info is not None and frozen_info.get("hash") == cur_hash:
+            continue
         bad += fail(
             lines,
             f"osmp:沙箱写面越界 文件 {rel} 不属于工单 {order_id} 或同轮就绪兄弟单白名单 {wo['touches']} (✗R17)",
             "osmp:沙箱写面越界",
+        )
+
+    focus_rels = {
+        rel for rel in changed if _matches_whitelist(rel, wo["touches"])
+    }
+    for t in wo["touches"]:
+        nt = _norm_rel(t)
+        if nt and (repo / nt).is_file():
+            focus_rels.add(nt)
+    refreshed_mtimes = _guard_and_refresh_stale_mtimes(
+        repo, eph_root, tracked_rels=list(set(changed) | focus_rels), focus_rels=focus_rels
+    )
+    if refreshed_mtimes:
+        lines.append(
+            f"INFO osmp:mtime保护刷新 检测到内容变化但时间戳未前进，已单调抬升 mtime 防止增量构建复用旧产物: {', '.join(refreshed_mtimes)}"
         )
 
     verify_scripts = _resolve_wo_verify_scripts(dirs["harness"], order_id, wo["leaves"])
@@ -1626,19 +2012,64 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
         )
     else:
         budget_sec = _resolve_wo_verify_budget_sec()
-        timeout_sec = max(1, int(math.ceil(budget_sec)))
+        warm_retry_env = os.environ.get("OSMP_WO_VERIFY_WARM_RETRY", "").strip()
+        allow_warm_retry = (budget_sec >= 5.0 and warm_retry_env != "0") or warm_retry_env == "1"
+        strict_timeout_sec = max(1, int(math.ceil(budget_sec)))
+        if allow_warm_retry:
+            cold_timeout_sec = (
+                max(int(math.ceil(budget_sec * 3.0)), strict_timeout_sec + 30)
+                if budget_sec >= 5.0
+                else max(5, int(math.ceil(budget_sec * 3.0)))
+            )
+        else:
+            cold_timeout_sec = strict_timeout_sec
+
         for vscript in verify_scripts:
+            hygiene_errs, hygiene_warns = _lint_harness_script_hygiene(vscript, is_verify_script=True)
+            for hw in hygiene_warns:
+                lines.append(f"WARN osmp:探针脆锚提示 {hw}")
+            if hygiene_errs:
+                for he in hygiene_errs:
+                    bad += fail(lines, f"osmp:探针脚本失格 {he} (✗R46)", "osmp:探针脚本失格")
+                continue
+
             t0 = time.monotonic()
             rc, out, err = run_harness_script(
                 vscript,
                 ["--repo", str(repo)],
                 cwd=repo,
                 eph_root=eph_root,
-                timeout=timeout_sec,
+                timeout=cold_timeout_sec,
             )
             elapsed_sec = time.monotonic() - t0
-            total_verify_elapsed += elapsed_sec
             combined = (out or "") + (err or "")
+            if rc == 0 and combined.strip() and elapsed_sec > budget_sec and allow_warm_retry:
+                # 首次通过但略超预算（如格式化后冷编译）：立即重测一次热态稳态耗时，真慢测二次仍超标照常阻断
+                t1 = time.monotonic()
+                rc2, out2, err2 = run_harness_script(
+                    vscript,
+                    ["--repo", str(repo)],
+                    cwd=repo,
+                    eph_root=eph_root,
+                    timeout=strict_timeout_sec,
+                )
+                elapsed2 = time.monotonic() - t1
+                combined2 = (out2 or "") + (err2 or "")
+                if rc2 == 0 and combined2.strip() and elapsed2 <= budget_sec:
+                    total_verify_elapsed += elapsed2
+                    lines.append(
+                        f"INFO osmp:冷编译宽限重测通过 {vscript.name} cold={elapsed_sec:.2f}s warm={elapsed2:.2f}s <= {budget_sec:.2f}s"
+                    )
+                    continue
+                total_verify_elapsed += elapsed2
+                bad += fail(
+                    lines,
+                    f"osmp:探针脚本失格 工单验证脚本 {vscript.name} 耗时超预算 (cold={elapsed_sec:.2f}s, warm={elapsed2:.2f}s > {budget_sec:.2f}s, OSMP_WO_VERIFY_MAX_SEC)：禁止在单工单局部验证中串联全仓慢测 (✗R46)",
+                    "osmp:探针脚本失格",
+                )
+                continue
+
+            total_verify_elapsed += elapsed_sec
             if rc == 124 or elapsed_sec > budget_sec:
                 bad += fail(
                     lines,
@@ -1696,6 +2127,17 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
         encoding="utf-8",
     )
 
+    if reopen_frozen:
+        updated_frozen = {
+            rel: info
+            for rel, info in reopen_frozen.items()
+            if info.get("owner_wo") != order_id and not _matches_whitelist(rel, wo["touches"])
+        }
+        if len(updated_frozen) != len(reopen_frozen):
+            _save_reopen_preserved_hashes(cdir, updated_frozen)
+
+    _guard_and_refresh_stale_mtimes(repo, eph_root, tracked_rels=list(file_hashes.keys()), focus_rels=set())
+
     ce_file = cdir / ".osmp" / "counterexamples.json"
     if ce_file.is_file():
         try:
@@ -1718,6 +2160,158 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
         *lines,
     ]) + "\n"
     return 0, lines, out_text
+
+
+def cmd_reopen(
+    change_dir,
+    order_ids: list[str],
+    cascade: bool = False,
+    repo_root=None,
+) -> tuple[int, list[str], str]:
+    """事务化重开已证 v3 工单：按 DAG 拓扑安全回退 proven 收据，级联模式自动冻结下游已证文件哈希免误报 R17。"""
+    import logical_view  # lazy import to avoid circular dependency
+
+    cdir = Path(change_dir).resolve()
+    repo = _infer_repo_root(cdir, repo_root)
+    lines: list[str] = []
+
+    req_ids = [str(x).strip() for x in (order_ids or []) if str(x).strip()]
+    if not req_ids:
+        fail(lines, "osmp:reopen 必须至少指定一个 --order <WO>", "osmp:工单不可执行")
+        return 1, lines, "REOPEN: REJECTED\n" + "\n".join(lines) + "\n"
+
+    try:
+        plan = plan_ir.load_plan(str(cdir))
+    except Exception as exc:
+        lines.append(f"FAIL osmp:计划加载失败 {exc}")
+        return 1, lines, "REOPEN: REJECTED\n" + "\n".join(lines) + "\n"
+
+    lock_info = logical_view.lock_status_of(cdir, plan=plan)
+    lock_file = cdir / ".osmp" / "plan.lock.json"
+    if lock_info["status"] != "SIGNED" or not lock_file.is_file():
+        fail(lines, f"osmp:变更未处于有效签字态 ({lock_info['status']})", "osmp:工单不可执行")
+        return 1, lines, "REOPEN: REJECTED\n" + "\n".join(lines) + "\n"
+
+    all_wos = logical_view.compute_work_orders(plan, proven_set=set())
+    wo_by_id = {w["wo_id"]: w for w in all_wos}
+    unknown = [wid for wid in req_ids if wid not in wo_by_id]
+    if unknown:
+        fail(lines, f"osmp:未知工单 {', '.join(unknown)}，无法重开", "osmp:工单不可执行")
+        return 1, lines, "REOPEN: REJECTED\n" + "\n".join(lines) + "\n"
+
+    leaf_to_wo: dict[str, str] = {}
+    for w in all_wos:
+        for lf in w["leaves"]:
+            leaf_to_wo[lf] = w["wo_id"]
+
+    lgraph = plan_ir.leaf_graph(plan)
+    wo_downstream: dict[str, set[str]] = {w["wo_id"]: set() for w in all_wos}
+    for lf_id, info in lgraph.items():
+        dst_wo = leaf_to_wo.get(lf_id)
+        if not dst_wo:
+            continue
+        deps = info.get("depends_on") or () if isinstance(info, dict) else (info or ())
+        for dep_lf in deps:
+            src_wo = leaf_to_wo.get(dep_lf)
+            if src_wo and src_wo != dst_wo:
+                wo_downstream[src_wo].add(dst_wo)
+
+    req_set = set(req_ids)
+    downstream_closure: set[str] = set()
+    q = deque(req_ids)
+    while q:
+        cur = q.popleft()
+        for nxt in sorted(wo_downstream.get(cur) or ()):
+            if nxt not in downstream_closure and nxt not in req_set:
+                downstream_closure.add(nxt)
+                q.append(nxt)
+
+    proven_orders = proven_orders_v3(cdir)
+    proven_dir = cdir / ".osmp" / "proven"
+    proven_downstream = sorted(w for w in downstream_closure if w in proven_orders)
+    reopened_direct: list[str] = []
+    reopened_cascade: list[str] = []
+    preserved_downstream: list[str] = []
+
+    direct_touches = [t for wid in req_ids for t in wo_by_id[wid]["touches"]]
+    frozen_map = _load_reopen_preserved_hashes(cdir)
+    frozen_added: list[str] = []
+
+    if cascade:
+        for dw in proven_downstream:
+            rec = proven_orders.get(dw) or {}
+            for rel, fhash in (rec.get("file_hashes") or {}).items():
+                norm_rel = _norm_rel(str(rel))
+                if not norm_rel or _matches_whitelist(norm_rel, direct_touches):
+                    continue
+                cur_hash = _file_hash_or_absent(repo / norm_rel)
+                frozen_map[norm_rel] = {
+                    "hash": cur_hash if cur_hash == fhash else str(fhash),
+                    "owner_wo": dw,
+                }
+                frozen_added.append(norm_rel)
+            rp = proven_dir / f"{dw}.json"
+            if rp.is_file():
+                rp.unlink()
+                reopened_cascade.append(dw)
+    else:
+        preserved_downstream = list(proven_downstream)
+
+    for wid in req_ids:
+        rp = proven_dir / f"{wid}.json"
+        if rp.is_file():
+            rp.unlink()
+            reopened_direct.append(wid)
+        for rel in list(frozen_map.keys()):
+            if frozen_map[rel].get("owner_wo") == wid or _matches_whitelist(rel, wo_by_id[wid]["touches"]):
+                frozen_map.pop(rel, None)
+
+    _save_reopen_preserved_hashes(cdir, frozen_map)
+
+    for stale_name in ("counterexamples.json", "rulings.json"):
+        sp = cdir / ".osmp" / stale_name
+        if sp.is_file():
+            try:
+                sp.unlink()
+            except OSError:
+                pass
+
+    eph_root = ephemeral_root_of(repo, plan["change"])
+    ensure_ephemeral_dirs(eph_root)
+    lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    base_commit = str(lock.get("base_commit") or "").strip()
+    changed_now = _candidate_changed_files(repo, base_commit, rel_cdir=_rel_change(cdir, repo)) if base_commit else []
+    _guard_and_refresh_stale_mtimes(
+        repo, eph_root, tracked_rels=changed_now, focus_rels=set(), bump_watermark=True
+    )
+
+    _try_render_html(cdir)
+    ok(
+        lines,
+        f"osmp:事务重开工单完成 direct={','.join(reopened_direct) or 'none'} cascade={','.join(reopened_cascade) or 'none'} frozen_files={len(frozen_map)}",
+        "osmp:工单重开完成",
+    )
+    validate_sh = Path(_SCRIPTS_DIR) / "validate.sh"
+    out_lines = [
+        "REOPEN: OK",
+        f"MODE: {'cascade' if cascade else 'targeted'}",
+        f"REOPENED_ORDERS: {', '.join(reopened_direct) if reopened_direct else 'none'}",
+        f"CASCADE_ORDERS: {', '.join(reopened_cascade) if reopened_cascade else 'none'}",
+        f"PRESERVED_DOWNSTREAM_RECEIPTS: {', '.join(preserved_downstream) if preserved_downstream else 'none'}",
+        f"FROZEN_DOWNSTREAM_FILES: {len(frozen_map)}",
+        *(
+            ["NOTE: 下游已证文件哈希已冻结于 .osmp/reopen_preserved_hashes.json，修复上游交单免误报 R17，无需手动挪动或 cp -p 还原文件。"]
+            if cascade and frozen_map
+            else (
+                ["NOTE: 下游收据已自动保留，修复本单后可直接 osmp done；若改动了接口签名需连带重验下游，请加 --cascade。"]
+                if preserved_downstream
+                else []
+            )
+        ),
+        f"NEXT: bash {shlex.quote(str(validate_sh))} osmp step {shlex.quote(str(cdir))}",
+        *lines,
+    ]
+    return 0, lines, "\n".join(out_lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -1913,7 +2507,7 @@ def _parse_unified0_diff(tree: Path, base_commit: str, rel_cdir: str = "") -> tu
                     "substantive": _lines_have_substantive_code(content_lines),
                 })
 
-    _annotate_diff_hunks_mutability(tree, hunks_by_file)
+    _annotate_diff_hunks_mutability(tree, hunks_by_file, base_commit=base_commit, new_files=new_files)
     return hunks_by_file, new_files
 
 
@@ -2339,20 +2933,366 @@ def _is_non_executable_declaration_hunk(
     return True
 
 
-def _annotate_diff_hunks_mutability(tree: Path, hunks_by_file: dict[str, list[dict]]) -> dict[str, list[tuple[int, int]]]:
-    """为每个文件的 diff hunks 标注 inline_test_only 与 mutatable，并返回各文件的内联测试块区间表。"""
+_TRAILING_COMMA_LANG_EXTS = frozenset({
+    ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py",
+    ".go", ".zig", ".swift", ".kt", ".kts", ".dart",
+})
+_MULTI_CHAR_CODE_OPS = (
+    "..=", ">>=", "<<=", "===", "!==", "::", "->", "=>", "==", "!=", "<=", ">=",
+    "&&", "||", "..", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+)
+
+
+def _tokenize_code_with_lines(text: str, ext: str, start_line: int = 1) -> list[tuple[str, int]]:
+    """跨语言轻量词法切分（去注释、保留字面量、兼容 Rust 生命周期与原始字符串），返回 [(token, line_no)]。"""
+    tokens: list[tuple[str, int]] = []
+    n = len(text)
+    i = 0
+    line_no = start_line
+    is_rust = (ext == ".rs")
+    allow_hash_comment = ext not in _C_STYLE_NO_HASH_COMMENT_EXTS
+    allow_dash_comment = ext in (".sql", ".lua", ".hs")
+    allow_slash_comment = ext != ".py"
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line_no += 1
+            i += 1
+            continue
+        if ch in " \t\r\f\v":
+            i += 1
+            continue
+        if allow_slash_comment and ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if allow_slash_comment and ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "\n":
+                    line_no += 1
+                    i += 1
+                elif is_rust and text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if allow_hash_comment and ch == "#":
+            nl = text.find("\n", i + 1)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if allow_dash_comment and ch == "-" and i + 1 < n and text[i + 1] == "-":
+            nl = text.find("\n", i + 2)
+            if nl < 0:
+                break
+            i = nl
+            continue
+
+        # Rust 原始字符串 r#"..."# / br#"..."# / b"..."
+        if is_rust and ch in ("r", "b"):
+            raw_start = i
+            j = i + 1
+            if ch == "b" and j < n and text[j] == "r":
+                j += 1
+            if (ch == "r" or (ch == "b" and j == i + 2)) and j < n and text[j] in ("#", '"'):
+                hashes = 0
+                while j < n and text[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and text[j] == '"':
+                    tok_line = line_no
+                    j += 1
+                    close_seq = '"' + ("#" * hashes)
+                    end_pos = text.find(close_seq, j)
+                    if end_pos < 0:
+                        lit = text[raw_start:]
+                        line_no += lit.count("\n")
+                        tokens.append((lit, tok_line))
+                        break
+                    end_idx = end_pos + len(close_seq)
+                    lit = text[raw_start:end_idx]
+                    line_no += lit.count("\n")
+                    tokens.append((lit, tok_line))
+                    i = end_idx
+                    continue
+            if ch == "b" and i + 1 < n and text[i + 1] == '"':
+                tok_line = line_no
+                j = i + 2
+                while j < n:
+                    if text[j] == "\\" and j + 1 < n:
+                        if text[j + 1] == "\n":
+                            line_no += 1
+                        j += 2
+                        continue
+                    if text[j] == "\n":
+                        line_no += 1
+                    if text[j] == '"':
+                        j += 1
+                        break
+                    j += 1
+                tokens.append((text[i:j], tok_line))
+                i = j
+                continue
+
+        # Python 三引号字符串
+        if ext == ".py" and ch in ('"', "'") and text[i : i + 3] == ch * 3:
+            tok_line = line_no
+            quote3 = ch * 3
+            j = i + 3
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    if text[j + 1] == "\n":
+                        line_no += 1
+                    j += 2
+                    continue
+                if text[j : j + 3] == quote3:
+                    j += 3
+                    break
+                if text[j] == "\n":
+                    line_no += 1
+                j += 1
+            tokens.append((text[i:j], tok_line))
+            i = j
+            continue
+
+        # 双引号 / 反引号字符串
+        if ch in ('"', "`"):
+            tok_line = line_no
+            quote = ch
+            j = i + 1
+            while j < n:
+                if quote == '"' and text[j] == "\\" and j + 1 < n:
+                    if text[j + 1] == "\n":
+                        line_no += 1
+                    j += 2
+                    continue
+                if text[j] == "\n":
+                    line_no += 1
+                if text[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            tokens.append((text[i:j], tok_line))
+            i = j
+            continue
+
+        # 单引号：Rust 区分生命周期 'a/'static 与字符字面量 'x'/'\n'
+        if ch == "'":
+            tok_line = line_no
+            if is_rust:
+                if i + 1 < n and text[i + 1] == "\\":
+                    j = i + 2
+                    while j < n and text[j] != "\n":
+                        if text[j] == "'":
+                            j += 1
+                            break
+                        j += 1
+                    tokens.append((text[i:j], tok_line))
+                    i = j
+                    continue
+                if i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                    tokens.append((text[i : i + 3], tok_line))
+                    i += 3
+                    continue
+                j = i + 1
+                while j < n and (text[j].isalnum() or text[j] == "_"):
+                    j += 1
+                tokens.append((text[i:j], tok_line))
+                i = j
+                continue
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    if text[j + 1] == "\n":
+                        line_no += 1
+                    j += 2
+                    continue
+                if text[j] == "\n":
+                    line_no += 1
+                if text[j] == "'":
+                    j += 1
+                    break
+                j += 1
+            tokens.append((text[i:j], tok_line))
+            i = j
+            continue
+
+        if ch.isalpha() or ch == "_":
+            tok_line = line_no
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append((text[i:j], tok_line))
+            i = j
+            continue
+
+        if ch.isdigit():
+            tok_line = line_no
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_."):
+                if text[j] == "." and j + 1 < n and text[j + 1] == ".":
+                    break
+                j += 1
+            tokens.append((text[i:j], tok_line))
+            i = j
+            continue
+
+        matched_op = ""
+        for op in _MULTI_CHAR_CODE_OPS:
+            if text.startswith(op, i):
+                matched_op = op
+                break
+        if matched_op:
+            tokens.append((matched_op, line_no))
+            i += len(matched_op)
+            continue
+
+        tokens.append((ch, line_no))
+        i += 1
+
+    if ext in _TRAILING_COMMA_LANG_EXTS and len(tokens) >= 2:
+        cleaned: list[tuple[str, int]] = []
+        for idx, item in enumerate(tokens):
+            if item[0] == "," and idx + 1 < len(tokens) and tokens[idx + 1][0] in (")", "]", "}"):
+                continue
+            cleaned.append(item)
+        return cleaned
+    return tokens
+
+
+def _mark_reformat_only_hunks(
+    base_text: str,
+    cand_text: str,
+    hlist: list[dict],
+    ext: str,
+) -> None:
+    """用局部集群窗口的 Token 级差分识别纯折行/缩进/尾逗号重排 Hunk，免除无意义单行续行强变异。"""
+    sub_hunks = [
+        h for h in hlist
+        if h.get("substantive") and h.get("mutatable", True) and not h.get("inline_test_only", False)
+    ]
+    if not sub_hunks:
+        return
+    base_lines = base_text.splitlines()
+    cand_lines = cand_text.splitlines()
+    if not base_lines or not cand_lines:
+        return
+
+    # 1) 快速单 hunk 自洽判定（removed 与 added 去空白/注释/尾逗号后 Token 完全一致）
+    remaining: list[dict] = []
+    for h in sub_hunks:
+        rem = h.get("removed_lines") or []
+        add = h.get("added_lines") or []
+        if rem and add:
+            rem_toks = [t for t, _ in _tokenize_code_with_lines("\n".join(rem), ext)]
+            add_toks = [t for t, _ in _tokenize_code_with_lines("\n".join(add), ext)]
+            if add_toks and rem_toks == add_toks:
+                h["reformat_only"] = True
+                h["mutatable"] = False
+                continue
+        remaining.append(h)
+
+    if not remaining:
+        return
+
+    # 2) 按邻近行距聚簇做局部窗口 Token 差分，兼容格式化器把单条语句拆分到多个相距数行的单行 hunk
+    remaining.sort(key=lambda item: (int(item.get("cand_start") or 1), int(item.get("cand_end") or 1)))
+    clusters: list[list[dict]] = []
+    for h in remaining:
+        if not clusters:
+            clusters.append([h])
+            continue
+        prev = clusters[-1][-1]
+        prev_c_end = int(prev.get("cand_end") or 1)
+        prev_b_end = int(prev.get("base_start") or 1) + max(0, int(prev.get("base_count") or 0))
+        cur_c_start = int(h.get("cand_start") or 1)
+        cur_b_start = int(h.get("base_start") or 1)
+        if (cur_c_start - prev_c_end) <= 25 and abs(cur_b_start - prev_b_end) <= 25:
+            clusters[-1].append(h)
+        else:
+            clusters.append([h])
+
+    for cluster in clusters:
+        c_lo = max(1, min(int(h.get("cand_start") or 1) for h in cluster) - 2)
+        c_hi = min(len(cand_lines), max(int(h.get("cand_end") or 1) for h in cluster) + 2)
+        b_starts = [max(1, int(h.get("base_start") or 1)) for h in cluster]
+        b_ends = [
+            max(1, int(h.get("base_start") or 1) + max(1, int(h.get("base_count") or 0)) - 1)
+            for h in cluster
+        ]
+        b_lo = max(1, min(b_starts) - 2)
+        b_hi = min(len(base_lines), max(b_ends) + 2)
+
+        base_toks = _tokenize_code_with_lines("\n".join(base_lines[b_lo - 1 : b_hi]), ext, start_line=b_lo)
+        cand_toks = _tokenize_code_with_lines("\n".join(cand_lines[c_lo - 1 : c_hi]), ext, start_line=c_lo)
+        if not base_toks or not cand_toks:
+            continue
+
+        base_strs = [t for t, _ in base_toks]
+        cand_strs = [t for t, _ in cand_toks]
+        sm = difflib.SequenceMatcher(None, base_strs, cand_strs, autojunk=False)
+        changed_cand_lines: set[int] = set()
+        for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+            if tag in ("replace", "insert"):
+                for k in range(j1, j2):
+                    changed_cand_lines.add(cand_toks[k][1])
+            elif tag == "delete":
+                if j1 < len(cand_toks):
+                    changed_cand_lines.add(cand_toks[j1][1])
+                if j1 > 0:
+                    changed_cand_lines.add(cand_toks[j1 - 1][1])
+
+        cand_lines_with_tokens = {ln for _, ln in cand_toks}
+        for h in cluster:
+            hs = int(h.get("cand_start") or 1)
+            he = int(h.get("cand_end") or hs)
+            hunk_tok_lines = [ln for ln in range(hs, he + 1) if ln in cand_lines_with_tokens]
+            if hunk_tok_lines and not any(ln in changed_cand_lines for ln in hunk_tok_lines):
+                h["reformat_only"] = True
+                h["mutatable"] = False
+
+
+def _annotate_diff_hunks_mutability(
+    tree: Path,
+    hunks_by_file: dict[str, list[dict]],
+    base_commit: str = "",
+    new_files: set[str] | None = None,
+) -> dict[str, list[tuple[int, int]]]:
+    """为每个文件的 diff hunks 标注 inline_test_only、reformat_only 与 mutatable，并返回内联测试块区间表。"""
     inline_spans_by_file: dict[str, list[tuple[int, int]]] = {}
+    new_file_set = set(new_files or ())
+    git_prefix = ""
+    if base_commit:
+        pref_proc = subprocess.run(
+            ["git", "-C", str(tree), "rev-parse", "--show-prefix"],
+            capture_output=True, text=True,
+        )
+        if pref_proc.returncode == 0:
+            git_prefix = pref_proc.stdout.strip()
+
     for rel_file, hlist in hunks_by_file.items():
         if not _is_code_file(rel_file) or _is_test_file(rel_file):
             for h in hlist:
                 h["mutatable"] = False
                 h["inline_test_only"] = False
+                h["reformat_only"] = False
             continue
         fpath = tree / rel_file
         if not fpath.is_file():
             for h in hlist:
                 h["mutatable"] = False
                 h["inline_test_only"] = False
+                h["reformat_only"] = False
             continue
         file_text = fpath.read_text(encoding="utf-8", errors="replace")
         file_lines = file_text.splitlines()
@@ -2368,6 +3308,7 @@ def _annotate_diff_hunks_mutability(tree: Path, hunks_by_file: dict[str, list[di
                 py_tree = None
         non_exec_lines = None if ext == ".py" else _compute_non_exec_block_lines(file_lines, ext)
         for h in hlist:
+            h["reformat_only"] = False
             if not h.get("substantive"):
                 h["mutatable"] = False
                 h["inline_test_only"] = False
@@ -2386,6 +3327,15 @@ def _annotate_diff_hunks_mutability(tree: Path, hunks_by_file: dict[str, list[di
                 h["mutatable"] = not _is_non_executable_declaration_hunk(
                     file_lines, h, rel_file, inline_spans, py_tree=py_tree, non_exec_block_lines=non_exec_lines
                 )
+
+        if base_commit and rel_file not in new_file_set and any(h.get("mutatable") for h in hlist):
+            show_proc = subprocess.run(
+                ["git", "-C", str(tree), "show", f"{base_commit}:{git_prefix}{rel_file}"],
+                capture_output=True,
+            )
+            if show_proc.returncode == 0:
+                base_text = show_proc.stdout.decode("utf-8", errors="replace")
+                _mark_reformat_only_hunks(base_text, file_text, hlist, ext)
     return inline_spans_by_file
 
 
@@ -2495,6 +3445,80 @@ def _apply_unified_patch_in_memory(orig_bytes: bytes, patch_text: str) -> tuple[
     return joined.encode("utf-8", errors="surrogateescape"), used_zero_ctx
 
 
+_BRACE_SYNTAX_EXTS = frozenset({
+    ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".java", ".kt", ".kts", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+    ".cs", ".zig", ".swift", ".dart",
+})
+_RUST_CLOSURE_PREV_TOKS = frozenset({"=", "(", "[", ",", "=>", "move", ";", "{", "return", "yield"})
+
+
+def _check_brace_lang_structural_syntax(src: str, rel_file: str, ext: str) -> tuple[bool, str]:
+    """跨语言花括号系语法结构预检：校验去注释/字面量后的括号配平，并拦截 Rust if/while let 条件头混用 ||。"""
+    toks = _tokenize_code_with_lines(src, ext)
+    stack: list[tuple[str, int]] = []
+    match_open = {")": "(", "]": "[", "}": "{"}
+    for tok, ln in toks:
+        if tok in ("(", "[", "{"):
+            stack.append((tok, ln))
+        elif tok in match_open:
+            if not stack or stack[-1][0] != match_open[tok]:
+                got = stack[-1][0] if stack else "EOF"
+                return False, f"COMPILE_ERROR in {rel_file}:{ln}: unmatched delimiter '{tok}' (expected match for '{got}')"
+            stack.pop()
+    if stack:
+        unclosed_tok, unclosed_ln = stack[-1]
+        return False, f"COMPILE_ERROR in {rel_file}:{unclosed_ln}: unclosed delimiter '{unclosed_tok}'"
+
+    if ext == ".rs":
+        n_toks = len(toks)
+        idx = 0
+        while idx < n_toks:
+            tok, ln = toks[idx]
+            prev_tok = toks[idx - 1][0] if idx > 0 else ""
+            if tok in ("if", "while") and prev_tok not in (".", "::", "fn"):
+                p_depth = 0
+                has_let = False
+                in_let_pat = False
+                pat_brace_depth = 0
+                j = idx + 1
+                while j < n_toks:
+                    cur, cur_ln = toks[j]
+                    if cur in ("(", "["):
+                        p_depth += 1
+                    elif cur in (")", "]"):
+                        p_depth = max(0, p_depth - 1)
+                    elif cur == "{":
+                        if p_depth == 0:
+                            if in_let_pat:
+                                pat_brace_depth += 1
+                            else:
+                                break
+                    elif cur == "}":
+                        if p_depth == 0 and in_let_pat and pat_brace_depth > 0:
+                            pat_brace_depth -= 1
+                    elif p_depth == 0 and pat_brace_depth == 0:
+                        if cur == ";":
+                            break
+                        if cur == "let":
+                            has_let = True
+                            in_let_pat = True
+                        elif cur == "=" and in_let_pat:
+                            in_let_pat = False
+                        elif cur == "||" and has_let:
+                            p_prev = toks[j - 1][0] if j > 0 else ""
+                            if p_prev not in _RUST_CLOSURE_PREV_TOKS:
+                                return (
+                                    False,
+                                    f"COMPILE_ERROR in {rel_file}:{cur_ln}: invalid '||' in Rust '{tok} ... let' condition header (let-chains only allow '&&')",
+                                )
+                    j += 1
+                idx = j + 1
+                continue
+            idx += 1
+    return True, ""
+
+
 def _check_mutated_bytes_syntax(raw_bytes: bytes, rel_file: str) -> tuple[bool, str]:
     ext = Path(rel_file).suffix.lower()
     if ext == ".py":
@@ -2512,6 +3536,31 @@ def _check_mutated_bytes_syntax(raw_bytes: bytes, rel_file: str) -> tuple[bool, 
         chk = subprocess.run(["bash", "-n"], input=raw_bytes.decode("utf-8", errors="replace"), capture_output=True, text=True)
         if chk.returncode != 0:
             return False, f"COMPILE_ERROR in {rel_file}: {(chk.stderr or chk.stdout).strip()[:200]}"
+    elif ext in _BRACE_SYNTAX_EXTS:
+        src = raw_bytes.decode("utf-8", errors="replace")
+        ok_b, err_b = _check_brace_lang_structural_syntax(src, rel_file, ext)
+        if not ok_b:
+            return False, err_b
+
+    custom_cmd = os.environ.get("OSMP_SYNTAX_CHECK_CMD", "").strip()
+    if custom_cmd and ext not in (".json",):
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=ext or ".txt", delete=False) as tf:
+                tf.write(raw_bytes)
+                tmp_path = tf.name
+            cmd_str = custom_cmd.replace("{file}", shlex.quote(tmp_path)) if "{file}" in custom_cmd else f"{custom_cmd} {shlex.quote(tmp_path)}"
+            chk = subprocess.run(["bash", "-lc", cmd_str], capture_output=True, text=True, timeout=15)
+            if chk.returncode != 0:
+                return False, f"COMPILE_ERROR in {rel_file}: {(chk.stderr or chk.stdout).strip()[:240]}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"COMPILE_ERROR in {rel_file}: syntax checker error: {exc}"
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
     return True, ""
 
 
@@ -4491,6 +5540,31 @@ def _synth_checkpoint_path(eph_root: Path) -> Path:
     return Path(eph_root) / "cache" / "synth_checkpoint.json"
 
 
+def _compute_harness_script_hashes(
+    verify_scripts: list[Path],
+    sym_script: Path | None,
+    pbt_script: Path | None,
+    mutator_script: Path | None,
+    prebuild_script: Path | None = None,
+) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for role, sp in (
+        ("symptom_witness", sym_script),
+        ("blind_pbt", pbt_script),
+        ("diff_mutator", mutator_script),
+        ("mutant_prebuild", prebuild_script),
+    ):
+        if sp is not None and Path(sp).is_file():
+            sha = _sha256_file(Path(sp))
+            hashes[f"__role__:{role}"] = sha
+            if role != "diff_mutator":
+                hashes[Path(sp).name] = sha
+    for vs in sorted(verify_scripts, key=lambda p: p.name):
+        if Path(vs).is_file():
+            hashes[Path(vs).name] = _sha256_file(Path(vs))
+    return hashes
+
+
 def _compute_harness_fingerprint(
     verify_scripts: list[Path],
     sym_script: Path | None,
@@ -4511,6 +5585,32 @@ def _compute_harness_fingerprint(
         if Path(vs).is_file():
             entries.append((f"verify:{vs.name}", _sha256_file(Path(vs))))
     raw = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_synth_base_ctx_key(
+    cand_sha: str,
+    base_commit: str,
+    plan_sha: str,
+    baseline_pbt_count: int,
+    policy_fp: str = "",
+    script_hashes: dict[str, str] | None = None,
+) -> str:
+    """绑定候选树、策略与全局锚点（symptom_witness/blind_pbt/mutant_prebuild），允许单工单验证脚本与 diff_mutator 变更时细粒度无损复用断点。"""
+    sh = script_hashes or {}
+    payload = {
+        "schema_version": SYNTH_CHECKPOINT_SCHEMA_VERSION,
+        "taxonomy_version": SYNTH_VERDICT_TAXONOMY_VERSION,
+        "cand_sha": cand_sha,
+        "base_commit": base_commit,
+        "plan_sha": plan_sha,
+        "baseline_pbt_count": int(baseline_pbt_count),
+        "policy_fp": policy_fp,
+        "sym_sha": sh.get("__role__:symptom_witness", ""),
+        "pbt_sha": sh.get("__role__:blind_pbt", ""),
+        "prebuild_sha": sh.get("__role__:mutant_prebuild", ""),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -4719,6 +5819,96 @@ def _load_synth_checkpoint(ckpt_path: Path, expected_ctx_key: str) -> dict | Non
     return data
 
 
+def _load_synth_checkpoint_granular(
+    ckpt_path: Path,
+    expected_ctx_key: str,
+    expected_base_ctx_key: str,
+) -> tuple[dict | None, str]:
+    """加载 synth 断点：全匹配返 ('exact')；仅局部 wo_*_verify 或 diff_mutator 变动时返 ('partial') 供按脚本无损复用。"""
+    if not ckpt_path.is_file():
+        return None, "miss"
+    try:
+        data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "miss"
+    if not isinstance(data, dict):
+        return None, "miss"
+    if data.get("schema_version") != SYNTH_CHECKPOINT_SCHEMA_VERSION:
+        return None, "miss"
+    if "taxonomy_version" in data and data.get("taxonomy_version") != SYNTH_VERDICT_TAXONOMY_VERSION:
+        return None, "miss"
+    results = data.get("results")
+    if not isinstance(results, dict):
+        return None, "miss"
+    for entry in results.values():
+        if not isinstance(entry, dict) or entry.get("verdict") not in _VALID_MUTANT_VERDICTS:
+            return None, "miss"
+    if data.get("ctx_key") == expected_ctx_key:
+        return data, "exact"
+    if (
+        expected_base_ctx_key
+        and data.get("base_ctx_key") == expected_base_ctx_key
+        and isinstance(data.get("script_hashes"), dict)
+    ):
+        return data, "partial"
+    return None, "miss"
+
+
+def _format_anomaly_triage(
+    ckpt_results: dict[str, dict],
+    focus_keys: list[str] | None = None,
+) -> tuple[dict[str, int], list[str]]:
+    """按判定分桶统计并按 (verdict, killer, file) 聚簇异常样本，输出定向防返工排障处方。"""
+    counts: dict[str, int] = {
+        "KILLED": 0,
+        "SURVIVED": 0,
+        "TIMEOUT": 0,
+        "EMPTY_OUTPUT": 0,
+        "COMPILE_ERROR": 0,
+        "UNRELATED_ERROR": 0,
+        "APPLY_FAILED": 0,
+    }
+    clusters: dict[tuple[str, str, str], list[dict]] = {}
+    keys = focus_keys if focus_keys is not None else list(ckpt_results.keys())
+    for mk in keys:
+        entry = ckpt_results.get(mk)
+        if not isinstance(entry, dict):
+            continue
+        v = str(entry.get("verdict") or "UNRELATED_ERROR")
+        counts[v] = counts.get(v, 0) + 1
+        if v not in _SCORABLE_MUTANT_VERDICTS:
+            killer = str(entry.get("killer") or "-")
+            mfile = str(entry.get("file") or "-")
+            clusters.setdefault((v, killer, mfile), []).append(entry)
+
+    triage_lines: list[str] = []
+    if clusters:
+        ordered = sorted(clusters.items(), key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1], kv[0][2]))
+        for (v, killer, mfile), items in ordered[:8]:
+            sample_ids = ",".join(str(it.get("id") or "?") for it in items[:4])
+            sample_reason = str(items[0].get("reason") or "").replace("\n", " ")[:180]
+            tag = "TIMEOUT_TRIAGE" if v == "TIMEOUT" else "ANOMALY_TRIAGE"
+            triage_lines.append(
+                f"{tag}: verdict={v} count={len(items)} killer={killer} file={mfile} samples=[{sample_ids}] detail={sample_reason}"
+            )
+    if counts.get("EMPTY_OUTPUT", 0) > 0:
+        triage_lines.append(
+            "HYGIENE_PRESCRIPTION[EMPTY_OUTPUT]: 探针脚本在非零退出时无任何 stdout/stderr（常见于 bash `set -e` 下未保护的 `out=\"$(test_cmd)\"` 吞输出）；"
+            "请改为 `rc=0; out=\"$(<cmd> 2>&1)\" || rc=$?; printf '%s\\n' \"$out\"; exit \"$rc\"`，修复后单脚本变更将无损复用其余未变脚本的 KILLED 断点。"
+        )
+    if counts.get("TIMEOUT", 0) > 0:
+        triage_lines.append(
+            "HYGIENE_PRESCRIPTION[TIMEOUT]: 变异导致后台任务 panic/挂起后测试无限阻塞直至外层超时；"
+            "请为对应文件/探针中的异步等待、HTTP 客户端与子进程调用添加 <=5-10s 内部硬超时并监听后台任务退出（避免假 TIMEOUT 拖慢合成）。"
+        )
+    if counts.get("COMPILE_ERROR", 0) > 0:
+        triage_lines.append(
+            "HYGIENE_PRESCRIPTION[COMPILE_ERROR]: diff_mutator 生成了非法语法补丁（常见于括号深度或条件头识别缺陷）；"
+            "请先执行 `osmp check-harness <change-dir>`（零熔断预检）定位全部语法非法变异体并修正算子。"
+        )
+    return counts, triage_lines
+
+
 def estimate_substantive_hunk_count(repo: Path, base_commit: str, rel_cdir: str = "") -> int:
     """统计候选树相对基线的实质代码 Diff Hunk 数量，供未试跑前估算变异规模。"""
     if not base_commit:
@@ -4776,25 +5966,51 @@ def load_synth_checkpoint_summary(change_dir, repo_root=None) -> dict | None:
         proven_orders = proven_orders_v3(cdir)
         verify_entries = _collect_proven_verify_entries(harness_dir, proven_orders)
         verify_scripts = [e["script"] for e in verify_entries]
+        sym_sp = _find_harness_script(harness_dir, "symptom_witness")
+        pbt_sp = _find_harness_script(harness_dir, "blind_pbt")
+        mut_sp = _find_harness_script(harness_dir, "diff_mutator")
+        pb_sp = _find_harness_script(harness_dir, "mutant_prebuild")
         harness_fp = _compute_harness_fingerprint(
-            verify_scripts,
-            _find_harness_script(harness_dir, "symptom_witness"),
-            _find_harness_script(harness_dir, "blind_pbt"),
-            _find_harness_script(harness_dir, "diff_mutator"),
-            prebuild_script=_find_harness_script(harness_dir, "mutant_prebuild"),
+            verify_scripts, sym_sp, pbt_sp, mut_sp, prebuild_script=pb_sp,
         )
-        if data.get("harness_fp") != harness_fp:
-            return None
+        cur_script_hashes = _compute_harness_script_hashes(
+            verify_scripts, sym_sp, pbt_sp, mut_sp, prebuild_script=pb_sp,
+        )
         results = data.get("results")
         telemetry = data.get("telemetry")
         if not isinstance(results, dict) or not isinstance(telemetry, dict):
             return None
         if any(not isinstance(v, dict) or v.get("verdict") not in _VALID_MUTANT_VERDICTS for v in results.values()):
             return None
+        if data.get("harness_fp") == harness_fp:
+            usable_results = results
+        else:
+            old_sh = data.get("script_hashes")
+            if not isinstance(old_sh, dict):
+                return None
+            # 全局锚点（symptom_witness / blind_pbt / mutant_prebuild）任一变动则整份断点失效
+            for role_key in ("__role__:symptom_witness", "__role__:blind_pbt", "__role__:mutant_prebuild"):
+                if old_sh.get(role_key, "") != cur_script_hashes.get(role_key, ""):
+                    return None
+            global_names = {
+                Path(sp).name for sp in (sym_sp, pbt_sp, pb_sp) if sp is not None and Path(sp).is_file()
+            }
+            old_v = {k: v for k, v in old_sh.items() if not k.startswith("__role__:") and k not in global_names}
+            cur_v = {vs.name: cur_script_hashes[vs.name] for vs in verify_scripts if vs.name in cur_script_hashes}
+            dirty_v = {k for k, v in old_v.items() if cur_v.get(k) != v} | {k for k in cur_v if k not in old_v}
+            usable_results = {
+                mk: entry
+                for mk, entry in results.items()
+                if entry.get("verdict") == "KILLED"
+                and str(entry.get("killer") or "") in cur_script_hashes
+                and str(entry.get("killer") or "") not in dirty_v
+            }
+            if not usable_results:
+                return None
         total = max(len(results), int(data.get("total_mutants") or 0))
-        completed = len(results)
-        killed = sum(1 for v in results.values() if isinstance(v, dict) and v.get("verdict") == "KILLED")
-        survived = sum(1 for v in results.values() if isinstance(v, dict) and v.get("verdict") == "SURVIVED")
+        completed = len(usable_results)
+        killed = sum(1 for v in usable_results.values() if isinstance(v, dict) and v.get("verdict") == "KILLED")
+        survived = sum(1 for v in usable_results.values() if isinstance(v, dict) and v.get("verdict") == "SURVIVED")
         return {
             "total_mutants": total,
             "completed": completed,
@@ -6481,6 +7697,27 @@ def cmd_synth(
                 return 1, lines, "\n".join(lines) + "\n"
             return 0, lines, "\n".join(lines) + "\n"
 
+    hygiene_bad = 0
+    for h_sp, h_is_v in [
+        *[(vs, True) for vs in verify_scripts],
+        *([(sym_script, False)] if sym_script is not None else []),
+        *([(pbt_script, False)] if pbt_script is not None else []),
+        *([(prebuild_script, False)] if prebuild_script is not None else []),
+    ]:
+        h_errs, _h_warns = _lint_harness_script_hygiene(h_sp, is_verify_script=h_is_v)
+        for he in h_errs:
+            hard_blocks.append({
+                "id": f"HB-HARNESS-{len(hard_blocks) + 1:03d}",
+                "code": "CALIBRATION_FAIL:HARNESS_HYGIENE",
+                "file": h_sp.name,
+                "message": he,
+            })
+            hygiene_bad += fail(lines, f"osmp:探针脚本失格 {he} (✗R46)", "osmp:探针脚本失格")
+    if hygiene_bad != 0:
+        _write_counterexamples(cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes, hard_blocks, counterexamples, calibration)
+        record_attempt(cdir, "synth", False, "; ".join(lines))
+        return 1, lines, "\n".join(lines) + "\n"
+
     # Step 3a: 未变异 tree-scratch 全套验证先验全绿，同时记录各脚本真实基线耗时供 Step 3d 成本排序与动态超时
     base_script_timings: dict[str, float] = {}
     for entry in verify_entries:
@@ -6516,17 +7753,27 @@ def cmd_synth(
                 if ctrl_verdict in _VALID_MUTANT_VERDICTS
                 else "CALIBRATION_FAIL:MUTATOR_FAKE"
             )
+            flaky_hint = ""
+            if re.search(
+                r"(?:ParseIntError|ConnectionRefused|ECONNREFUSED|exit=-15|SIGTERM|BrokenPipe|Address already in use|kind:\s*Empty)",
+                base_suite_reason or "",
+                re.IGNORECASE,
+            ):
+                flaky_hint = (
+                    " [FLAKY_TEST_HINT: 疑似并发测试竞态——请确保 PID/状态文件采用 tmp+os.replace 原子写，"
+                    "发 SIGTERM/请求前等待明确就绪屏障而非固定 sleep，并给异步/HTTP 辅助调用加内部硬超时]"
+                )
             hard_blocks.append({
                 "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
                 "code": ctrl_code,
                 "verdict": ctrl_verdict,
                 "file": "tree-scratch",
-                "message": f"未变异 tree-scratch 验证套件未通过 ({ctrl_verdict}): {base_suite_reason}",
+                "message": f"未变异 tree-scratch 验证套件未通过 ({ctrl_verdict}): {base_suite_reason}{flaky_hint}",
             })
             _write_counterexamples(cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes, hard_blocks, counterexamples, calibration)
             if fail(
                 lines,
-                f"osmp:变异探针失格 {ctrl_code} — 未变异 tree-scratch 验证套件失败 ({ctrl_verdict}): {base_suite_reason} (✗R46)",
+                f"osmp:变异探针失格 {ctrl_code} — 未变异 tree-scratch 验证套件失败 ({ctrl_verdict}): {base_suite_reason}{flaky_hint} (✗R46)",
                 "osmp:变异探针失格",
             ) != 0:
                 record_attempt(cdir, "synth", False, "; ".join(lines))
@@ -6862,21 +8109,74 @@ def cmd_synth(
     harness_fp = _compute_harness_fingerprint(
         verify_scripts, sym_script, pbt_script, mutator_script, prebuild_script=prebuild_script
     )
+    cur_script_hashes = _compute_harness_script_hashes(
+        verify_scripts, sym_script, pbt_script, mutator_script, prebuild_script=prebuild_script
+    )
     ctx_key = _compute_synth_ctx_key(
         cand_sha, base_commit, plan_sha, harness_fp, baseline_pbt_count, policy_fp=policy_fp
+    )
+    base_ctx_key = _compute_synth_base_ctx_key(
+        cand_sha, base_commit, plan_sha, baseline_pbt_count, policy_fp=policy_fp, script_hashes=cur_script_hashes
     )
     ckpt_path = _synth_checkpoint_path(eph_root)
 
     _cleanup_stale_worker_worktrees(repo, eph_root, dirs["cache"])
 
-    prev_ckpt = _load_synth_checkpoint(ckpt_path, ctx_key)
+    prev_ckpt, ckpt_mode = _load_synth_checkpoint_granular(ckpt_path, ctx_key, base_ctx_key)
     prev_telemetry = prev_ckpt.get("telemetry") if isinstance(prev_ckpt, dict) else None
     valid_mut_key_set = set(mut_keys)
     ckpt_results: dict[str, dict] = {}
+    partial_invalidated = 0
+    partial_changed_scripts: list[str] = []
     if isinstance(prev_ckpt, dict) and isinstance(prev_ckpt.get("results"), dict):
-        for mk, entry in prev_ckpt["results"].items():
-            if mk in valid_mut_key_set and isinstance(entry, dict) and entry.get("verdict") in _VALID_MUTANT_VERDICTS:
-                ckpt_results[mk] = dict(entry)
+        if ckpt_mode == "exact":
+            for mk, entry in prev_ckpt["results"].items():
+                if mk in valid_mut_key_set and isinstance(entry, dict) and entry.get("verdict") in _VALID_MUTANT_VERDICTS:
+                    ckpt_results[mk] = dict(entry)
+        elif ckpt_mode == "partial":
+            old_sh = prev_ckpt.get("script_hashes") or {}
+            global_names = {
+                Path(sp).name for sp in (sym_script, pbt_script, prebuild_script) if sp is not None and Path(sp).is_file()
+            }
+            old_v_hashes = {
+                k: v for k, v in old_sh.items() if not k.startswith("__role__:") and k not in global_names
+            }
+            cur_v_hashes = {vs.name: cur_script_hashes[vs.name] for vs in verify_scripts if vs.name in cur_script_hashes}
+            dirty_verify = (
+                {k for k, v in old_v_hashes.items() if cur_v_hashes.get(k) != v}
+                | {k for k in cur_v_hashes if k not in old_v_hashes}
+            )
+            partial_changed_scripts = sorted(dirty_verify)
+            prev_res_map = prev_ckpt["results"]
+            for idx, mk in enumerate(mut_keys):
+                entry = prev_res_map.get(mk)
+                if not isinstance(entry, dict) or entry.get("verdict") not in _VALID_MUTANT_VERDICTS:
+                    continue
+                v = str(entry["verdict"])
+                if v == "KILLED":
+                    killer_name = str(entry.get("killer") or "")
+                    if (
+                        killer_name
+                        and killer_name in cur_script_hashes
+                        and killer_name not in dirty_verify
+                        and (control_passed_verifiers is None or killer_name in control_passed_verifiers)
+                    ):
+                        ckpt_results[mk] = dict(entry)
+                    else:
+                        partial_invalidated += 1
+                elif v == "SURVIVED":
+                    mf = sorted_mutants[idx]["file"]
+                    mf_norm = _norm_rel(mf)
+                    m_s, u_s = _order_verify_scripts_for_mutant(
+                        verify_entries, mf, impacted_files=reverse_impact_map.get(mf_norm, {mf_norm})
+                    )
+                    applicable_v = {s.name for s in m_s} | {s.name for s in u_s}
+                    if dirty_verify.isdisjoint(applicable_v):
+                        ckpt_results[mk] = dict(entry)
+                    else:
+                        partial_invalidated += 1
+                else:
+                    partial_invalidated += 1
 
     results_by_idx: dict[int, str] = {}
     for idx, mk in enumerate(mut_keys):
@@ -6885,7 +8185,14 @@ def cmd_synth(
     reused_count = len(results_by_idx)
     pending_indices = [idx for idx in range(len(sorted_mutants)) if idx not in results_by_idx]
 
-    if reused_count > 0:
+    if ckpt_mode == "partial" and (reused_count > 0 or partial_invalidated > 0):
+        print(
+            f"SYNTH_PROGRESS phase=resume_partial reused={reused_count}/{len(sorted_mutants)} "
+            f"invalidated={partial_invalidated} remaining={len(pending_indices)} "
+            f"changed_scripts={','.join(partial_changed_scripts) or 'diff_mutator'}",
+            flush=True,
+        )
+    elif reused_count > 0:
         print(
             f"SYNTH_PROGRESS phase=resume cached={reused_count}/{len(sorted_mutants)} remaining={len(pending_indices)}",
             flush=True,
@@ -6955,10 +8262,12 @@ def cmd_synth(
             "taxonomy_version": SYNTH_VERDICT_TAXONOMY_VERSION,
             "policy_fp": policy_fp,
             "ctx_key": ctx_key,
+            "base_ctx_key": base_ctx_key,
             "cand_sha": cand_sha,
             "plan_sha": plan_sha,
             "base_commit": base_commit,
             "harness_fp": harness_fp,
+            "script_hashes": cur_script_hashes,
             "updated_at": _utc_now(),
             "total_mutants": len(sorted_mutants),
             "base_suite_elapsed_sec": base_suite_elapsed_sec,
@@ -7235,6 +8544,13 @@ def cmd_synth(
         rem_n = len(sorted_mutants) - done_n
         killed_so_far = sum(1 for v in results_by_idx.values() if v == "KILLED")
         kill_pct = (100.0 * float(killed_so_far) / float(done_n)) if done_n > 0 else 0.0
+        v_counts, triage_lines = _format_anomaly_triage(ckpt_results)
+        pilot_hygiene_bad = (
+            is_pilot_run
+            and not interrupted_by_signal
+            and not paused_by_budget
+            and (v_counts.get("EMPTY_OUTPUT", 0) > 0 or v_counts.get("COMPILE_ERROR", 0) > 0)
+        )
         est_rem_sec = _estimate_remaining_synth_sec(
             rem_n,
             final_telemetry,
@@ -7253,6 +8569,10 @@ def cmd_synth(
             status_header = "SYNTH: INTERRUPTED_CHECKPOINT_SAVED"
             phase_done = "interrupted"
             ret_rc = 143
+        elif pilot_hygiene_bad:
+            status_header = "SYNTH: PILOT_HYGIENE_FAILED"
+            phase_done = "pilot_hygiene_failed"
+            ret_rc = 1
         elif is_pilot_run and not paused_by_budget:
             status_header = "SYNTH: PILOT_OK"
             phase_done = "pilot_done"
@@ -7266,6 +8586,11 @@ def cmd_synth(
             f"remaining={rem_n} est_remaining_sec={int(round(est_rem_sec))}",
             flush=True,
         )
+        verdict_line = (
+            f"PILOT_VERDICTS: KILLED={v_counts.get('KILLED', 0)} SURVIVED={v_counts.get('SURVIVED', 0)} "
+            f"TIMEOUT={v_counts.get('TIMEOUT', 0)} EMPTY_OUTPUT={v_counts.get('EMPTY_OUTPUT', 0)} "
+            f"COMPILE_ERROR={v_counts.get('COMPILE_ERROR', 0)} UNRELATED_ERROR={v_counts.get('UNRELATED_ERROR', 0)}"
+        )
         partial_lines = [
             status_header,
             f"CHANGE: {plan['change']}",
@@ -7274,6 +8599,8 @@ def cmd_synth(
             f"CHECKPOINT_COMPLETED: {done_n}/{len(sorted_mutants)}",
             f"REMAINING_MUTANTS: {rem_n}",
             f"PILOT_KILL_RATE: {killed_so_far}/{done_n} ({kill_pct:.1f}%)",
+            verdict_line,
+            *triage_lines,
             (
                 f"MEASURED_CORE_SEC_PER_MUTANT: mean={final_telemetry['mean_core_sec']:.2f} "
                 f"p50={final_telemetry['p50_core_sec']:.2f} p90={final_telemetry['p90_core_sec']:.2f}"
@@ -7284,10 +8611,17 @@ def cmd_synth(
             ),
             f"ESTIMATED_REMAINING_SEC: {int(round(est_rem_sec))}",
             f"EXEC_HINT: background=true, timeout_ms={rec_timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS={worker_desc}",
-            "EXEC_NOTE: completed mutants are persisted in reusable checkpoint; timeout_ms has no artificial cap (optional: pass --time-budget <sec> for bounded resumable slices)",
+            "EXEC_NOTE: completed mutants are persisted in reusable checkpoint (fixing single wo_*_verify or diff_mutator preserves unaffected KILLED checkpoints); timeout_ms has no artificial cap",
             f"NEXT: bash {shlex.quote(str(Path(_SCRIPTS_DIR) / 'validate.sh'))} osmp synth {shlex.quote(str(cdir))}",
         ]
-        if ret_rc == 0:
+        if pilot_hygiene_bad:
+            fail(
+                lines,
+                f"osmp:变异探针失格 试跑检出基础设施异常 (EMPTY_OUTPUT={v_counts.get('EMPTY_OUTPUT', 0)}, COMPILE_ERROR={v_counts.get('COMPILE_ERROR', 0)})，已早停且未消耗熔断计数，请按上方处方修复后重跑 (✗R46)",
+                "osmp:变异探针失格",
+            )
+            partial_lines.extend(lines)
+        elif ret_rc == 0:
             ok(
                 lines,
                 f"osmp:变异试跑与断点校准完成 completed={done_n}/{len(sorted_mutants)} remaining={rem_n} est_remaining_sec={int(round(est_rem_sec))}",
@@ -7634,6 +8968,283 @@ def cmd_synth(
         *lines,
     ]) + "\n"
     return 0, lines, summary
+
+
+def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
+    """零熔断轻量预检：不计 MAX_RETRY、不覆写 synth_checkpoint，一次核查探针卫生/R47隔离/diff_mutator覆盖与跨语言语法。"""
+    import logical_view  # lazy import to avoid circular dependency
+
+    cdir = Path(change_dir).resolve()
+    repo = _infer_repo_root(cdir, repo_root)
+    rel_cdir = _rel_change(cdir, repo)
+    lines: list[str] = []
+    warnings: list[str] = []
+
+    try:
+        plan = plan_ir.load_plan(str(cdir))
+    except Exception as exc:
+        lines.append(f"FAIL osmp:计划加载失败 {exc}")
+        return 1, lines, "CHECK_HARNESS: FAILED\n" + "\n".join(lines) + "\n"
+
+    lock_info = logical_view.lock_status_of(cdir, plan=plan)
+    lock_file = cdir / ".osmp" / "plan.lock.json"
+    if lock_info["status"] != "SIGNED" or not lock_file.is_file():
+        lines.append(f"FAIL osmp:变更未处于有效签字态 ({lock_info['status']})")
+        return 1, lines, "CHECK_HARNESS: FAILED\n" + "\n".join(lines) + "\n"
+
+    lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    base_commit = str(lock.get("base_commit") or "").strip()
+    eph_root = ephemeral_root_of(repo, plan["change"])
+    dirs = ensure_ephemeral_dirs(eph_root)
+    harness_dir = dirs["harness"]
+
+    bad = 0
+    checked_scripts = 0
+
+    named_roles = (
+        ("probe_slice", False),
+        ("probe_trace", False),
+        ("symptom_witness", False),
+        ("blind_pbt", False),
+        ("diff_mutator", False),
+        ("mutant_prebuild", False),
+    )
+    seen_paths: set[Path] = set()
+    pbt_script = None
+    mutator_script = None
+    for role, is_v in named_roles:
+        sp = _find_harness_script(harness_dir, role)
+        if sp is None:
+            continue
+        seen_paths.add(sp.resolve())
+        checked_scripts += 1
+        if role == "blind_pbt":
+            pbt_script = sp
+        elif role == "diff_mutator":
+            mutator_script = sp
+        is_fake, fake_reason = _is_fake_noop_script(sp)
+        if is_fake:
+            bad += fail(lines, f"osmp:探针脚本失格 {sp.name} 为假脚本: {fake_reason} (✗R46)", "osmp:探针脚本失格")
+        h_errs, h_warns = _lint_harness_script_hygiene(sp, is_verify_script=is_v)
+        for he in h_errs:
+            bad += fail(lines, f"osmp:探针脚本失格 {he} (✗R46)", "osmp:探针脚本失格")
+        warnings.extend(h_warns)
+
+    for vp in sorted(harness_dir.glob("wo_*_verify*")):
+        if not vp.is_file() or vp.resolve() in seen_paths:
+            continue
+        seen_paths.add(vp.resolve())
+        checked_scripts += 1
+        is_fake, fake_reason = _is_fake_noop_script(vp)
+        if is_fake:
+            bad += fail(lines, f"osmp:探针脚本失格 {vp.name} 为假脚本: {fake_reason} (✗R46)", "osmp:探针脚本失格")
+        h_errs, h_warns = _lint_harness_script_hygiene(vp, is_verify_script=True)
+        for he in h_errs:
+            bad += fail(lines, f"osmp:探针脚本失格 {he} (✗R46)", "osmp:探针脚本失格")
+        warnings.extend(h_warns)
+
+    if pbt_script is not None and pbt_script.is_file():
+        pbt_raw = pbt_script.read_bytes()
+        if b"\x00" not in pbt_raw[:8192]:
+            pbt_text = pbt_raw.decode("utf-8", errors="replace")
+            forbidden_tokens = [str(repo.resolve()), ".osmp", "OSMP_REPO"]
+            if str(repo) not in forbidden_tokens and len(str(repo)) > 3:
+                forbidden_tokens.append(str(repo))
+            top_proc = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True,
+            )
+            if top_proc.returncode == 0 and top_proc.stdout.strip():
+                top_path = Path(top_proc.stdout.strip())
+                for cand_top in (str(top_path.resolve()), str(top_path)):
+                    if cand_top not in forbidden_tokens and len(cand_top) > 3:
+                        forbidden_tokens.append(cand_top)
+            leaked = [tok for tok in forbidden_tokens if tok in pbt_text]
+            code_only_pbt = "\n".join(ln for ln in pbt_text.splitlines() if not ln.lstrip().startswith("#"))
+            for rel_tok in ("../", "..\\", ".parents", "os.pardir"):
+                if rel_tok in code_only_pbt and rel_tok not in leaked:
+                    leaked.append(rel_tok)
+            if (
+                ".." not in leaked
+                and re.search(
+                    r"""(?:['"/\\])\.\.(?:['"/\\]|$)|(?:^|[;&|]|\bcd\s+)\.\.(?:$|[\s;&|])""",
+                    code_only_pbt,
+                    re.MULTILINE,
+                )
+            ):
+                leaked.append("..")
+            if leaked:
+                bad += fail(
+                    lines,
+                    f"osmp:盲对抗视野泄露 harness/blind_pbt 源码包含禁止路径或相对越界 ({', '.join(leaked)}) (✗R47)",
+                    "osmp:盲对抗视野泄露",
+                )
+
+    mutants_checked = 0
+    syntax_err_count = 0
+    reformat_exempt_count = 0
+    mutatable_hunk_count = 0
+    uncovered_hunk_count = 0
+    uncovered_branch_count = 0
+
+    if mutator_script is not None and base_commit and dirs["tree_base"].is_dir():
+        tree_base_proj = _worktree_project_root(dirs["tree_base"], repo)
+        diff_hunks, _new_files = _parse_unified0_diff(repo, base_commit, rel_cdir=rel_cdir)
+        mutatable_hunks: list[dict] = []
+        inline_spans_by_file: dict[str, list[tuple[int, int]]] = {}
+        for rel_file in sorted(diff_hunks.keys()):
+            if not _is_code_file(rel_file) or _is_test_file(rel_file):
+                continue
+            fpath_cand = repo / rel_file
+            if fpath_cand.is_file():
+                ispans = _detect_inline_test_spans(fpath_cand.read_text(encoding="utf-8", errors="replace"), rel_file)
+                if ispans:
+                    inline_spans_by_file[rel_file] = ispans
+            for h in diff_hunks[rel_file]:
+                if not h.get("substantive"):
+                    continue
+                if h.get("reformat_only"):
+                    reformat_exempt_count += 1
+                if h.get("mutatable", True):
+                    mutatable_hunks.append(h)
+        mutatable_hunk_count = len(mutatable_hunks)
+        req_branches = _extract_production_diff_branches(
+            repo, mutatable_hunks, inline_test_spans_by_file=inline_spans_by_file
+        )
+
+        chk_scratch = dirs["cache"] / f"check-scratch-{os.getpid()}"
+        chk_mutants = dirs["cache"] / f"check-mutants-{os.getpid()}"
+        try:
+            if chk_mutants.exists():
+                shutil.rmtree(chk_mutants, ignore_errors=True)
+            chk_mutants.mkdir(parents=True, exist_ok=True)
+            s_ok, s_err, _ = _sync_cand_to_scratch(repo, chk_scratch, base_commit, rel_cdir)
+            if not s_ok:
+                bad += fail(lines, f"osmp:变异探针失格 无法同步预检工作树: {s_err} (✗R46)", "osmp:变异探针失格")
+            else:
+                chk_scratch_proj = _worktree_project_root(chk_scratch, repo)
+                m_rc, m_out, m_err = run_harness_script(
+                    mutator_script,
+                    ["--base", str(tree_base_proj), "--cand", str(chk_scratch_proj), "--out", str(chk_mutants)],
+                    cwd=chk_scratch_proj,
+                    eph_root=eph_root,
+                )
+                if m_rc != 0:
+                    bad += fail(
+                        lines,
+                        f"osmp:变异探针失格 diff_mutator 预检执行失败 (exit={m_rc}): {(m_err or m_out).strip()[:280]} (✗R46)",
+                        "osmp:变异探针失格",
+                    )
+                else:
+                    mfile_json = chk_mutants / "manifest.json"
+                    raw_mutants = None
+                    if not mfile_json.is_file():
+                        bad += fail(lines, "osmp:变异探针失格 diff_mutator 缺失 manifest.json (✗R46)", "osmp:变异探针失格")
+                    else:
+                        try:
+                            loaded_m = json.loads(mfile_json.read_text(encoding="utf-8"))
+                            if isinstance(loaded_m, dict) and isinstance(loaded_m.get("mutants"), list):
+                                raw_mutants = loaded_m["mutants"]
+                            elif isinstance(loaded_m, list):
+                                raw_mutants = loaded_m
+                            else:
+                                raise ValueError("manifest 须为数组或含 mutants 数组的对象")
+                        except (OSError, ValueError) as exc:
+                            bad += fail(lines, f"osmp:变异探针失格 manifest.json 非法: {exc} (✗R46)", "osmp:变异探针失格")
+
+                    if raw_mutants is not None:
+                        orig_cache: dict[str, tuple[bytes, str]] = {}
+                        covered_hunks: set[int] = set()
+                        valid_touched_by_file: dict[str, set[int]] = {}
+                        for idx_m, m in enumerate(raw_mutants):
+                            if not isinstance(m, dict):
+                                bad += fail(lines, f"osmp:变异探针失格 manifest[{idx_m}] 非对象 (✗R46)", "osmp:变异探针失格")
+                                continue
+                            mid = str(m.get("id") or f"M{idx_m + 1:03d}")
+                            mf = _norm_rel(str(m.get("file") or ""))
+                            pname = str(m.get("patch") or "").strip()
+                            ppath = (chk_mutants / pname).resolve() if pname else None
+                            if not mf or ppath is None or not ppath.is_file():
+                                bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 缺少文件或补丁 ({pname}) (✗R46)", "osmp:变异探针失格")
+                                continue
+                            ptxt = ppath.read_text(encoding="utf-8", errors="replace")
+                            touched_map, _is_z = _parse_patch_touched_lines(ptxt)
+                            t_lines = sorted(touched_map.get(mf) or ())
+                            if not t_lines:
+                                bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 补丁未修改 {mf} (✗R46)", "osmp:变异探针失格")
+                                continue
+                            if _is_test_file(mf) or (mf in inline_spans_by_file and _all_lines_in_spans(t_lines, inline_spans_by_file[mf])):
+                                continue
+                            if mf not in orig_cache:
+                                tfp = chk_scratch_proj / mf
+                                ob = tfp.read_bytes() if tfp.is_file() else b""
+                                orig_cache[mf] = (ob, _normalized_code_sha256(ob, mf))
+                            ob, bnorm = orig_cache[mf]
+                            after_b, _ = _apply_unified_patch_in_memory(ob, ptxt)
+                            if after_b is None:
+                                bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 补丁上下文失配 ({mf}:{t_lines[0]}) (✗R46)", "osmp:变异探针失格")
+                                continue
+                            mutants_checked += 1
+                            if _normalized_code_sha256(after_b, mf) == bnorm:
+                                bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 为纯注释/空白假变异 ({mf}:{t_lines[0]}) (✗R46)", "osmp:变异探针失格")
+                                continue
+                            syn_ok, syn_err = _check_mutated_bytes_syntax(after_b, mf)
+                            if not syn_ok:
+                                syntax_err_count += 1
+                                bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 语法预检失败: {syn_err} (✗R46)", "osmp:变异探针失格")
+                                continue
+                            valid_touched_by_file.setdefault(mf, set()).update(t_lines)
+                            for hi, sh in enumerate(mutatable_hunks):
+                                if sh["file"] == mf and any(sh["cand_start"] <= ln <= sh["cand_end"] for ln in t_lines):
+                                    covered_hunks.add(hi)
+
+                        for hi, sh in enumerate(mutatable_hunks):
+                            if hi not in covered_hunks:
+                                uncovered_hunk_count += 1
+                                snippet = " | ".join(ln.strip() for ln in (sh.get("added_lines") or [])[:2] if ln.strip())[:100]
+                                bad += fail(
+                                    lines,
+                                    f"osmp:变异探针失格 Diff Hunk {sh['file']}:{sh['cand_start']}-{sh['cand_end']} 未被有效变异体覆盖 (snippet={snippet!r}) (✗R46)",
+                                    "osmp:变异探针失格",
+                                )
+                        for br in req_branches:
+                            tl = valid_touched_by_file.get(br["file"]) or set()
+                            if not any(br["start_line"] <= ln <= br["end_line"] for ln in tl):
+                                uncovered_branch_count += 1
+                                bad += fail(
+                                    lines,
+                                    f"osmp:变异探针失格 生产分支 {br['id']} 未被语法有效的变异体覆盖 (✗R46)",
+                                    "osmp:变异探针失格",
+                                )
+        finally:
+            if chk_scratch.exists():
+                try:
+                    _remove_worktree(repo, chk_scratch)
+                except Exception:
+                    pass
+                shutil.rmtree(chk_scratch, ignore_errors=True)
+            if chk_mutants.exists():
+                shutil.rmtree(chk_mutants, ignore_errors=True)
+
+    header = "CHECK_HARNESS: OK" if bad == 0 else "CHECK_HARNESS: FAILED"
+    summary_lines = [
+        header,
+        f"CHANGE: {plan['change']}",
+        f"SCRIPTS_CHECKED: {checked_scripts}",
+        f"MUTATABLE_HUNKS: {mutatable_hunk_count} (reformat_only_exempted={reformat_exempt_count})",
+        f"MUTANTS_PRECHECKED: {mutants_checked} (syntax_errors={syntax_err_count}, uncovered_hunks={uncovered_hunk_count}, uncovered_branches={uncovered_branch_count})",
+        f"WARNINGS: {len(warnings)}",
+        *[f"WARN: {w}" for w in warnings],
+        "FUSE_IMPACT: NONE (zero-fuse preflight)",
+    ]
+    if bad == 0:
+        ok(
+            lines,
+            f"osmp:探针与变异器预检全绿 scripts={checked_scripts} mutants={mutants_checked} reformat_exempt={reformat_exempt_count}",
+            "osmp:探针预检通过",
+        )
+    summary_lines.extend(lines)
+    return (0 if bad == 0 else 1), lines, "\n".join(summary_lines) + "\n"
 
 
 # ---------------------------------------------------------------------------

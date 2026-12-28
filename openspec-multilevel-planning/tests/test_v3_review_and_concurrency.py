@@ -1,5 +1,7 @@
 """v3 规则覆盖负例（15 条降级击杀）、Modern H5 零截断多模态审阅与单波并发合单测试。"""
+import contextlib
 import html as html_lib
+import io
 import json
 import os
 import re
@@ -17,6 +19,7 @@ if str(SCRIPTS) not in sys.path:
 
 import ephemeral_engine  # noqa: E402
 import logical_view  # noqa: E402
+import osmp  # noqa: E402
 import plan_ir  # noqa: E402
 
 
@@ -1806,6 +1809,594 @@ muts = [
                 self.assertFalse(
                     core_invocations_log.exists(),
                     "叶子包 crates/cli/src/main.rs 的变异绝不应调用上游 crates/core 的验证脚本",
+                )
+            finally:
+                if old_eph is None:
+                    os.environ.pop("OSMP_EPHEMERAL_ROOT", None)
+                else:
+                    os.environ["OSMP_EPHEMERAL_ROOT"] = old_eph
+
+
+class TestV3AntiReworkHardening(unittest.TestCase):
+    """覆盖五层防非逻辑返工加固：探针防呆/按脚本断点复用/pilot早停/osmp reopen+mtime护栏/Token纯格式化豁免/跨语言语法预检/check-harness/冷编译温测。"""
+
+    def test_harness_shell_hygiene_linter_and_static_grep_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_sh = _write_exec(
+                root / "wo_bad_verify.sh",
+                """#!/usr/bin/env bash
+set -euo pipefail
+REPO="$(cd "$(dirname "$0")" && pwd)"
+output="$(cargo test --lib pool 2>&1)"
+printf '%s\\n' "$output"
+""",
+            )
+            errs, warns = ephemeral_engine._lint_harness_script_hygiene(bad_sh, is_verify_script=True)
+            self.assertTrue(errs, "set -e 下未保护的 output=\"$(cargo test ...)\" 必须被静态拦截")
+            self.assertIn("EMPTY_OUTPUT", errs[0])
+
+            bad_multiline = _write_exec(
+                root / "wo_multi_verify.sh",
+                """#!/usr/bin/env bash
+set -e
+res="$(
+  pytest -q tests/test_core.py
+)"
+echo "$res"
+""",
+            )
+            errs_m, _ = ephemeral_engine._lint_harness_script_hygiene(bad_multiline, is_verify_script=True)
+            self.assertTrue(errs_m, "多行未保护的 $(pytest ...) 同样必须被拦截")
+
+            good_guarded = _write_exec(
+                root / "wo_good_verify.sh",
+                """#!/usr/bin/env bash
+set -euo pipefail
+REPO="$(cd "$(dirname "$0")" && pwd)"
+REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$REPO")"
+rc=0
+output="$(cargo test --lib pool 2>&1)" || rc=$?
+printf '%s\\n' "$output"
+exit "$rc"
+""",
+            )
+            errs_g, warns_g = ephemeral_engine._lint_harness_script_hygiene(good_guarded, is_verify_script=True)
+            self.assertEqual(errs_g, [], f"带 || rc=$? 保护与良性路径捕获不得误报: {errs_g}")
+            self.assertEqual(warns_g, [])
+
+            good_set_plus_e = _write_exec(
+                root / "wo_pluse_verify.sh",
+                """#!/usr/bin/env bash
+set -euo pipefail
+set +e
+output="$(go test ./... 2>&1)"
+rc=$?
+set -e
+printf '%s\\n' "$output"
+exit "$rc"
+""",
+            )
+            errs_pe, _ = ephemeral_engine._lint_harness_script_hygiene(good_set_plus_e, is_verify_script=True)
+            self.assertEqual(errs_pe, [], f"set +e 保护段不得误报: {errs_pe}")
+
+            brittle_grep = _write_exec(
+                root / "wo_grep_only_verify.sh",
+                """#!/usr/bin/env bash
+set -euo pipefail
+grep -q "write_bytes_atomic_0600" "$2/src/vault.rs"
+echo "ok"
+""",
+            )
+            errs_br, warns_br = ephemeral_engine._lint_harness_script_hygiene(brittle_grep, is_verify_script=True)
+            self.assertEqual(errs_br, [])
+            self.assertTrue(warns_br, "仅静态 grep 源码而不执行代码的验证脚本应给出脆锚非阻断提示")
+
+    def test_token_reformat_only_hunk_exemption_and_brace_syntax_precheck(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "src").mkdir(parents=True)
+            env = _init_git_repo(repo)
+            rs_path = repo / "src/client.rs"
+            rs_path.write_text(
+                """pub fn fetch(client: &Client, url: &str, fast: bool) -> i32 {
+    let a = client.request(url, Duration::from_secs(15));
+    let b = client.request(url, Duration::from_secs(10));
+    if fast { a } else { b }
+}
+""",
+                encoding="utf-8",
+            )
+            _commit_all(repo, env, "base")
+            base_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, env=env, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            # 第 1 处仅 rustfmt 折行 + 尾逗号（纯格式化，无语义变更）；第 2 处真实修改超时数字 10 -> 20
+            rs_path.write_text(
+                """pub fn fetch(client: &Client, url: &str, fast: bool) -> i32 {
+    let a = client
+        .request(
+            url,
+            Duration::from_secs(15),
+        );
+    let b = client
+        .request(
+            url,
+            Duration::from_secs(20),
+        );
+    if fast { a } else { b }
+}
+""",
+                encoding="utf-8",
+            )
+            hunks, _ = ephemeral_engine._parse_unified0_diff(repo, base_sha)
+            rs_hunks = hunks["src/client.rs"]
+            reformat_hunks = [h for h in rs_hunks if any("from_secs(15)" in ln for ln in h["added_lines"])]
+            real_hunks = [h for h in rs_hunks if any("from_secs(20)" in ln for ln in h["added_lines"])]
+            self.assertTrue(reformat_hunks)
+            self.assertTrue(real_hunks)
+            # 当单条语句被折行且同时与真实编辑分属不同 hunk 时，纯折行 hunk 豁免，真实修改 10->20 必保 mutatable=True
+            self.assertTrue(any(h["mutatable"] for h in real_hunks), f"真实修改 10->20 绝不得豁免: {rs_hunks}")
+
+            # 独立验证纯折行（仅改动 a 语句格式，未改 b）时全部 hunk 均标 reformat_only=True 且 mutatable=False
+            rs_path.write_text(
+                """pub fn fetch(client: &Client, url: &str, fast: bool) -> i32 {
+    let a = client
+        .request(
+            url,
+            Duration::from_secs(15),
+        );
+    let b = client.request(url, Duration::from_secs(10));
+    if fast { a } else { b }
+}
+""",
+                encoding="utf-8",
+            )
+            pure_hunks, _ = ephemeral_engine._parse_unified0_diff(repo, base_sha)
+            self.assertTrue(pure_hunks["src/client.rs"])
+            self.assertTrue(
+                all(h.get("reformat_only") and not h.get("mutatable") for h in pure_hunks["src/client.rs"]),
+                f"纯 rustfmt 折行与尾逗号 hunk 应全部标为 reformat_only 豁免: {pure_hunks['src/client.rs']}",
+            )
+
+        # 跨语言花括号系语法结构预检：Rust if/while let 混用 ||、未配平括号与合法闭包/生命周期免误报
+        bad_rust_if_let = (
+            b"fn f(xs: &[i32], opt: Option<i32>) -> bool {\n"
+            b"    if xs.iter().any(|x| { *x > 0 }) && let Some(v) = opt || v > 1 {\n"
+            b"        return true;\n"
+            b"    }\n"
+            b"    false\n"
+            b"}\n"
+        )
+        ok_bad, err_bad = ephemeral_engine._check_mutated_bytes_syntax(bad_rust_if_let, "src/engine.rs")
+        self.assertFalse(ok_bad, "Rust if ... && let ... || 非法条件头必须在预检阶段拦下")
+        self.assertIn("COMPILE_ERROR", err_bad)
+
+        good_rust = (
+            b"fn g<'a>(s: &'a str, xs: &[i32], opt: Option<i32>) -> bool {\n"
+            b"    let raw = r#\"if let Some(x) = y || z {\"#;\n"
+            b"    if xs.iter().any(|x| *x > 0 || *x < -5) && let Some(v) = opt && v > 0 {\n"
+            b"        return s.len() > raw.len();\n"
+            b"    }\n"
+            b"    false\n"
+            b"}\n"
+        )
+        ok_good, err_good = ephemeral_engine._check_mutated_bytes_syntax(good_rust, "src/engine.rs")
+        self.assertTrue(ok_good, f"合法 Rust 生命周期、原始字符串与闭包内 || 不得误报: {err_good}")
+
+        bad_ts = b"export function run(x: number): number {\n  if (x > 0 {\n    return x;\n  }\n}\n"
+        ok_ts, err_ts = ephemeral_engine._check_mutated_bytes_syntax(bad_ts, "src/app.ts")
+        self.assertFalse(ok_ts, "TypeScript 未配平括号必须被结构语法预检拦截")
+        self.assertIn("COMPILE_ERROR", err_ts)
+
+    def _make_two_wo_plan(self, change: str, dom1: tuple, dom2: tuple, dep_second_on_first: bool = False) -> dict:
+        d1_id, d1_file, d1_sym, d1_wo = dom1
+        d2_id, d2_file, d2_sym, d2_wo = dom2
+        l1 = f"{d1_id}#01.1"
+        l2 = f"{d2_id}#02.1"
+        plan = make_valid_v3_plan(change)
+        plan.setdefault("f_gates", {})["allowed_roots"] = ["src"]
+        plan["domains"] = [
+            {
+                "id": d1_id,
+                "milestone": d1_id,
+                "responsibility": f"模块 {d1_id}",
+                "depends_on": [],
+                "interface": f"{d1_file}#{d1_sym}",
+                "forbidden": "禁止越界写面",
+                "capability": d1_id,
+                "design_notes": f"单叶维护 {d1_file}",
+                "leaves": [{
+                    "id": "01.1",
+                    "goal": f"更新 {d1_file} 中 {d1_sym}",
+                    "symptom_ids": ["S1"],
+                    "depends_on": [],
+                    "touches": [d1_file],
+                    "weight": 1.0,
+                    "verify": f"python3 harness/wo_{d1_wo}_verify.py test_1_pos test_1_neg",
+                    "anchors": {"pos": ["test_1_pos"], "neg": ["test_1_neg"], "consumer": f"{d2_file}#{d2_sym}"},
+                }],
+            },
+            {
+                "id": d2_id,
+                "milestone": d2_id,
+                "responsibility": f"模块 {d2_id}",
+                "depends_on": [],
+                "interface": f"{d2_file}#{d2_sym}",
+                "forbidden": "禁止越界写面",
+                "capability": d2_id,
+                "design_notes": f"单叶维护 {d2_file}",
+                "leaves": [{
+                    "id": "02.1",
+                    "goal": f"更新 {d2_file} 中 {d2_sym}",
+                    "symptom_ids": ["S1"],
+                    "depends_on": [l1] if dep_second_on_first else [],
+                    "touches": [d2_file],
+                    "weight": 1.0,
+                    "verify": f"python3 harness/wo_{d2_wo}_verify.py test_2_pos test_2_neg",
+                    "anchors": {"pos": ["test_2_pos"], "neg": ["test_2_neg"], "consumer": f"{d2_file}#{d2_sym}"},
+                }],
+            },
+        ]
+        plan["adrs"][0]["leaves"] = [l1, l2]
+        plan["contracts"] = [
+            {
+                "id": "C1", "kind": "MUST", "capability": d1_id, "domain": d1_id,
+                "title": "模块1行为稳定", "when": f"调用 {d1_sym}", "then": "返回期望结果",
+                "witness": "test", "leaf": l1, "test": "test_1_pos",
+                "command": f"python3 harness/wo_{d1_wo}_verify.py test_1_pos",
+                "red_log": "-", "mutation": "-", "require": "-", "forbid": "-",
+            },
+            {
+                "id": "C2", "kind": "MUST", "capability": d2_id, "domain": d2_id,
+                "title": "模块2行为稳定", "when": f"调用 {d2_sym}", "then": "返回期望结果",
+                "witness": "test", "leaf": l2, "test": "test_2_pos",
+                "command": f"python3 harness/wo_{d2_wo}_verify.py test_2_pos",
+                "red_log": "-", "mutation": "-", "require": "-", "forbid": "-",
+            },
+        ]
+        plan["architecture"] = {
+            "strict_edges": False,
+            "modules": [
+                {
+                    "id": "m1", "path_prefix": d1_file, "role": "模块1", "op": "modify", "leaves": [l1],
+                    "ports": [{"name": d1_sym, "signature": f"{d1_sym}()", "symbols": [d1_sym], "op": "modify", "breaking": False, "leaves": [l1]}],
+                },
+                {
+                    "id": "m2", "path_prefix": d2_file, "role": "模块2", "op": "modify", "leaves": [l2],
+                    "ports": [{"name": d2_sym, "signature": f"{d2_sym}()", "symbols": [d2_sym], "op": "modify", "breaking": False, "leaves": [l2]}],
+                },
+            ],
+            "edges": [{"from": "m2", "to": "m1", "contract": d1_sym, "op": "keep", "reason": "call", "leaves": []}] if dep_second_on_first else [],
+            "forbidden_edges": [],
+            "state_ownership": [
+                {
+                    "id": "s1", "kind": "authority", "carrier": f"{d1_file}#{d1_sym}", "owner_module": "m1",
+                    "derived_from": "-", "invalidated_by": "-", "rebuilt_by": "-", "op": "modify", "leaves": [l1],
+                }
+            ],
+        }
+        plan["core_logic"]["sequences"][0]["participants"] = ["Caller", "m2", "m1"]
+        plan["core_logic"]["sequences"][0]["shared_prefix"] = [{"from": "Caller", "to": "m2", "action": f"调用 {d2_sym}"}]
+        plan["core_logic"]["sequences"][0]["fork"]["branch_before"] = [{"from": "m2", "to": "m1", "action": "旧逻辑"}]
+        plan["core_logic"]["sequences"][0]["fork"]["branch_after"] = [{"from": "m2", "to": "m1", "action": "新逻辑"}]
+        plan["core_logic"]["sequences"][0]["shared_suffix"] = [{"from": "m2", "to": "Caller", "action": "返回结果"}]
+        plan["core_logic"]["sequences"][0]["leaves"] = [l1, l2]
+        plan["core_logic"]["state_machines"][0]["transitions"][0]["leaves"] = [l1, l2]
+        plan.pop("design_brief", None)
+        return plan
+
+    def test_e2e_reopen_cascade_mtime_guard_and_cold_compile_warm_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            eph_override = root / "eph"
+            (repo / "src").mkdir(parents=True)
+            env = _init_git_repo(repo)
+            (repo / "src/base.py").write_text("def base_val():\n    return 1\n", encoding="utf-8")
+            (repo / "src/leaf.py").write_text("from src.base import base_val\ndef leaf_val():\n    return base_val()\n", encoding="utf-8")
+            _commit_all(repo, env, "init")
+
+            cdir = repo / "openspec/changes/reopen-test"
+            cdir.mkdir(parents=True)
+            plan = self._make_two_wo_plan(
+                "reopen-test",
+                ("01-base", "src/base.py", "base_val", "WO-01-base_01_1"),
+                ("02-leaf", "src/leaf.py", "leaf_val", "WO-02-leaf_02_1"),
+                dep_second_on_first=True,
+            )
+            (cdir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            old_eph = os.environ.get("OSMP_EPHEMERAL_ROOT")
+            old_budget = os.environ.get("OSMP_WO_VERIFY_MAX_SEC")
+            old_warm = os.environ.get("OSMP_WO_VERIFY_WARM_RETRY")
+            try:
+                os.environ["OSMP_EPHEMERAL_ROOT"] = str(eph_override)
+                eph_root = ephemeral_engine.ephemeral_root_of(repo, "reopen-test")
+                harness = eph_root / "harness"
+                harness.mkdir(parents=True, exist_ok=True)
+                _write_exec(
+                    harness / "probe_slice.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"symbols": [{"id": "src/base.py:base_val", "file": "src/base.py", "start_line": 1, "end_line": 2, "exported": True}, {"id": "src/leaf.py:leaf_val", "file": "src/leaf.py", "start_line": 2, "end_line": 3, "exported": True}], "call_edges": [["src/leaf.py:leaf_val", "src/base.py:base_val"]], "state_rw": [], "entry_roots": ["src/leaf.py:leaf_val"]}))\n',
+                )
+                _write_exec(
+                    harness / "probe_trace.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"executed_cases": 1, "invariants": [{"id": "i1", "holds": True, "value": 1, "file": "src/base.py", "line": 1}]}))\n',
+                )
+                _write_exec(
+                    harness / "symptom_witness.py",
+                    '#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nrepo = Path(sys.argv[sys.argv.index("--repo") + 1])\nassert "return 2" in (repo / "src/base.py").read_text(encoding="utf-8")\nprint("SYM_OK")\n',
+                )
+                self.assertEqual(ephemeral_engine.cmd_probe(cdir, repo_root=repo)[0], 0)
+                norm = plan_ir.normalize_plan(plan)
+                self.assertEqual(
+                    ephemeral_engine.sign_v3(cdir, plan_ir.semantic_hash(norm), plan_ir.review_ack_digest(norm), repo_root=repo)[0],
+                    0,
+                )
+
+                # 1) done_v3 拒绝 set -e 裸捕获 Shell 探针
+                (repo / "src/base.py").write_text("def base_val():\n    return 2\n", encoding="utf-8")
+                bad_v = _write_exec(
+                    harness / "wo_WO-01-base_01_1_verify.sh",
+                    '#!/usr/bin/env bash\nset -euo pipefail\nout="$(python3 -m unittest discover)"\necho "$out"\n',
+                )
+                rc_bad_sh, bad_sh_lines, _ = ephemeral_engine.done_v3(cdir, "WO-01-base_01_1", repo_root=repo)
+                self.assertNotEqual(rc_bad_sh, 0)
+                self.assertIn("EMPTY_OUTPUT", "\n".join(bad_sh_lines))
+                bad_v.unlink()
+
+                # 2) 冷编译宽限二次温测：首次 1.5s 超 1.2s 预算，二次热态 0.01s 达标即放行并记热态耗时
+                cold_marker = root / "cold.ran"
+                _write_exec(
+                    harness / "wo_WO-01-base_01_1_verify.py",
+                    f"""#!/usr/bin/env python3
+import time
+from pathlib import Path
+mk = Path({str(cold_marker)!r})
+if not mk.exists():
+    mk.write_text("1", encoding="utf-8")
+    time.sleep(1.5)
+else:
+    time.sleep(0.01)
+print("BASE_WARM_OK")
+""",
+                )
+                os.environ["OSMP_WO_VERIFY_MAX_SEC"] = "1.2"
+                os.environ["OSMP_WO_VERIFY_WARM_RETRY"] = "1"
+                rc_warm, warm_lines, _ = ephemeral_engine.done_v3(cdir, "WO-01-base_01_1", repo_root=repo)
+                self.assertEqual(rc_warm, 0, "\n".join(warm_lines))
+                self.assertTrue(any("冷编译宽限重测通过" in ln for ln in warm_lines), warm_lines)
+                rec1 = json.loads((cdir / ".osmp/proven/WO-01-base_01_1.json").read_text(encoding="utf-8"))
+                self.assertLessEqual(rec1["verify_elapsed_sec"], 1.2)
+                os.environ.pop("OSMP_WO_VERIFY_MAX_SEC", None)
+                os.environ.pop("OSMP_WO_VERIFY_WARM_RETRY", None)
+
+                # 证明下游 WO-02
+                (repo / "src/leaf.py").write_text(
+                    "from src.base import base_val\ndef leaf_val():\n    return base_val() * 3\n", encoding="utf-8"
+                )
+                _write_exec(
+                    harness / "wo_WO-02-leaf_02_1_verify.py",
+                    """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+repo = Path(sys.argv[sys.argv.index("--repo") + 1])
+sys.path.insert(0, str(repo))
+import importlib
+import src.base as b
+import src.leaf as lf
+importlib.reload(b)
+importlib.reload(lf)
+assert lf.leaf_val() >= 6
+print("LEAF_OK")
+""",
+                )
+                self.assertEqual(ephemeral_engine.done_v3(cdir, "WO-02-leaf_02_1", repo_root=repo)[0], 0)
+
+                # 3) 事务化 osmp reopen --cascade：冻结下游 src/leaf.py 哈希，重修上游免误报 R17，篡改冻结文件仍硬拦 R17
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_re = osmp.main(["reopen", str(cdir), "--order", "WO-01-base_01_1", "--cascade", "--repo", str(repo)])
+                re_out = buf.getvalue()
+                self.assertEqual(rc_re, 0, re_out)
+                self.assertIn("REOPEN: OK", re_out)
+                self.assertIn("CASCADE_ORDERS: WO-02-leaf_02_1", re_out)
+                self.assertFalse((cdir / ".osmp/proven/WO-01-base_01_1.json").exists())
+                self.assertFalse((cdir / ".osmp/proven/WO-02-leaf_02_1.json").exists())
+                self.assertTrue((cdir / ".osmp/reopen_preserved_hashes.json").is_file())
+
+                # 上游直接修改并交单（此时 src/leaf.py 仍带着下游修改留在盘上，绝不触发 R17）
+                (repo / "src/base.py").write_text("def base_val():\n    return 2 + 0\n", encoding="utf-8")
+                rc_up, up_lines, _ = ephemeral_engine.done_v3(cdir, "WO-01-base_01_1", repo_root=repo)
+                self.assertEqual(rc_up, 0, f"reopen --cascade 后上游交单不得因冻结下游误报 R17: {up_lines}")
+
+                # 4) 模拟 cp -p 还原导致内容变化但 mtime 倒退，done_v3 mtime-guard 必须自动抬升 mtime 并清冻结表
+                leaf_fp = repo / "src/leaf.py"
+                old_mtime_ns = leaf_fp.stat().st_mtime_ns
+                leaf_fp.write_text(
+                    "from src.base import base_val\ndef leaf_val():\n    return base_val() * 4\n", encoding="utf-8"
+                )
+                stale_ns = old_mtime_ns - 10_000_000_000
+                os.utime(leaf_fp, ns=(stale_ns, stale_ns))
+                rc_dn, dn_lines, _ = ephemeral_engine.done_v3(cdir, "WO-02-leaf_02_1", repo_root=repo)
+                self.assertEqual(rc_dn, 0, "\n".join(dn_lines))
+                self.assertGreater(leaf_fp.stat().st_mtime_ns, old_mtime_ns, "mtime-guard 必须单调抬升倒退的 mtime")
+                self.assertTrue(any("mtime保护刷新" in ln for ln in dn_lines), dn_lines)
+                self.assertFalse(
+                    (cdir / ".osmp/reopen_preserved_hashes.json").exists(),
+                    "下游重新落账后应自动清理已解除冻结的哈希记录",
+                )
+            finally:
+                for k, v in (
+                    ("OSMP_EPHEMERAL_ROOT", old_eph),
+                    ("OSMP_WO_VERIFY_MAX_SEC", old_budget),
+                    ("OSMP_WO_VERIFY_WARM_RETRY", old_warm),
+                ):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_e2e_check_harness_zero_fuse_granular_checkpoint_and_pilot_hygiene(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            eph_override = root / "eph"
+            (repo / "src").mkdir(parents=True)
+            env = _init_git_repo(repo)
+            (repo / "src/a.py").write_text("def fa(x):\n    return x\n", encoding="utf-8")
+            (repo / "src/b.py").write_text("def fb(x):\n    return x\n", encoding="utf-8")
+            _commit_all(repo, env, "init")
+
+            cdir = repo / "openspec/changes/granular-ckpt"
+            cdir.mkdir(parents=True)
+            plan = self._make_two_wo_plan(
+                "granular-ckpt",
+                ("01-a", "src/a.py", "fa", "WO-01-a_01_1"),
+                ("02-b", "src/b.py", "fb", "WO-02-b_02_1"),
+                dep_second_on_first=False,
+            )
+            (cdir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            old_eph = os.environ.get("OSMP_EPHEMERAL_ROOT")
+            try:
+                os.environ["OSMP_EPHEMERAL_ROOT"] = str(eph_override)
+                eph_root = ephemeral_engine.ephemeral_root_of(repo, "granular-ckpt")
+                harness = eph_root / "harness"
+                harness.mkdir(parents=True, exist_ok=True)
+                _write_exec(
+                    harness / "probe_slice.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"symbols": [{"id": "src/a.py:fa", "file": "src/a.py", "start_line": 1, "end_line": 3, "exported": True}, {"id": "src/b.py:fb", "file": "src/b.py", "start_line": 1, "end_line": 3, "exported": True}], "call_edges": [], "state_rw": [], "entry_roots": ["src/a.py:fa", "src/b.py:fb"]}))\n',
+                )
+                _write_exec(
+                    harness / "probe_trace.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"executed_cases": 1, "invariants": [{"id": "i1", "holds": True, "value": 1, "file": "src/a.py", "line": 1}]}))\n',
+                )
+                _write_exec(
+                    harness / "symptom_witness.py",
+                    '#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nrepo = Path(sys.argv[sys.argv.index("--repo") + 1])\nassert "+ 10" in (repo / "src/a.py").read_text(encoding="utf-8")\nprint("SYM_OK")\n',
+                )
+                self.assertEqual(ephemeral_engine.cmd_probe(cdir, repo_root=repo)[0], 0)
+                norm = plan_ir.normalize_plan(plan)
+                self.assertEqual(
+                    ephemeral_engine.sign_v3(cdir, plan_ir.semantic_hash(norm), plan_ir.review_ack_digest(norm), repo_root=repo)[0],
+                    0,
+                )
+
+                (repo / "src/a.py").write_text("def fa(x):\n    y = x + 10\n    return y + 1\n", encoding="utf-8")
+                (repo / "src/b.py").write_text("def fb(x):\n    y = x + 20\n    return y + 2\n", encoding="utf-8")
+
+                _write_exec(
+                    harness / "wo_WO-01-a_01_1_verify.py",
+                    """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+repo = Path(sys.argv[sys.argv.index("--repo") + 1])
+ns = {}
+exec((repo / "src/a.py").read_text(encoding="utf-8"), ns)
+assert ns["fa"](1) == 12
+print("A_OK")
+""",
+                )
+                # 故意让 wo_b 在变异失败时无输出直接 exit(1)（模拟运行期产生 EMPTY_OUTPUT）
+                _write_exec(
+                    harness / "wo_WO-02-b_02_1_verify.py",
+                    """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+repo = Path(sys.argv[sys.argv.index("--repo") + 1])
+ns = {}
+exec((repo / "src/b.py").read_text(encoding="utf-8"), ns)
+if ns["fb"](1) != 23:
+    sys.exit(1)
+print("B_OK")
+""",
+                )
+                self.assertEqual(ephemeral_engine.done_v3(cdir, "WO-01-a_01_1", repo_root=repo)[0], 0)
+                self.assertEqual(ephemeral_engine.done_v3(cdir, "WO-02-b_02_1", repo_root=repo)[0], 0)
+
+                _write_exec(
+                    harness / "blind_pbt.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"executed_cases": 1, "findings": []}))\n',
+                )
+                # 1) osmp check-harness 零熔断预检先拦下含语法错误的 diff_mutator，且不累计熔断次数
+                _write_exec(
+                    harness / "diff_mutator.py",
+                    """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("--out") + 1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "m1.patch").write_text("--- a/src/a.py\\n+++ b/src/a.py\\n@@ -2,1 +2,1 @@\\n-    y = x + 10\\n+    y = (x + 10\\n", encoding="utf-8")
+(out / "manifest.json").write_text(json.dumps({"mutants": [{"id": "m1", "file": "src/a.py", "line": 2, "patch": "m1.patch"}]}), encoding="utf-8")
+""",
+                )
+                buf_bad = io.StringIO()
+                with contextlib.redirect_stdout(buf_bad):
+                    rc_chk_bad = osmp.main(["check-harness", str(cdir), "--repo", str(repo)])
+                self.assertEqual(rc_chk_bad, 1, buf_bad.getvalue())
+                self.assertIn("CHECK_HARNESS: FAILED", buf_bad.getvalue())
+                self.assertIn("COMPILE_ERROR", buf_bad.getvalue())
+                self.assertEqual(ephemeral_engine.consecutive_failures(cdir), (None, 0), "check-harness 严禁消耗熔断次数")
+
+                # 修复 diff_mutator 覆盖 a.py(2个) 与 b.py(2个)
+                _write_exec(
+                    harness / "diff_mutator.py",
+                    """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("--out") + 1])
+out.mkdir(parents=True, exist_ok=True)
+specs = [
+    ("ma1", "src/a.py", 2, "    y = x + 10", "    y = x + 11"),
+    ("ma2", "src/a.py", 3, "    return y + 1", "    return y + 9"),
+    ("mb1", "src/b.py", 2, "    y = x + 20", "    y = x + 21"),
+    ("mb2", "src/b.py", 3, "    return y + 2", "    return y + 9"),
+]
+muts = []
+for mid, rel, lno, old, new in specs:
+    (out / f"{mid}.patch").write_text(f"--- a/{rel}\\n+++ b/{rel}\\n@@ -{lno},1 +{lno},1 @@\\n-{old}\\n+{new}\\n", encoding="utf-8")
+    muts.append({"id": mid, "file": rel, "line": lno, "patch": f"{mid}.patch"})
+(out / "manifest.json").write_text(json.dumps({"mutants": muts}), encoding="utf-8")
+""",
+                )
+                buf_ok = io.StringIO()
+                with contextlib.redirect_stdout(buf_ok):
+                    rc_chk_ok = osmp.main(["check-harness", str(cdir), "--repo", str(repo)])
+                self.assertEqual(rc_chk_ok, 0, buf_ok.getvalue())
+                self.assertIn("CHECK_HARNESS: OK", buf_ok.getvalue())
+
+                # 2) --pilot 2 分层抽样（1个 a.py KILLED + 1个 b.py EMPTY_OUTPUT）：零熔断早停并保存断点
+                rc_p, _, out_p = ephemeral_engine.cmd_synth(cdir, repo_root=repo, pilot_count=2)
+                self.assertEqual(rc_p, 1, out_p)
+                self.assertIn("SYNTH: PILOT_HYGIENE_FAILED", out_p)
+                self.assertIn("EMPTY_OUTPUT=1", out_p)
+                self.assertIn("ANOMALY_TRIAGE:", out_p)
+                self.assertIn("HYGIENE_PRESCRIPTION[EMPTY_OUTPUT]:", out_p)
+                self.assertEqual(ephemeral_engine.consecutive_failures(cdir), (None, 0), "pilot 卫生早停不得消耗熔断次数")
+
+                # 3) 仅修复 wo_b_verify（不改 wo_a_verify 与 symptom_witness）：全量 synth 须无损复用 a.py 已击杀断点并重跑 b.py
+                _write_exec(
+                    harness / "wo_WO-02-b_02_1_verify.py",
+                    """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+repo = Path(sys.argv[sys.argv.index("--repo") + 1])
+ns = {}
+exec((repo / "src/b.py").read_text(encoding="utf-8"), ns)
+assert ns["fb"](1) == 23, "AssertionError: fb mismatch"
+print("B_OK")
+""",
+                )
+                rc_full, full_lines, full_out = ephemeral_engine.cmd_synth(cdir, repo_root=repo)
+                self.assertEqual(rc_full, 0, f"{full_lines}\n{full_out}")
+                ce = json.loads((cdir / ".osmp/counterexamples.json").read_text(encoding="utf-8"))
+                self.assertEqual(ce["calibration"]["mutants_killed"], 4)
+                self.assertEqual(
+                    ce["calibration"]["synth_checkpoint_reused"],
+                    1,
+                    "修复单个 wo_b_verify 时必须无损复用未变脚本 wo_a_verify 已击杀的 1 个断点，且重算 EMPTY_OUTPUT 样本",
                 )
             finally:
                 if old_eph is None:
