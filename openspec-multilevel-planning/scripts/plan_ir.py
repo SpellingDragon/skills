@@ -25,6 +25,229 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from verdict import fail, ok  # noqa: E402
+import discovery_engine  # noqa: E402
+
+MODEL_BINDING_SCHEMA_VERSION = 1
+NON_SEMANTIC_PRESENTATION_KEYS = (
+    "presentation",
+    "formatting",
+    "visual_preset",
+    "theme",
+    "style",
+    "layout",
+    "css_class",
+    "display_order",
+    "updated_at",
+    "recorded_at",
+    "render_options",
+)
+_NON_SEMANTIC_PRESENTATION_KEY_SET = frozenset(NON_SEMANTIC_PRESENTATION_KEYS)
+_MODEL_BINDING_BLOCKER_KEYS = (
+    "unresolved_conflicts",
+    "pending_research_merges",
+    "blocking_questions",
+    "stale_confirmations",
+)
+
+
+class PlanCompilationBlockedError(ValueError):
+    """协同状态或候选存在未解决阻断项时拒绝编译执行计划。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        blockers: list[dict] | None = None,
+        actions: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.blockers: list[dict] = copy.deepcopy(blockers) if blockers is not None else []
+        self.actions: dict = copy.deepcopy(actions) if isinstance(actions, dict) else {}
+
+
+def _strip_presentation_keys(value):
+    if isinstance(value, dict):
+        return {
+            str(k): _strip_presentation_keys(v)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            if str(k) not in _NON_SEMANTIC_PRESENTATION_KEY_SET
+        }
+    if isinstance(value, list):
+        return [_strip_presentation_keys(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def compute_delta_digest(delta: dict) -> str:
+    """对规范化且剥离纯排版/时间戳字段的模型增量计算确定性 SHA-256 hex。"""
+    if delta is None:
+        cleaned = {}
+    elif isinstance(delta, dict):
+        cleaned = _strip_presentation_keys(delta)
+    else:
+        raise ValueError("model_delta 必须为 dict")
+    encoded = json.dumps(cleaned, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _normalize_decision_entry(item: dict) -> dict:
+    cleaned = _strip_presentation_keys(item)
+    did = str(cleaned.get("id") or "").strip()
+    title = str(cleaned.get("title") or "").strip()
+    choice = cleaned.get("choice")
+    raw_deps = cleaned.get("dependency_versions")
+    if isinstance(raw_deps, dict):
+        dep_versions = {str(k): str(v) for k, v in sorted(raw_deps.items(), key=lambda kv: str(kv[0]))}
+    else:
+        dep_versions = {}
+    raw_sha = cleaned.get("content_sha256")
+    if isinstance(raw_sha, str) and raw_sha.strip():
+        content_sha = raw_sha.strip()
+    else:
+        content_sha = discovery_engine.compute_content_sha256(
+            {"id": did, "title": title, "choice": choice}
+        )
+    return {
+        "id": did,
+        "title": title,
+        "choice": choice,
+        "content_sha256": content_sha,
+        "dependency_versions": dep_versions,
+    }
+
+
+def normalize_model_binding(raw: dict) -> dict:
+    """规范化 model_binding，剥离纯排版/时间戳字段但保留显式声明的摘要与阻断状态。"""
+    if not isinstance(raw, dict):
+        raise ValueError("model_binding 必须为 dict")
+    cleaned = _strip_presentation_keys(raw)
+
+    raw_ver = cleaned.get("schema_version", MODEL_BINDING_SCHEMA_VERSION)
+    if isinstance(raw_ver, bool):
+        raise ValueError(f"model_binding.schema_version 非法: {raw_ver!r}")
+    if not isinstance(raw_ver, int):
+        try:
+            schema_version = int(raw_ver)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"model_binding.schema_version 非法: {raw_ver!r}") from exc
+    else:
+        schema_version = raw_ver
+
+    base_revision = str(cleaned.get("base_revision") or "").strip()
+    raw_selected = cleaned.get("selected_candidate")
+    selected_candidate = (
+        raw_selected.strip()
+        if isinstance(raw_selected, str) and raw_selected.strip()
+        else None
+    )
+    target_revision = str(cleaned.get("target_revision") or "").strip()
+
+    raw_delta = cleaned.get("model_delta")
+    if raw_delta is None:
+        model_delta = {}
+    elif isinstance(raw_delta, dict):
+        model_delta = _strip_presentation_keys(raw_delta)
+    else:
+        raise ValueError("model_binding.model_delta 必须为 dict")
+
+    if "delta_digest" not in raw or raw.get("delta_digest") is None:
+        delta_digest = compute_delta_digest(model_delta)
+    elif isinstance(raw.get("delta_digest"), str):
+        delta_digest = raw["delta_digest"].strip()
+    else:
+        raise ValueError("model_binding.delta_digest 必须为字符串")
+
+    raw_decisions = cleaned.get("high_level_decisions")
+    if raw_decisions is None:
+        high_level_decisions = []
+    elif isinstance(raw_decisions, list):
+        high_level_decisions = []
+        for entry in raw_decisions:
+            if not isinstance(entry, dict):
+                raise ValueError("model_binding.high_level_decisions 元素必须为 dict")
+            high_level_decisions.append(_normalize_decision_entry(entry))
+        high_level_decisions.sort(key=lambda d: (d["id"], d["title"], d["content_sha256"]))
+    else:
+        raise ValueError("model_binding.high_level_decisions 必须为 list")
+
+    raw_confirmed = cleaned.get("confirmed_targets")
+    if raw_confirmed is None:
+        confirmed_targets = {}
+    elif isinstance(raw_confirmed, dict):
+        confirmed_targets = {
+            str(k): _strip_presentation_keys(v)
+            for k, v in sorted(raw_confirmed.items(), key=lambda kv: str(kv[0]))
+        }
+    else:
+        raise ValueError("model_binding.confirmed_targets 必须为 dict")
+
+    normalized = {
+        "schema_version": schema_version,
+        "base_revision": base_revision,
+        "selected_candidate": selected_candidate,
+        "target_revision": target_revision,
+        "delta_digest": delta_digest,
+        "model_delta": model_delta,
+        "high_level_decisions": high_level_decisions,
+        "confirmed_targets": confirmed_targets,
+    }
+    for bkey in _MODEL_BINDING_BLOCKER_KEYS:
+        if bkey in cleaned:
+            normalized[bkey] = copy.deepcopy(cleaned[bkey])
+    return normalized
+
+
+def plan_model_binding_of(plan: dict) -> dict | None:
+    """若计划含 model_binding 则返回规范化副本，否则返回 None。"""
+    if isinstance(plan, dict) and isinstance(plan.get("model_binding"), dict):
+        return normalize_model_binding(plan["model_binding"])
+    return None
+
+
+def _locked_model_binding_view(mb: dict) -> dict:
+    return {
+        "schema_version": mb["schema_version"],
+        "base_revision": mb["base_revision"],
+        "selected_candidate": mb["selected_candidate"],
+        "target_revision": mb["target_revision"],
+        "delta_digest": mb["delta_digest"],
+        "model_delta": mb["model_delta"],
+        "high_level_decisions": mb["high_level_decisions"],
+        "confirmed_targets": mb["confirmed_targets"],
+    }
+
+
+def _check_model_binding(raw_mb, lines: list[str]) -> int:
+    if not isinstance(raw_mb, dict):
+        return fail(lines, "plan:模型绑定摘要不匹配: model_binding 必须为对象", "plan:契约字段非法")
+    try:
+        mb = normalize_model_binding(raw_mb)
+    except ValueError as exc:
+        return fail(lines, f"plan:模型绑定摘要不匹配: {exc}", "plan:契约字段非法")
+
+    bad = 0
+    if not mb["base_revision"]:
+        bad += fail(lines, "plan:模型绑定摘要不匹配: 缺少 base_revision", "plan:契约字段非法")
+
+    expected_digest = compute_delta_digest(mb["model_delta"])
+    if mb["delta_digest"] != expected_digest:
+        bad += fail(
+            lines,
+            f"plan:模型绑定摘要不匹配: 声明={mb['delta_digest']} 实算={expected_digest}",
+            "plan:契约字段非法",
+        )
+
+    active_blockers = [
+        f"{bkey}={len(mb[bkey]) if isinstance(mb[bkey], (list, dict)) else 1}"
+        for bkey in _MODEL_BINDING_BLOCKER_KEYS
+        if mb.get(bkey)
+    ]
+    if active_blockers:
+        bad += fail(
+            lines,
+            f"plan:模型绑定存在未解决阻断项: {', '.join(active_blockers)}",
+            "plan:契约字段非法",
+        )
+    return bad
 
 _TOP_STR_KEYS = ("change", "why")
 _TOP_DICT_KEYS = ("symptom", "architecture")
@@ -503,6 +726,9 @@ def normalize_plan(raw: dict) -> dict:
             if not isinstance(raw_rate, bool) and isinstance(raw_rate, (int, float)):
                 cs["min_mutation_kill_rate"] = float(raw_rate)
 
+    if "model_binding" in plan and isinstance(plan.get("model_binding"), dict):
+        plan["model_binding"] = normalize_model_binding(plan["model_binding"])
+
     return plan
 
 
@@ -513,12 +739,384 @@ def _load_json_file(path: Path) -> dict:
     return data
 
 
-def _load_yaml_file(path: Path) -> dict:
+def _yaml_strip_inline_comment(text: str) -> str:
+    in_s = False
+    in_d = False
+    esc = False
+    for idx, ch in enumerate(text):
+        if in_d:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_d = False
+            continue
+        if in_s:
+            if ch == "'":
+                in_s = False
+            continue
+        if ch == '"':
+            in_d = True
+        elif ch == "'":
+            in_s = True
+        elif ch == "#" and (idx == 0 or text[idx - 1] in (" ", "\t")):
+            return text[:idx].rstrip()
+    return text.rstrip()
+
+
+def _yaml_find_colon(text: str) -> int:
+    in_s = False
+    in_d = False
+    esc = False
+    depth = 0
+    for idx, ch in enumerate(text):
+        if in_d:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_d = False
+            continue
+        if in_s:
+            if ch == "'":
+                in_s = False
+            continue
+        if ch == '"':
+            in_d = True
+        elif ch == "'":
+            in_s = True
+        elif ch in ("[", "{"):
+            depth += 1
+        elif ch in ("]", "}"):
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            if idx + 1 == len(text) or text[idx + 1] in (" ", "\t"):
+                return idx
+    return -1
+
+
+def _yaml_split_flow(inner: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    depth = 0
+    for ch in inner:
+        if in_d:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_d = False
+            continue
+        if in_s:
+            cur.append(ch)
+            if ch == "'":
+                in_s = False
+            continue
+        if ch == '"':
+            in_d = True
+            cur.append(ch)
+        elif ch == "'":
+            in_s = True
+            cur.append(ch)
+        elif ch in ("[", "{"):
+            depth += 1
+            cur.append(ch)
+        elif ch in ("]", "}"):
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"YAML flow 括号不匹配: {inner!r}")
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if in_s or in_d or depth != 0:
+        raise ValueError(f"YAML flow 语法未闭合: {inner!r}")
+    tail = "".join(cur).strip()
+    if tail or parts:
+        if tail:
+            parts.append(tail)
+    return parts
+
+
+def _yaml_parse_scalar(raw: str, *, is_key: bool = False):
+    s = raw.strip()
+    if not s:
+        return None
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return json.loads(s)
+        except ValueError:
+            return s[1:-1]
+    if not is_key and s.startswith("["):
+        if not s.endswith("]"):
+            raise ValueError(f"YAML flow 列表未闭合: {s!r}")
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_yaml_parse_scalar(item) for item in _yaml_split_flow(inner)]
+    if not is_key and s.startswith("{"):
+        if not s.endswith("}"):
+            raise ValueError(f"YAML flow 映射未闭合: {s!r}")
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        out: dict = {}
+        for item in _yaml_split_flow(inner):
+            cpos = _yaml_find_colon(item)
+            if cpos < 0:
+                raise ValueError(f"YAML flow 映射项缺少冒号: {item!r}")
+            k = _yaml_parse_scalar(item[:cpos], is_key=True)
+            v = _yaml_parse_scalar(item[cpos + 1 :])
+            out[k] = v
+        return out
+    low = s.lower()
+    if not is_key:
+        if low in ("null", "~"):
+            return None
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)", s):
+            return int(s)
+        if re.fullmatch(r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", s):
+            return float(s)
+    return s
+
+
+def _parse_yaml_subset(text: str):
+    """纯标准库 YAML 子集解析器（PyYAML 不可用时的零依赖回退，覆盖 GitHub Actions 工作流与常见 plan.yaml）。"""
+    raw_lines = text.splitlines()
+    n = len(raw_lines)
+    for lineno, line in enumerate(raw_lines, 1):
+        leading = len(line) - len(line.lstrip(" \t"))
+        if "\t" in line[:leading]:
+            raise ValueError(f"YAML 缩进不允许制表符 (line {lineno})")
+
+    def _next_meaningful(pos: int) -> int:
+        while pos < n:
+            stripped = raw_lines[pos].strip()
+            if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+                pos += 1
+                continue
+            return pos
+        return n
+
+    def _parse_block_scalar(pos: int, parent_indent: int, header: str) -> tuple[str, int]:
+        style = header[0]
+        rest = header[1:].strip()
+        chomp = "clip"
+        explicit_ind = 0
+        for ch in rest:
+            if ch == "-":
+                chomp = "strip"
+            elif ch == "+":
+                chomp = "keep"
+            elif ch.isdigit():
+                explicit_ind = int(ch)
+        collected: list[tuple[int, str]] = []
+        while pos < n:
+            line = raw_lines[pos]
+            if not line.strip():
+                collected.append((-1, ""))
+                pos += 1
+                continue
+            ind = len(line) - len(line.lstrip(" "))
+            if ind <= parent_indent:
+                break
+            collected.append((ind, line))
+            pos += 1
+        non_empty_indents = [ind for ind, _ in collected if ind >= 0]
+        if explicit_ind > 0:
+            base_ind = parent_indent + explicit_ind
+        elif non_empty_indents:
+            base_ind = min(non_empty_indents)
+        else:
+            base_ind = parent_indent + 1
+        body_lines = [("" if ind < 0 else line[base_ind:]) for ind, line in collected]
+        trailing_blanks = 0
+        while body_lines and body_lines[-1] == "":
+            body_lines.pop()
+            trailing_blanks += 1
+        if style == ">":
+            folded: list[str] = []
+            buf: list[str] = []
+            for bl in body_lines:
+                if bl == "":
+                    if buf:
+                        folded.append(" ".join(buf))
+                        buf = []
+                    folded.append("")
+                elif bl.startswith(" "):
+                    if buf:
+                        folded.append(" ".join(buf))
+                        buf = []
+                    folded.append(bl)
+                else:
+                    buf.append(bl)
+            if buf:
+                folded.append(" ".join(buf))
+            content = "\n".join(folded)
+        else:
+            content = "\n".join(body_lines)
+        if not content and trailing_blanks == 0:
+            return "", pos
+        if chomp == "strip":
+            return content, pos
+        if chomp == "keep":
+            return content + "\n" * (1 + trailing_blanks), pos
+        return content + "\n", pos
+
+    def _parse_block(pos: int, min_indent: int):
+        pos = _next_meaningful(pos)
+        if pos >= n:
+            return None, pos
+        line = raw_lines[pos]
+        indent = len(line) - len(line.lstrip(" "))
+        if indent < min_indent:
+            return None, pos
+        stripped = line[indent:]
+        if stripped == "-" or stripped.startswith("- "):
+            return _parse_sequence(pos, indent)
+        if _yaml_find_colon(_yaml_strip_inline_comment(stripped)) >= 0:
+            return _parse_mapping(pos, indent)
+        val = _yaml_parse_scalar(_yaml_strip_inline_comment(stripped))
+        return val, pos + 1
+
+    def _parse_sequence(pos: int, seq_indent: int) -> tuple[list, int]:
+        items: list = []
+        while True:
+            pos = _next_meaningful(pos)
+            if pos >= n:
+                break
+            line = raw_lines[pos]
+            indent = len(line) - len(line.lstrip(" "))
+            if indent < seq_indent:
+                break
+            if indent > seq_indent:
+                raise ValueError(f"YAML 列表缩进不一致 (line {pos + 1})")
+            stripped = line[indent:]
+            if not (stripped == "-" or stripped.startswith("- ")):
+                break
+            after = stripped[1:]
+            if not after.strip():
+                pos += 1
+                nxt = _next_meaningful(pos)
+                if nxt < n and (len(raw_lines[nxt]) - len(raw_lines[nxt].lstrip(" "))) > seq_indent:
+                    val, pos = _parse_block(nxt, seq_indent + 1)
+                    items.append(val)
+                else:
+                    items.append(None)
+                continue
+            ws_len = len(after) - len(after.lstrip(" "))
+            item_indent = seq_indent + 1 + ws_len
+            item_content = after[ws_len:]
+            clean_item = _yaml_strip_inline_comment(item_content)
+            cpos = _yaml_find_colon(clean_item)
+            if cpos >= 0:
+                entry: dict = {}
+                key = _yaml_parse_scalar(clean_item[:cpos], is_key=True)
+                rest = clean_item[cpos + 1 :].strip()
+                pos += 1
+                if rest and rest[0] in ("|", ">") and re.fullmatch(r"[|>][0-9+-]*", rest):
+                    entry[key], pos = _parse_block_scalar(pos, item_indent, rest)
+                elif rest:
+                    entry[key] = _yaml_parse_scalar(rest)
+                else:
+                    nxt = _next_meaningful(pos)
+                    if nxt < n:
+                        nxt_ind = len(raw_lines[nxt]) - len(raw_lines[nxt].lstrip(" "))
+                        nxt_str = raw_lines[nxt][nxt_ind:]
+                        if nxt_ind > item_indent or (nxt_ind == item_indent and (nxt_str == "-" or nxt_str.startswith("- "))):
+                            entry[key], pos = _parse_block(nxt, nxt_ind)
+                        else:
+                            entry[key] = None
+                    else:
+                        entry[key] = None
+                nxt = _next_meaningful(pos)
+                if nxt < n:
+                    nxt_ind = len(raw_lines[nxt]) - len(raw_lines[nxt].lstrip(" "))
+                    if nxt_ind == item_indent and not (raw_lines[nxt][nxt_ind:] == "-" or raw_lines[nxt][nxt_ind:].startswith("- ")):
+                        extra_map, pos = _parse_mapping(nxt, item_indent)
+                        entry.update(extra_map)
+                items.append(entry)
+            elif clean_item and clean_item[0] in ("|", ">") and re.fullmatch(r"[|>][0-9+-]*", clean_item):
+                val, pos = _parse_block_scalar(pos + 1, seq_indent, clean_item)
+                items.append(val)
+            else:
+                items.append(_yaml_parse_scalar(clean_item))
+                pos += 1
+        return items, pos
+
+    def _parse_mapping(pos: int, map_indent: int) -> tuple[dict, int]:
+        mapping: dict = {}
+        while True:
+            pos = _next_meaningful(pos)
+            if pos >= n:
+                break
+            line = raw_lines[pos]
+            indent = len(line) - len(line.lstrip(" "))
+            if indent < map_indent:
+                break
+            if indent > map_indent:
+                raise ValueError(f"YAML 映射缩进不一致 (line {pos + 1})")
+            stripped = line[indent:]
+            if stripped == "-" or stripped.startswith("- "):
+                break
+            clean = _yaml_strip_inline_comment(stripped)
+            cpos = _yaml_find_colon(clean)
+            if cpos < 0:
+                raise ValueError(f"YAML 映射行缺少冒号 (line {pos + 1}): {stripped!r}")
+            key = _yaml_parse_scalar(clean[:cpos], is_key=True)
+            rest = clean[cpos + 1 :].strip()
+            pos += 1
+            if rest and rest[0] in ("|", ">") and re.fullmatch(r"[|>][0-9+-]*", rest):
+                val, pos = _parse_block_scalar(pos, map_indent, rest)
+                mapping[key] = val
+            elif rest:
+                mapping[key] = _yaml_parse_scalar(rest)
+            else:
+                nxt = _next_meaningful(pos)
+                if nxt < n:
+                    nxt_ind = len(raw_lines[nxt]) - len(raw_lines[nxt].lstrip(" "))
+                    nxt_str = raw_lines[nxt][nxt_ind:]
+                    if nxt_ind > map_indent or (nxt_ind == map_indent and (nxt_str == "-" or nxt_str.startswith("- "))):
+                        mapping[key], pos = _parse_block(nxt, nxt_ind)
+                    else:
+                        mapping[key] = None
+                else:
+                    mapping[key] = None
+        return mapping, pos
+
+    val, _ = _parse_block(0, 0)
+    return val
+
+
+def safe_load_yaml(text: str):
+    """优先使用 PyYAML 解析，缺失时自动回退至内置零依赖 YAML 子集解析器。"""
     try:
-        import yaml  # 延迟导入，保证 plan.json 路径零外部硬依赖
-    except ImportError as exc:
-        raise ImportError("plan:yaml缺依赖：缺少 PyYAML，无法解析 YAML 计划文件") from exc
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        import yaml  # 延迟导入，保证零外部硬依赖
+    except ImportError:
+        return _parse_yaml_subset(text)
+    try:
+        return yaml.safe_load(text)
+    except Exception as exc:
+        raise ValueError(f"YAML 解析失败: {exc}") from exc
+
+
+def _load_yaml_file(path: Path) -> dict:
+    data = safe_load_yaml(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"plan YAML 根对象必须为 dict: {path}")
     return data
@@ -614,6 +1212,8 @@ def semantic_hash(plan: dict) -> str:
         locked["design_brief"] = norm["design_brief"]
     if isinstance(norm.get("core_suite"), dict):
         locked["core_suite"] = norm["core_suite"]
+    if isinstance(norm.get("model_binding"), dict):
+        locked["model_binding"] = _locked_model_binding_view(norm["model_binding"])
     encoded = json.dumps(locked, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -2615,12 +3215,8 @@ def verify_core_suite_ci_wiring(core_suite: dict | None, repo_root) -> tuple[boo
         required = [b for b in budgets if _norm_rel_path(b["ci_manifest"]) == norm_manifest]
         if required:
             try:
-                import yaml
-            except ImportError:
-                return False, "核验预算 CI 执行步骤需要 PyYAML"
-            try:
-                workflow = yaml.safe_load(raw_text)
-            except yaml.YAMLError as exc:
+                workflow = safe_load_yaml(raw_text)
+            except ValueError as exc:
                 return False, f"CI 清单解析失败: {exc}"
             jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
             commands = []
@@ -2683,6 +3279,12 @@ def _policy_error(policy: dict) -> str:
             return f"{label}.threshold 须为有限数值"
         if not _direct_ci_command(budget["measurement_command"]):
             return f"{label}.measurement_command 须为直接执行的测量命令"
+        if "build_command" in budget and budget.get("build_command") is not None:
+            bcmd = budget.get("build_command")
+            if not _is_nonempty_str(bcmd) or "\n" in bcmd or "\r" in bcmd:
+                return f"{label}.build_command 须为非空单行构建命令"
+            if re.search(r"(?:\bSKIP_BUILD\b|\bUSE_STALE_BUILD\b|\bUSE_CACHED_BUILD\b|--skip-build\b|--no-build\b)", bcmd, re.IGNORECASE):
+                return f"{label}.build_command 禁止包含跳过构建标记"
     return ""
 
 
@@ -2876,6 +3478,8 @@ def validate_plan(plan: dict, repo_root=None, change_dir=None) -> tuple[int, lis
             core_logic=plan.get("core_logic"),
             adrs=plan.get("adrs"),
         )
+    if "model_binding" in plan and plan.get("model_binding") is not None:
+        bad += _check_model_binding(plan.get("model_binding"), lines)
 
     if bad:
         return 1, lines
@@ -5206,6 +5810,8 @@ def build_canonical_review_projection(
     probe: dict = None,
     git_diff: dict = None,
     counterexamples: dict = None,
+    *,
+    model_context: dict | None = None,
 ) -> dict:
     """构建面向 Archify 控制台的规范化无损审阅投影字典。"""
     norm = normalize_plan(plan)
@@ -5479,7 +6085,7 @@ def build_canonical_review_projection(
             "leaves": [lf["full_id"] for lf in all_leaves],
         })
 
-    return {
+    result = {
         "change": change_name,
         "why": why,
         "plan_semantic_sha256": plan_sha,
@@ -5497,6 +6103,1158 @@ def build_canonical_review_projection(
         "core_suite": core_suite_proj,
         "executive_brief": build_executive_brief_projection(norm),
     }
+    if isinstance(norm.get("model_binding"), dict) or model_context is not None:
+        result["model_binding"] = (
+            copy.deepcopy(norm["model_binding"])
+            if isinstance(norm.get("model_binding"), dict)
+            else None
+        )
+        result["model_context"] = copy.deepcopy(model_context)
+    return result
+
+
+def check_signoff_impact(old_plan: dict, new_plan: dict) -> dict:
+    """比较新旧计划的语义摘要并判定是否需要重新签核及变更原因。"""
+    old_norm = normalize_plan(old_plan)
+    new_norm = normalize_plan(new_plan)
+    old_sha = semantic_hash(old_norm)
+    new_sha = semantic_hash(new_norm)
+    if old_sha == new_sha:
+        return {
+            "resign_required": False,
+            "reasons": [],
+            "old_sha256": old_sha,
+            "new_sha256": new_sha,
+        }
+
+    reasons: list[str] = []
+    old_mb = old_norm.get("model_binding") if isinstance(old_norm.get("model_binding"), dict) else None
+    new_mb = new_norm.get("model_binding") if isinstance(new_norm.get("model_binding"), dict) else None
+    if (old_mb is None) != (new_mb is None):
+        reasons.append("model_binding_presence")
+    elif old_mb is not None and new_mb is not None:
+        for field in (
+            "base_revision",
+            "selected_candidate",
+            "target_revision",
+            "delta_digest",
+            "model_delta",
+            "high_level_decisions",
+            "confirmed_targets",
+        ):
+            if old_mb.get(field) != new_mb.get(field):
+                reasons.append(f"model_binding.{field}")
+
+    for key in (
+        "schema_version",
+        "change",
+        "why",
+        "symptom",
+        "adrs",
+        "architecture",
+        "core_logic",
+        "contracts",
+        "f_gates",
+        "domains",
+        "expected_breaks",
+        "allow_test_touches",
+        "design_brief",
+        "core_suite",
+        "min_mutation_kill_rate",
+        "critical_ports",
+        "applicable_scenarios",
+    ):
+        if old_norm.get(key) != new_norm.get(key):
+            reasons.append(key)
+
+    if not reasons:
+        reasons.append("semantic_sha256_changed")
+    return {
+        "resign_required": True,
+        "reasons": reasons,
+        "old_sha256": old_sha,
+        "new_sha256": new_sha,
+    }
+
+
+def _sanitize_brief_text(text: str, max_len: int, fallback: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        raw = fallback
+    cleaned = raw.replace("->", "至").replace("=>", "转为").replace("`", "")
+    cleaned = _CODE_DEF_RE.sub("核心流程", cleaned)
+    cleaned = _CODE_TYPED_SIG_RE.sub("目标接口", cleaned)
+    cleaned = _CODE_RET_ARROW_RE.sub(")", cleaned)
+    cleaned = _CODING_KV_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;，；")
+    if not cleaned:
+        cleaned = fallback
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip()
+    return cleaned or fallback
+
+
+def _sanitize_brief_title(text: str, max_len: int, fallback: str) -> str:
+    cleaned = _sanitize_brief_text(text, max_len, fallback)
+    if _MECHANICAL_TITLE_RE.match(cleaned):
+        cleaned = _sanitize_brief_text(f"目标项 {cleaned}", max_len, fallback)
+    return cleaned
+
+
+def _safe_module_label(raw_label: str, fallback: str = "模块") -> str:
+    cleaned = str(raw_label or "").strip() or fallback
+    clamped = _clamp_label(cleaned, NODE_LABEL_MAX_WIDTH, fallback)
+    while clamped and display_width(clamped.strip().rstrip("？?")) > NODE_LABEL_MAX_WIDTH:
+        clamped = clamped[:-1].rstrip("_- ")
+    return clamped or fallback
+
+
+def _safe_single_file_touch(
+    raw_path: str,
+    fallback: str,
+    allow_test_touches: bool,
+    root_path: Path | None,
+) -> str:
+    candidate = _norm_rel_path(str(raw_path or "").split("#", 1)[0])
+    if not candidate or candidate in (".", "..") or candidate.startswith("/") or ".." in candidate.split("/"):
+        return fallback
+    if root_path is not None and (root_path / candidate).is_dir():
+        return fallback
+    if not allow_test_touches and _is_test_touch_path(candidate):
+        return fallback
+    return candidate
+
+
+def _extract_diff_op_maps(diff: dict) -> tuple[dict[str, str], list[dict], dict[str, str], dict[str, str]]:
+    comp_ops: dict[str, str] = {}
+    removed_comps: list[dict] = []
+    edge_ops: dict[str, str] = {}
+    state_ops: dict[str, str] = {}
+    structure = ((diff.get("dimensions") or {}).get("structure") or {}) if isinstance(diff, dict) else {}
+
+    def _record(item: dict, op: str) -> None:
+        if not isinstance(item, dict):
+            return
+        kind = str(item.get("kind") or "")
+        oid = str(item.get("id") or "")
+        if kind == "component":
+            if op == "remove":
+                obj = item.get("object")
+                if isinstance(obj, dict) and obj.get("id"):
+                    removed_comps.append(copy.deepcopy(obj))
+            elif oid:
+                comp_ops[oid] = op
+        elif kind == "edge" and oid:
+            edge_ops[oid] = op
+        elif kind == "state_ownership" and oid:
+            state_ops[oid] = op
+
+    for item in structure.get("added") or []:
+        _record(item, "add")
+    for item in structure.get("modified") or []:
+        _record(item, "modify")
+    for item in structure.get("renamed") or []:
+        if isinstance(item, dict) and item.get("to_id"):
+            kind = str(item.get("kind") or "")
+            to_id = str(item["to_id"])
+            if kind == "component":
+                comp_ops[to_id] = "modify"
+            elif kind == "edge":
+                edge_ops[to_id] = "modify"
+            elif kind == "state_ownership":
+                state_ops[to_id] = "modify"
+    for item in structure.get("removed") or []:
+        _record(item, "remove")
+    return comp_ops, removed_comps, edge_ops, state_ops
+
+
+def _synthetic_delta_from_diff(diff: dict, candidate_id: str, base_rev: str, change_name: str) -> dict:
+    ops: list[dict] = []
+    dimensions = diff.get("dimensions") if isinstance(diff.get("dimensions"), dict) else {}
+    for dim_name in sorted(dimensions.keys()):
+        sec = dimensions.get(dim_name)
+        if not isinstance(sec, dict):
+            continue
+        for item in sec.get("added") or []:
+            if isinstance(item, dict):
+                ops.append({
+                    "op": "add",
+                    "kind": str(item.get("kind") or "component"),
+                    "id": str(item.get("id") or ""),
+                    "object": copy.deepcopy(item.get("object") or {}),
+                })
+        for item in sec.get("removed") or []:
+            if isinstance(item, dict):
+                ops.append({
+                    "op": "remove",
+                    "kind": str(item.get("kind") or "component"),
+                    "id": str(item.get("id") or ""),
+                })
+        for item in sec.get("modified") or []:
+            if isinstance(item, dict):
+                patch = {}
+                for chg in item.get("changes") or []:
+                    if isinstance(chg, dict) and chg.get("field"):
+                        patch[str(chg["field"])] = copy.deepcopy(chg.get("after"))
+                ops.append({
+                    "op": "modify",
+                    "kind": str(item.get("kind") or "component"),
+                    "id": str(item.get("id") or ""),
+                    "patch": patch,
+                })
+    return {
+        "schema_version": discovery_engine.DELTA_SCHEMA_VERSION,
+        "base_revision": base_rev,
+        "candidate_id": candidate_id,
+        "change": change_name,
+        "operations": ops,
+    }
+
+
+def _collect_blockers(actions: dict) -> list[dict]:
+    blockers: list[dict] = []
+    if actions.get("fuse_halted"):
+        blockers.append({"kind": "fuse_halted", "detail": str(actions.get("summary") or "fuse halted")})
+    for key, kind in (
+        ("conflicts", "conflict"),
+        ("pending_research_merges", "pending_research_merge"),
+        ("blocking_questions", "blocking_question"),
+        ("stale_confirmations", "stale_confirmation"),
+    ):
+        for item in actions.get(key) or []:
+            if isinstance(item, dict):
+                entry = copy.deepcopy(item)
+                if "kind" in entry and entry["kind"] != kind:
+                    entry["item_kind"] = entry["kind"]
+                entry["kind"] = kind
+                blockers.append(entry)
+            else:
+                blockers.append({"kind": kind, "detail": str(item)})
+    if not actions.get("ready_to_compile", False) and not blockers:
+        blockers.append({
+            "kind": str(actions.get("state") or "NOT_READY"),
+            "detail": str(actions.get("summary") or "collaboration state is not ready to compile"),
+        })
+    return blockers
+
+
+def _extract_high_level_decisions(collab_state: dict, target_model: dict) -> list[dict]:
+    decisions: list[dict] = []
+    seen_ids: set[str] = set()
+    for td in sorted(
+        (t for t in (collab_state.get("tradeoffs") or []) if isinstance(t, dict) and t.get("status") == "resolved"),
+        key=lambda x: str(x.get("tradeoff_id") or ""),
+    ):
+        tid = str(td.get("tradeoff_id") or "").strip()
+        if not tid or tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        resolution = td.get("resolution") if isinstance(td.get("resolution"), dict) else {}
+        dep_vers = resolution.get("dependency_versions") if isinstance(resolution.get("dependency_versions"), dict) else {}
+        title = str(td.get("title") or tid).strip()
+        choice = td.get("chosen_option")
+        decisions.append(_normalize_decision_entry({
+            "id": tid,
+            "title": title,
+            "choice": choice,
+            "dependency_versions": dep_vers,
+        }))
+
+    for dec in sorted(
+        (d for d in (target_model.get("decisions") or []) if isinstance(d, dict)),
+        key=lambda x: str(x.get("id") or ""),
+    ):
+        did = str(dec.get("id") or "").strip()
+        if not did or did in seen_ids:
+            continue
+        seen_ids.add(did)
+        title = str(dec.get("title") or did).strip()
+        choice = dec.get("decision") if dec.get("decision") is not None else dec.get("choice", title)
+        decisions.append(_normalize_decision_entry({
+            "id": did,
+            "title": title,
+            "choice": choice,
+            "dependency_versions": dec.get("dependency_versions") if isinstance(dec.get("dependency_versions"), dict) else {},
+        }))
+
+    decisions.sort(key=lambda d: (d["id"], d["title"], d["content_sha256"]))
+    return decisions
+
+
+def _extract_confirmed_targets(collab_state: dict) -> dict[str, dict]:
+    latest_by_target: dict[str, dict] = {}
+    for conf in collab_state.get("confirmations") or []:
+        if not isinstance(conf, dict):
+            continue
+        if conf.get("status") == "superseded":
+            continue
+        tid = str(conf.get("target_id") or "").strip()
+        if tid:
+            latest_by_target[tid] = conf
+    out: dict[str, dict] = {}
+    for tid in sorted(latest_by_target.keys()):
+        conf = latest_by_target[tid]
+        raw_deps = conf.get("dependency_versions")
+        deps = (
+            {str(k): str(v) for k, v in sorted(raw_deps.items(), key=lambda kv: str(kv[0]))}
+            if isinstance(raw_deps, dict)
+            else {}
+        )
+        out[tid] = {
+            "confirmation_id": str(conf.get("confirmation_id") or ""),
+            "content_sha256": str(conf.get("content_sha256") or ""),
+            "dependency_versions": deps,
+            "base_revision": str(conf.get("base_revision") or ""),
+            "status": str(conf.get("status") or "valid"),
+        }
+    return out
+
+
+def _compile_domains_and_leaves(
+    target_model: dict,
+    witness_script: str,
+    allow_test_touches: bool,
+    root_path: Path | None,
+) -> tuple[list[dict], set[str], str, dict[str, str]]:
+    raw_domains = target_model.get("domains") if isinstance(target_model.get("domains"), dict) else {}
+    arch = target_model.get("architecture") if isinstance(target_model.get("architecture"), dict) else {}
+    comps = [c for c in (arch.get("components") or []) if isinstance(c, dict) and _is_nonempty_str(c.get("id"))]
+
+    comps_by_dom: dict[str, list[dict]] = {}
+    for comp in sorted(comps, key=lambda c: str(c["id"])):
+        did = str(comp.get("domain") or "").strip()
+        comps_by_dom.setdefault(did, []).append(comp)
+
+    domains_out: list[dict] = []
+    all_leaf_ids: set[str] = set()
+    dom_primary_leaf: dict[str, str] = {}
+    comp_to_leaf: dict[str, str] = {}
+    dom_deps_raw: list[tuple[str, list[str]]] = []
+
+    sorted_dom_keys = sorted(raw_domains.keys())
+    if not sorted_dom_keys:
+        fallback_touch = "model/target.json"
+        if comps:
+            fallback_touch = _safe_single_file_touch(
+                str(comps[0].get("path_prefix") or comps[0].get("code_path") or ""),
+                fallback_touch,
+                allow_test_touches,
+                root_path,
+            )
+        leaf_id = "01.1"
+        full_id = f"01-target#{leaf_id}"
+        domains_out.append({
+            "id": "01-target",
+            "milestone": "目标实现",
+            "responsibility": "落地选定模型目标",
+            "depends_on": [],
+            "interface": "target",
+            "forbidden": "不绕过签核与冲突门禁",
+            "capability": "target",
+            "leaves": [
+                {
+                    "id": leaf_id,
+                    "goal": "按已确认模型目标完成实现与验证",
+                    "symptom_ids": ["S1"],
+                    "depends_on": [],
+                    "touches": [fallback_touch],
+                    "verify": witness_script,
+                    "anchors": {"pos": [], "neg": [], "consumer": ""},
+                    "weight": 1.0,
+                }
+            ],
+        })
+        all_leaf_ids.add(full_id)
+        for comp in comps:
+            comp_to_leaf[str(comp["id"])] = full_id
+        return domains_out, all_leaf_ids, full_id, comp_to_leaf
+
+    for d_idx, did in enumerate(sorted_dom_keys, start=1):
+        dobj = raw_domains[did] if isinstance(raw_domains[did], dict) else {}
+        dom_id = str(dobj.get("id") or did).strip() or f"dom-{d_idx}"
+        safe_dom = re.sub(r"[^a-zA-Z0-9_-]+", "_", dom_id).strip("_") or f"dom_{d_idx}"
+        dom_comps = comps_by_dom.get(dom_id, [])
+        if dom_id != did:
+            dom_comps = dom_comps + [c for c in comps_by_dom.get(did, []) if c not in dom_comps]
+
+        touches_to_comps: dict[str, list[str]] = {}
+        for comp in dom_comps:
+            cid = str(comp["id"])
+            raw_path = str(comp.get("path_prefix") or comp.get("code_path") or "").strip()
+            touch = _safe_single_file_touch(raw_path, f"model/{safe_dom}.json", allow_test_touches, root_path)
+            touches_to_comps.setdefault(touch, []).append(cid)
+
+        leaves_out: list[dict] = []
+        if touches_to_comps:
+            for l_idx, (touch, cids) in enumerate(sorted(touches_to_comps.items()), start=1):
+                lid = f"{d_idx:02d}.{l_idx}"
+                full_id = f"{dom_id}#{lid}"
+                leaves_out.append({
+                    "id": lid,
+                    "goal": str(dobj.get("responsibility") or dobj.get("title") or f"实现 {','.join(cids)}").strip(),
+                    "symptom_ids": ["S1"],
+                    "depends_on": [],
+                    "touches": [touch],
+                    "verify": witness_script,
+                    "anchors": {"pos": [], "neg": [], "consumer": ""},
+                    "weight": 1.0,
+                })
+                all_leaf_ids.add(full_id)
+                for cid in cids:
+                    comp_to_leaf[cid] = full_id
+        else:
+            lid = f"{d_idx:02d}.1"
+            full_id = f"{dom_id}#{lid}"
+            leaves_out.append({
+                "id": lid,
+                "goal": str(dobj.get("responsibility") or dobj.get("title") or f"实现域 {dom_id}").strip(),
+                "symptom_ids": ["S1"],
+                "depends_on": [],
+                "touches": [f"model/{safe_dom}.json"],
+                "verify": witness_script,
+                "anchors": {"pos": [], "neg": [], "consumer": ""},
+                "weight": 1.0,
+            })
+            all_leaf_ids.add(full_id)
+
+        dom_primary_leaf[dom_id] = f"{dom_id}#{leaves_out[0]['id']}"
+        raw_ddeps = dobj.get("depends_on")
+        if isinstance(raw_ddeps, list):
+            dom_deps_raw.append((dom_id, [str(x).strip() for x in raw_ddeps if _is_nonempty_str(x)]))
+
+        domains_out.append({
+            "id": dom_id,
+            "milestone": str(dobj.get("title") or dom_id).strip(),
+            "responsibility": str(dobj.get("responsibility") or dobj.get("title") or dom_id).strip(),
+            "depends_on": [],
+            "interface": str(dobj.get("interface") or dobj.get("capability") or dom_id).strip(),
+            "forbidden": str(dobj.get("forbidden") or "不绕过签核与冲突门禁").strip(),
+            "capability": str(dobj.get("capability") or dom_id).strip(),
+            "leaves": leaves_out,
+        })
+
+    # Attach acyclic leaf-level dependencies mapped from domain depends_on.
+    dom_map = {d["id"]: d for d in domains_out}
+    for dom_id, deps in dom_deps_raw:
+        target_leaf = dom_map[dom_id]["leaves"][0]
+        target_full = f"{dom_id}#{target_leaf['id']}"
+        for dep in deps:
+            dep_leaf = dep if dep in all_leaf_ids else dom_primary_leaf.get(dep)
+            if not dep_leaf or dep_leaf == target_full or dep_leaf in target_leaf["depends_on"]:
+                continue
+            target_leaf["depends_on"].append(dep_leaf)
+            if _find_cycle(leaf_graph({"domains": domains_out})) is not None:
+                target_leaf["depends_on"].pop()
+
+    first_leaf_id = f"{domains_out[0]['id']}#{domains_out[0]['leaves'][0]['id']}"
+    for comp in comps:
+        cid = str(comp["id"])
+        comp_to_leaf.setdefault(cid, first_leaf_id)
+    return domains_out, all_leaf_ids, first_leaf_id, comp_to_leaf
+
+
+def _compile_architecture(
+    target_model: dict,
+    diff: dict,
+    comp_to_leaf: dict[str, str],
+    first_leaf_id: str,
+) -> dict:
+    arch = target_model.get("architecture") if isinstance(target_model.get("architecture"), dict) else {}
+    comp_ops, removed_comps, edge_ops, state_ops = _extract_diff_op_maps(diff)
+
+    modules_out: list[dict] = []
+    seen_mod_ids: set[str] = set()
+
+    def _build_mod(comp: dict, forced_op: str | None = None) -> dict | None:
+        mid = str(comp.get("id") or "").strip()
+        if not mid or mid in seen_mod_ids:
+            return None
+        seen_mod_ids.add(mid)
+        mop = forced_op or str(comp_ops.get(mid) or comp.get("op") or "keep")
+        if mop not in _VALID_OPS:
+            mop = "keep"
+        leaf_id = comp_to_leaf.get(mid, first_leaf_id)
+        ports_out: list[dict] = []
+        for p_idx, port in enumerate(comp.get("ports") or []):
+            if not isinstance(port, dict):
+                continue
+            pname = str(port.get("name") or f"port_{p_idx + 1}").strip()
+            psig = str(port.get("signature") or "()").strip()
+            raw_syms = port.get("symbols")
+            syms = [str(s).strip() for s in raw_syms if _is_nonempty_str(s)] if isinstance(raw_syms, list) else []
+            if not syms:
+                syms = [pname]
+            pop = str(port.get("op") or mop)
+            if pop not in _VALID_OPS:
+                pop = mop
+            ports_out.append({
+                "name": pname,
+                "signature": psig,
+                "symbols": syms,
+                "op": pop,
+                "breaking": bool(port.get("breaking", False)),
+                "leaves": [leaf_id],
+            })
+        if mop != "remove" and not ports_out:
+            ports_out.append({
+                "name": f"{safe_archify_id(mid)}_api",
+                "signature": "()",
+                "symbols": [mid],
+                "op": mop,
+                "breaking": False,
+                "leaves": [leaf_id],
+            })
+        return {
+            "id": mid,
+            "label": _safe_module_label(str(comp.get("label") or comp.get("name") or mid), "模块"),
+            "path_prefix": str(comp.get("path_prefix") or comp.get("code_path") or f"model/{mid}.json").strip(),
+            "role": str(comp.get("role") or comp.get("responsibility") or mid).strip(),
+            "op": mop,
+            "ports": ports_out,
+            "leaves": [leaf_id],
+        }
+
+    for comp in sorted(
+        (c for c in (arch.get("components") or []) if isinstance(c, dict)),
+        key=lambda c: str(c.get("id") or ""),
+    ):
+        built = _build_mod(comp)
+        if built is not None:
+            modules_out.append(built)
+
+    for rcomp in sorted(removed_comps, key=lambda c: str(c.get("id") or "")):
+        built = _build_mod(rcomp, forced_op="remove")
+        if built is not None:
+            modules_out.append(built)
+
+    if not modules_out:
+        modules_out.append({
+            "id": "target_module",
+            "label": "目标模块",
+            "path_prefix": "model/target.json",
+            "role": "承载选定模型目标",
+            "op": "modify",
+            "ports": [
+                {
+                    "name": "target_api",
+                    "signature": "()",
+                    "symbols": ["target_module"],
+                    "op": "modify",
+                    "breaking": False,
+                    "leaves": [first_leaf_id],
+                }
+            ],
+            "leaves": [first_leaf_id],
+        })
+        seen_mod_ids.add("target_module")
+
+    edges_out: list[dict] = []
+    active_pairs: set[tuple[str, str]] = set()
+    for edge in arch.get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        src = str(edge.get("from") or "").strip()
+        dst = str(edge.get("to") or "").strip()
+        if not src or not dst or src == dst or src not in seen_mod_ids or dst not in seen_mod_ids:
+            continue
+        ekey = f"{src}->{dst}"
+        eop = str(edge_ops.get(ekey) or edge_ops.get(f"edge:{ekey}") or edge.get("op") or "keep")
+        if eop not in _VALID_OPS:
+            eop = "keep"
+        if eop != "remove":
+            active_pairs.add((src, dst))
+        edges_out.append({
+            "from": src,
+            "to": dst,
+            "contract": str(edge.get("contract") or f"{src}_{dst}_api").strip(),
+            "reason": str(edge.get("reason") or "模型声明依赖").strip(),
+            "op": eop,
+            "leaves": [comp_to_leaf.get(src, first_leaf_id)],
+        })
+
+    forbidden_out: list[dict] = []
+    for fe in arch.get("forbidden_edges") or []:
+        if not isinstance(fe, dict):
+            continue
+        src = str(fe.get("from") or "").strip()
+        dst = str(fe.get("to") or "").strip()
+        if not src or not dst or src not in seen_mod_ids or dst not in seen_mod_ids:
+            continue
+        if (src, dst) in active_pairs:
+            continue
+        forbidden_out.append({
+            "from": src,
+            "to": dst,
+            "reason": str(fe.get("reason") or "禁止跨界依赖").strip(),
+        })
+
+    default_owner = modules_out[0]["id"]
+    state_out: list[dict] = []
+    seen_state_ids: set[str] = set()
+    for s_idx, st in enumerate(arch.get("state_ownership") or [], start=1):
+        if not isinstance(st, dict):
+            continue
+        sid = str(st.get("id") or f"state_{s_idx}").strip()
+        if not sid or sid in seen_state_ids:
+            continue
+        seen_state_ids.add(sid)
+        skind = str(st.get("kind") or "authority").strip()
+        if skind not in _VALID_OWNERSHIP_KINDS:
+            skind = "authority"
+        owner = str(st.get("owner_module") or default_owner).strip()
+        if owner not in seen_mod_ids:
+            owner = default_owner
+        sop = str(state_ops.get(sid) or st.get("op") or "keep")
+        if sop not in _VALID_OPS:
+            sop = "keep"
+        fallback_meta = "project_model" if skind == "projection" else "-"
+        derived = str(st.get("derived_from") or fallback_meta).strip()
+        invalidated = str(st.get("invalidated_by") or fallback_meta).strip()
+        rebuilt = str(st.get("rebuilt_by") or fallback_meta).strip()
+        if skind == "projection":
+            derived = "project_model" if derived == "-" else derived
+            invalidated = "model_delta" if invalidated == "-" else invalidated
+            rebuilt = "compile_target" if rebuilt == "-" else rebuilt
+        state_out.append({
+            "id": sid,
+            "kind": skind,
+            "carrier": str(st.get("carrier") or "openspec/model/manifest.json").strip(),
+            "owner_module": owner,
+            "op": sop,
+            "derived_from": derived,
+            "invalidated_by": invalidated,
+            "rebuilt_by": rebuilt,
+            "leaves": [comp_to_leaf.get(owner, first_leaf_id)],
+        })
+
+    if not state_out:
+        state_out.append({
+            "id": "state_project_model",
+            "kind": "authority",
+            "carrier": "openspec/model/manifest.json",
+            "owner_module": default_owner,
+            "op": "keep",
+            "derived_from": "-",
+            "invalidated_by": "-",
+            "rebuilt_by": "-",
+            "leaves": [first_leaf_id],
+        })
+
+    return {
+        "strict_edges": True,
+        "modules": modules_out,
+        "edges": edges_out,
+        "forbidden_edges": forbidden_out,
+        "state_ownership": state_out,
+    }
+
+
+def _compile_core_logic(target_model: dict, first_leaf_id: str, modules: list[dict]) -> dict:
+    raw_domains = target_model.get("domains") if isinstance(target_model.get("domains"), dict) else {}
+    primary_mod = modules[0]["id"] if modules else "target_module"
+    sequences: list[dict] = []
+    seen_seq_ids: set[str] = set()
+    for did in sorted(raw_domains.keys()):
+        dobj = raw_domains[did] if isinstance(raw_domains[did], dict) else {}
+        for mech in dobj.get("mechanisms") or []:
+            if not isinstance(mech, dict) or not _is_nonempty_str(mech.get("id")):
+                continue
+            mid = str(mech["id"]).strip()
+            if mid in seen_seq_ids:
+                continue
+            seen_seq_ids.add(mid)
+            title = str(mech.get("title") or mid).strip()
+            sequences.append({
+                "id": mid,
+                "title": title,
+                "participants": ["User", primary_mod],
+                "shared_prefix": [{"from": "User", "to": primary_mod, "action": "提交已确认目标"}],
+                "fork": {
+                    "divergence_point": "基线与选定目标变更对照",
+                    "divergence_label": "目标变更",
+                    "merge_label": "汇合确认",
+                    "guard_before": "沿用既有基线",
+                    "branch_before": [{"from": primary_mod, "to": "User", "action": "保留旧模型行为"}],
+                    "guard_after": "应用选定目标",
+                    "branch_after": [{"from": primary_mod, "to": "User", "action": f"执行 {title}"}],
+                    "equivalence": "behavioral_change",
+                },
+                "shared_suffix": [{"from": primary_mod, "to": "User", "action": "校验契约并回读"}],
+                "leaves": [first_leaf_id],
+            })
+
+    state_machines = [
+        {
+            "id": "SM-TARGET",
+            "title": "目标编译与定稿状态流转",
+            "states": ["DRAFT", "READY", "FINALIZED"],
+            "invariants": ["存在未解决冲突不得定稿", "纯排版变更无需重签"],
+            "transitions": [
+                {
+                    "id": "T0",
+                    "from_state": "DRAFT",
+                    "to_state": "READY",
+                    "event": "协同收敛",
+                    "guard": "无冲突且研究已合入",
+                    "action": "锁定基线与目标增量",
+                    "op": "add",
+                    "failure_post": {
+                        "disk": "保留原基线与协同状态",
+                        "memory": "丢弃未完成编译结果",
+                        "retry": "解决阻断后重试",
+                    },
+                    "leaves": [first_leaf_id],
+                },
+                {
+                    "id": "T1",
+                    "from_state": "READY",
+                    "to_state": "FINALIZED",
+                    "event": "签核校验",
+                    "guard": "摘要与契约校验通过",
+                    "action": "输出可执行计划",
+                    "op": "add",
+                    "failure_post": {
+                        "disk": "保留原基线与协同状态",
+                        "memory": "丢弃未完成编译结果",
+                        "retry": "核对摘要后重试",
+                    },
+                    "leaves": [first_leaf_id],
+                },
+            ],
+        }
+    ]
+    return {"sequences": sequences, "state_machines": state_machines}
+
+
+def _compile_adrs(collab_state: dict, target_model: dict, why_text: str, first_leaf_id: str) -> list[dict]:
+    adrs_out: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for td in sorted(
+        (t for t in (collab_state.get("tradeoffs") or []) if isinstance(t, dict) and t.get("status") == "resolved"),
+        key=lambda x: str(x.get("tradeoff_id") or ""),
+    ):
+        tid = str(td.get("tradeoff_id") or "").strip()
+        if not tid or tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        chosen = str(td.get("chosen_option") or "").strip() or tid
+        rejected = []
+        for opt in td.get("options") or []:
+            if not isinstance(opt, dict):
+                continue
+            oid = str(opt.get("id") or opt.get("label") or "").strip()
+            if oid and oid != chosen:
+                rejected.append({
+                    "option": str(opt.get("label") or oid).strip(),
+                    "reason": str(opt.get("reason") or f"未选定，采用 {chosen}").strip(),
+                })
+        if not rejected:
+            rejected.append({"option": "保持未决状态", "reason": "阻断计划定稿与签核"})
+        adrs_out.append({
+            "id": tid,
+            "title": str(td.get("title") or tid).strip(),
+            "decision": f"选定方案 {chosen}",
+            "rejected_alternatives": rejected,
+            "tradeoff": str(td.get("background") or "需绑定确认版本并在变更时重签。").strip(),
+            "high_risk": bool(td.get("blocking", False)),
+            "leaves": [first_leaf_id],
+        })
+
+    for dec in sorted(
+        (d for d in (target_model.get("decisions") or []) if isinstance(d, dict)),
+        key=lambda x: str(x.get("id") or ""),
+    ):
+        did = str(dec.get("id") or "").strip()
+        if not did or did in seen_ids:
+            continue
+        seen_ids.add(did)
+        adrs_out.append({
+            "id": did,
+            "title": str(dec.get("title") or did).strip(),
+            "decision": str(dec.get("decision") or dec.get("choice") or dec.get("title") or did).strip(),
+            "rejected_alternatives": [
+                {"option": "忽略模型决策约束", "reason": "导致执行计划与持久化模型脱节"}
+            ],
+            "tradeoff": str(dec.get("tradeoff") or "需同步维护依赖版本与摘要。").strip(),
+            "high_risk": bool(dec.get("high_risk", False)),
+            "leaves": [first_leaf_id],
+        })
+
+    if not adrs_out:
+        adrs_out.append({
+            "id": "ADR-1",
+            "title": "绑定持久化模型目标",
+            "decision": why_text,
+            "rejected_alternatives": [
+                {"option": "跳过模型绑定直接实施", "reason": "无法追溯基线、增量与高层决策"}
+            ],
+            "tradeoff": "需维护模型增量摘要与签核一致性。",
+            "high_risk": False,
+            "leaves": [first_leaf_id],
+        })
+    return adrs_out
+
+
+def _compile_contracts(
+    target_model: dict,
+    witness_script: str,
+    first_leaf_id: str,
+    all_leaf_ids: set[str],
+) -> list[dict]:
+    contracts_out: list[dict] = []
+    seen_ids: set[str] = set()
+    for c_idx, item in enumerate(
+        sorted(
+            (c for c in (target_model.get("constraints") or []) if isinstance(c, dict)),
+            key=lambda x: str(x.get("id") or ""),
+        ),
+        start=1,
+    ):
+        cid = str(item.get("id") or f"C{c_idx}").strip()
+        if cid in seen_ids:
+            cid = f"{cid}-{c_idx}"
+        seen_ids.add(cid)
+        kind = str(item.get("rule_kind") or item.get("kind") or "MUST").strip().upper()
+        if kind not in ("MUST", "MUST-NOT"):
+            kind = "MUST"
+        leaf_ref = str(item.get("leaf") or first_leaf_id).strip()
+        if leaf_ref != "-" and leaf_ref not in all_leaf_ids:
+            leaf_ref = first_leaf_id
+        witness = str(item.get("witness") or "test").strip()
+        if witness not in ("test", "detector", "unjudged"):
+            witness = "test"
+        contracts_out.append({
+            "id": cid,
+            "kind": kind,
+            "title": str(item.get("title") or cid).strip(),
+            "when": str(item.get("when") or item.get("statement") or "执行选定目标变更").strip(),
+            "then": str(item.get("then") or item.get("description") or item.get("statement") or "满足约束").strip(),
+            "witness": witness,
+            "leaf": leaf_ref,
+            "test": str(item.get("test") or "symptom_witness").strip(),
+            "command": str(item.get("command") or witness_script).strip(),
+            "red_log": "-",
+            "mutation": "-",
+            "require": str(item.get("require") or "-").strip() or "-",
+            "forbid": str(item.get("forbid") or "-").strip() or "-",
+        })
+
+    if not contracts_out:
+        contracts_out.append({
+            "id": "C1",
+            "kind": "MUST",
+            "title": "模型绑定与签核一致性",
+            "when": "编译选定目标生成执行计划",
+            "then": "签核摘要覆盖基线、增量及高层决策且无未解决冲突",
+            "witness": "test",
+            "leaf": first_leaf_id,
+            "test": "symptom_witness",
+            "command": witness_script,
+            "red_log": "-",
+            "mutation": "-",
+            "require": "-",
+            "forbid": "-",
+        })
+    return contracts_out
+
+
+def _compile_design_brief(
+    change_name: str,
+    why_text: str,
+    modules: list[dict],
+    core_logic: dict,
+    adrs: list[dict],
+    first_leaf_id: str,
+) -> dict:
+    diagram_ref = "SM-TARGET"
+    if core_logic.get("state_machines"):
+        diagram_ref = str(core_logic["state_machines"][0]["id"])
+    elif core_logic.get("sequences"):
+        diagram_ref = str(core_logic["sequences"][0]["id"])
+
+    brief_comps = [
+        {
+            "id": str(mod["id"]),
+            "name": _sanitize_brief_title(str(mod.get("label") or mod["id"]), 28, "目标模块"),
+            "responsibility": _sanitize_brief_text(str(mod.get("role") or "承载目标变更"), 140, "承载目标变更"),
+            "change": str(mod.get("op") or "keep"),
+        }
+        for mod in modules[:8]
+    ]
+    brief_tradeoffs = [
+        {
+            "adr_id": str(adr["id"]),
+            "topic": _sanitize_brief_title(str(adr.get("title") or adr["id"]), 240, "目标取舍"),
+            "chosen": _sanitize_brief_text(str(adr.get("decision") or "选定目标"), 240, "选定目标"),
+            "rejected": _sanitize_brief_text(
+                str((adr.get("rejected_alternatives") or [{}])[0].get("option") or "跳过绑定"),
+                240,
+                "跳过绑定",
+            ),
+            "impact": _sanitize_brief_text(str(adr.get("tradeoff") or "变更目标需重新签核"), 240, "变更目标需重新签核"),
+        }
+        for adr in adrs[:8]
+    ]
+    return {
+        "background_and_goals": {
+            "pain_point": _sanitize_brief_text("需要把已确认的持久化模型目标可靠编译为可执行计划。", 180, "需要绑定模型目标"),
+            "goal": _sanitize_brief_text(why_text, 180, f"完成变更 {change_name}"),
+            "scope_boundary": _sanitize_brief_text("仅编译选定目标并校验阻断条件，不绕过现有签核门禁。", 220, "仅编译选定目标"),
+        },
+        "conceptual_architecture": {
+            "overview": _sanitize_brief_text("先检查协同状态无阻断，再绑定基线与增量生成计划。", 220, "协同校验后编译计划"),
+            "components": brief_comps,
+            "walkthrough": [
+                {
+                    "title": "校验协同阻断项",
+                    "explanation": _sanitize_brief_text("确认无冲突、无未合入研究、无未决阻塞取舍与过期确认。", 200, "确认无未解决阻断项"),
+                },
+                {
+                    "title": "绑定摘要生成计划",
+                    "explanation": _sanitize_brief_text("将基线、增量及高层决策写入计划绑定并保持纯排版免重签。", 200, "生成绑定摘要并输出计划"),
+                },
+            ],
+        },
+        "core_algorithms": [
+            {
+                "id": "ALG-COMPILE",
+                "title": "目标绑定与定稿门禁",
+                "diagram_ref": diagram_ref,
+                "preconditions": _sanitize_brief_text("协同状态就绪且基线版本与选定增量匹配。", 220, "协同就绪且基线匹配"),
+                "core_mechanics": [
+                    _sanitize_brief_text("通过协同推导阻断未解决冲突与未合入研究。", 220, "阻断未解决冲突"),
+                    _sanitize_brief_text("剥离纯排版与时间戳字段后计算增量摘要。", 220, "计算稳定增量摘要"),
+                    _sanitize_brief_text("将绑定写入计划语义锁定面，更换目标触发重签。", 220, "绑定写入锁定面"),
+                ],
+                "invariants": _sanitize_brief_text("未解决冲突不得定稿；旧计划保持原语义摘要。", 240, "旧计划保持原语义摘要"),
+                "leaves": [first_leaf_id],
+            }
+        ],
+        "tradeoffs": brief_tradeoffs,
+    }
+
+
+def compile_target_to_plan(
+    base_model: dict,
+    collab_state: dict,
+    *,
+    candidate_id: str | None = None,
+    candidates: dict[str, dict] | None = None,
+    delta: dict | None = None,
+    change: str | None = None,
+    why: str | None = None,
+    witness_script: str = "harness/symptom_witness",
+    allow_test_touches: bool = False,
+    existing_plan: dict | None = None,
+    root: Path | str | None = None,
+) -> dict:
+    """将已收敛的协同态与选定候选目标编译为含 model_binding 的 OpenSpec v3 计划。"""
+    if not isinstance(base_model, dict):
+        raise ValueError("base_model 必须为 dict")
+    if not isinstance(collab_state, dict):
+        raise ValueError("collab_state 必须为 dict")
+    if existing_plan is not None and not isinstance(existing_plan, dict):
+        raise ValueError("existing_plan 必须为 dict")
+
+    base_rev = discovery_engine.compute_model_revision(base_model)
+    root_path = Path(root).resolve(strict=False) if root is not None else None
+    raw_selected = candidate_id if candidate_id is not None else collab_state.get("selected_candidate")
+    selected_cid = raw_selected.strip() if isinstance(raw_selected, str) and raw_selected.strip() else None
+
+    effective_candidates: dict[str, dict] = {}
+    if isinstance(candidates, dict):
+        effective_candidates = copy.deepcopy(candidates)
+    elif isinstance(collab_state.get("alternatives"), dict):
+        effective_candidates = copy.deepcopy(collab_state["alternatives"])
+
+    cands_for_actions = copy.deepcopy(effective_candidates)
+    if isinstance(delta, dict):
+        delta_key = selected_cid or str(delta.get("candidate_id") or "").strip() or "direct-delta"
+        if delta_key not in cands_for_actions:
+            cands_for_actions[delta_key] = copy.deepcopy(delta)
+
+    collab_for_actions = copy.deepcopy(collab_state)
+    if selected_cid and not collab_for_actions.get("selected_candidate"):
+        collab_for_actions["selected_candidate"] = selected_cid
+
+    actions = discovery_engine.derive_actions(
+        base_model,
+        collab_for_actions,
+        candidates=cands_for_actions if cands_for_actions else None,
+        fuse_halted=bool(collab_state.get("fuse_halted", False)),
+    )
+    blockers = _collect_blockers(actions)
+    if blockers:
+        raise PlanCompilationBlockedError(
+            f"计划编译受阻: {actions.get('summary') or actions.get('state')}",
+            blockers=blockers,
+            actions=actions,
+        )
+
+    change_name = str(
+        change
+        or (delta.get("change") if isinstance(delta, dict) else "")
+        or collab_state.get("change")
+        or (base_model.get("manifest") or {}).get("project")
+        or "model-change"
+    ).strip()
+
+    target_delta: dict
+    cand_res: dict | None = None
+    if isinstance(delta, dict):
+        target_delta = copy.deepcopy(delta)
+        if not selected_cid:
+            selected_cid = str(target_delta.get("candidate_id") or "").strip() or "direct-delta"
+    elif selected_cid is not None:
+        if selected_cid not in effective_candidates:
+            raise ValueError(f"未找到选定候选: {selected_cid}")
+        entry = effective_candidates[selected_cid]
+        if not isinstance(entry, dict):
+            raise ValueError(f"候选 {selected_cid} 必须为 dict")
+        if isinstance(entry.get("delta"), dict):
+            target_delta = copy.deepcopy(entry["delta"])
+        elif isinstance(entry.get("operations"), list):
+            target_delta = copy.deepcopy(entry)
+        elif isinstance(entry.get("model"), dict) and isinstance(entry.get("diff"), dict):
+            cand_res = {
+                "candidate_id": selected_cid,
+                "base_revision": str(entry.get("base_revision") or base_rev),
+                "candidate_revision": str(
+                    entry.get("candidate_revision")
+                    or discovery_engine.compute_model_revision(entry["model"])
+                ),
+                "model": copy.deepcopy(entry["model"]),
+                "diff": copy.deepcopy(entry["diff"]),
+                "impact": copy.deepcopy(entry.get("impact") or {}),
+            }
+            target_delta = _synthetic_delta_from_diff(entry["diff"], selected_cid, base_rev, change_name)
+        else:
+            raise ValueError(f"候选 {selected_cid} 缺少 delta/operations 或已物化 model+diff")
+    elif len(effective_candidates) == 1:
+        selected_cid = next(iter(effective_candidates.keys()))
+        entry = effective_candidates[selected_cid]
+        if isinstance(entry, dict) and isinstance(entry.get("delta"), dict):
+            target_delta = copy.deepcopy(entry["delta"])
+        elif isinstance(entry, dict) and isinstance(entry.get("operations"), list):
+            target_delta = copy.deepcopy(entry)
+        else:
+            target_delta = {
+                "schema_version": discovery_engine.DELTA_SCHEMA_VERSION,
+                "base_revision": base_rev,
+                "candidate_id": selected_cid,
+                "change": change_name,
+                "operations": [],
+            }
+    else:
+        target_delta = {
+            "schema_version": discovery_engine.DELTA_SCHEMA_VERSION,
+            "base_revision": base_rev,
+            "change": change_name,
+            "operations": [],
+        }
+
+    target_delta.setdefault("schema_version", discovery_engine.DELTA_SCHEMA_VERSION)
+    target_delta.setdefault("base_revision", base_rev)
+    target_delta.setdefault("change", change_name)
+    if selected_cid:
+        target_delta.setdefault("candidate_id", selected_cid)
+
+    if cand_res is None:
+        try:
+            cand_res = discovery_engine.create_candidate(
+                base_model,
+                target_delta,
+                candidate_id=selected_cid,
+                root=root_path,
+                strict_base_revision=True,
+            )
+        except (discovery_engine.StaleBaseRevisionError, discovery_engine.DeltaConflictError) as exc:
+            raise PlanCompilationBlockedError(
+                f"计划编译受阻: {exc}",
+                blockers=[{"kind": "conflict", "code": getattr(exc, "code", "delta_error"), "detail": str(exc)}],
+                actions=actions,
+            ) from exc
+
+    target_model = cand_res["model"]
+    target_revision = str(cand_res["candidate_revision"])
+    diff = cand_res.get("diff") if isinstance(cand_res.get("diff"), dict) else {}
+
+    clean_delta = _strip_presentation_keys(target_delta)
+    high_level_decisions = _extract_high_level_decisions(collab_state, target_model)
+    confirmed_targets = _extract_confirmed_targets(collab_state)
+    model_binding = normalize_model_binding({
+        "schema_version": MODEL_BINDING_SCHEMA_VERSION,
+        "base_revision": base_rev,
+        "selected_candidate": selected_cid,
+        "target_revision": target_revision,
+        "delta_digest": compute_delta_digest(clean_delta),
+        "model_delta": clean_delta,
+        "high_level_decisions": high_level_decisions,
+        "confirmed_targets": confirmed_targets,
+    })
+
+    why_text = str(
+        why
+        or (target_model.get("overview") or {}).get("goal")
+        or (target_model.get("overview") or {}).get("summary")
+        or f"依据已确认目标 {selected_cid or target_revision[:8]} 编译执行计划。"
+    ).strip()
+
+    if existing_plan is not None:
+        compiled = copy.deepcopy(existing_plan)
+        compiled.setdefault("schema_version", 3)
+        if change is not None:
+            compiled["change"] = change_name
+        if why is not None:
+            compiled["why"] = why_text
+        compiled["model_binding"] = model_binding
+        return normalize_plan(compiled)
+
+    user_quotes: list[dict] = []
+    for item in collab_state.get("contributions") or []:
+        if isinstance(item, dict) and _is_nonempty_str(item.get("raw_quote")):
+            user_quotes.append({"id": f"S{len(user_quotes) + 1}", "quote": str(item["raw_quote"])})
+    if not user_quotes:
+        user_quotes.append({"id": "S1", "quote": why_text})
+
+    domains_out, all_leaf_ids, first_leaf_id, comp_to_leaf = _compile_domains_and_leaves(
+        target_model, witness_script, bool(allow_test_touches), root_path
+    )
+    arch_out = _compile_architecture(target_model, diff, comp_to_leaf, first_leaf_id)
+    core_logic_out = _compile_core_logic(target_model, first_leaf_id, arch_out["modules"])
+    adrs_out = _compile_adrs(collab_state, target_model, why_text, first_leaf_id)
+    contracts_out = _compile_contracts(target_model, witness_script, first_leaf_id, all_leaf_ids)
+    brief_out = _compile_design_brief(change_name, why_text, arch_out["modules"], core_logic_out, adrs_out, first_leaf_id)
+
+    compiled = {
+        "schema_version": 3,
+        "change": change_name,
+        "why": why_text,
+        "allow_test_touches": bool(allow_test_touches),
+        "expected_breaks": [],
+        "symptom": {
+            "user_quotes": user_quotes,
+            "witness_script": witness_script,
+            "anchor_test": {
+                "command": witness_script,
+                "test_cases": ["symptom_witness"],
+                "red_log": "acceptance/red/symptom.log",
+            },
+            "must_answer_no": {
+                "question": "是否允许绕过已确认的模型目标或未解决冲突直接定稿？",
+                "answer": "不会。仅在协同无阻断且摘要校验通过后定稿执行。",
+            },
+        },
+        "adrs": adrs_out,
+        "domains": domains_out,
+        "contracts": contracts_out,
+        "architecture": arch_out,
+        "core_logic": core_logic_out,
+        "design_brief": brief_out,
+        "model_binding": model_binding,
+    }
+    return normalize_plan(compiled)
 
 
 def main(argv=None) -> int:

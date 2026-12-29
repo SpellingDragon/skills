@@ -29,6 +29,7 @@ if SCRIPTS_DIR not in sys.path:
 
 import antipattern  # noqa: E402
 import comments  # noqa: E402
+import discovery_engine  # noqa: E402
 import ephemeral_engine  # noqa: E402
 import leaf  # noqa: E402
 import logical_view  # noqa: E402
@@ -120,6 +121,21 @@ STEP_TASK_ROUTING = {
         "HUMAN_VIA_OMEGA",
         None,
         "法定停点（◉）：全部工单、双树校准与铁律内化均已就绪；请呈交人类明示确认后执行 osmp fold <change-dir> 完成定长状态折叠与零负债沙箱焚毁。",
+    ),
+    "OMEGA_PLAN_COMPILE": (
+        "OMEGA",
+        None,
+        "主代理履行 Ω 职责：协作缺口已清零且无阻断项，请将已对齐的变更增量/需求编译为 plan.json 后重跑 osmp step。",
+    ),
+    "HUMAN_OR_OMEGA_MODEL_DECISION": (
+        "HUMAN_VIA_OMEGA",
+        None,
+        "存在未合入研究、候选冲突、过期确认或阻塞取舍；请先通过 osmp model diff/preview/research/contribute 闭合阻断项后再编译或签核。",
+    ),
+    "SUBAGENT_MODEL_RESEARCH": (
+        "SUBAGENT",
+        None,
+        "存在阻塞决策的进行中研究任务；请完成采集与显式合入（或终止）后重跑 osmp step。",
     ),
 }
 
@@ -720,6 +736,154 @@ def cmd_feedback(change_dir, feedback_input, repo_root=None) -> tuple[int, list[
     return 0, lines, "\n".join(["FEEDBACK: RECORDED", *lines]) + "\n"
 
 
+def _collab_state_path(cdir: Path) -> Path:
+    return cdir / discovery_engine.MODEL_DIR_REL / discovery_engine.COLLAB_FILENAME
+
+
+def _has_collab_state(cdir: Path) -> bool:
+    return _collab_state_path(cdir).is_file()
+
+
+def _publish_recovery_lines(repo: Path, pub_state: dict | None = None) -> list[str]:
+    info = pub_state if isinstance(pub_state, dict) else ephemeral_engine.model_fold.inspect_publish_state(repo)
+    needs = bool(info.get("needs_recovery") or info.get("publish_needs_recovery"))
+    if not needs:
+        return []
+    validate_sh_abs = str((Path(SCRIPTS_DIR) / "validate.sh").resolve())
+    vq = shlex.quote(validate_sh_abs)
+    rq = shlex.quote(str(repo.resolve()))
+    lines = ["PUBLISH_NEEDS_RECOVERY: true"]
+    pub_id = str(info.get("publish_id") or "").strip()
+    if pub_id:
+        lines.append(f"PUBLISH_ID: {pub_id}")
+    lines.append(f"PUBLISH_RECOVERY_CMD: bash {vq} osmp model recover --root {rq}")
+    return lines
+
+
+def _load_disk_candidate_deltas(cdir: Path) -> dict[str, dict]:
+    cand_dir = cdir / "model" / "candidates"
+    if not cand_dir.is_dir():
+        return {}
+    found: dict[str, dict] = {}
+    for fpath in sorted(cand_dir.glob("*.json")):
+        if not fpath.is_file():
+            continue
+        try:
+            raw = json.loads(fpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            found[fpath.stem] = raw
+    return found
+
+
+def _derive_change_collab_actions(
+    cdir: Path,
+    repo: Path,
+    *,
+    fuse_halted: bool = False,
+) -> tuple[dict, dict]:
+    base_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
+    collab_state = discovery_engine.load_collaboration_state(cdir)
+    candidates = dict(collab_state.get("alternatives") or {})
+    candidates.update(_load_disk_candidate_deltas(cdir))
+    derived = discovery_engine.derive_actions(
+        base_model,
+        collab_state,
+        candidates=candidates if candidates else None,
+        fuse_halted=fuse_halted,
+    )
+    return collab_state, derived
+
+
+def _format_model_collab_blockers(cdir: Path, repo: Path) -> list[str]:
+    if not _has_collab_state(cdir):
+        return []
+    try:
+        _state, derived = _derive_change_collab_actions(cdir, repo, fuse_halted=False)
+    except Exception as exc:
+        return [f"MODEL_COLLAB_BLOCKERS: 协作态解析失败 ({exc})"]
+    items: list[str] = []
+    for merge in derived.get("pending_research_merges") or []:
+        rid = str(merge.get("research_id") or "")
+        topic = str(merge.get("topic") or "")
+        tag = "late" if merge.get("late_arrival") else "pending_merge"
+        items.append(f"research:{rid}({tag}:{topic})")
+    for conflict in derived.get("conflicts") or []:
+        items.append(f"conflict:{conflict.get('code', '')}@{conflict.get('object_id', '')}")
+    for stale in derived.get("stale_confirmations") or []:
+        items.append(f"stale_confirmation:{stale.get('target_id', '')}")
+    for bq in derived.get("blocking_questions") or []:
+        items.append(f"question:{bq.get('tradeoff_id', '')}:{bq.get('title', '')}")
+    if not items:
+        return []
+    return [
+        f"MODEL_COLLAB_BLOCKERS: {len(items)} ({'; '.join(items)})",
+        f"MODEL_COLLAB_STATE: {derived.get('state', '')}",
+    ]
+
+
+def _cmd_step_model_discovery(
+    cdir: Path,
+    repo: Path,
+    *,
+    pub_state: dict | None = None,
+) -> tuple[int, list[str], str]:
+    lines: list[str] = []
+    try:
+        _collab_state, derived = _derive_change_collab_actions(cdir, repo, fuse_halted=False)
+    except Exception as exc:
+        lines.append(f"FAIL model:协作态加载失败 {exc}")
+        out = _format_with_diagnosis(
+            _routing_header("STATE: MODEL_DISCOVERY (INVALID)", "HUMAN_OR_OMEGA_MODEL_DECISION"),
+            lines,
+        )
+        return 1, lines, out
+
+    dstate = str(derived.get("state") or "READY_TO_COMPILE")
+    if dstate == "READY_TO_COMPILE":
+        task_type = "OMEGA_PLAN_COMPILE"
+    elif dstate == "RESEARCH_IN_PROGRESS":
+        task_type = "SUBAGENT_MODEL_RESEARCH"
+    else:
+        task_type = "HUMAN_OR_OMEGA_MODEL_DECISION"
+
+    bq_list = derived.get("blocking_questions") or []
+    merge_list = derived.get("pending_research_merges") or []
+    indep_list = derived.get("independent_actions") or []
+    conflicts = derived.get("conflicts") or []
+    stale_confs = derived.get("stale_confirmations") or []
+
+    out_lines = [
+        *_routing_header(f"STATE: MODEL_DISCOVERY ({dstate})", task_type),
+        f"CHANGE: {cdir.name}",
+        *_publish_recovery_lines(repo, pub_state),
+        f"READY_TO_COMPILE: {str(bool(derived.get('ready_to_compile'))).lower()}",
+        f"BLOCKING_QUESTIONS: {len(bq_list)}",
+    ]
+    for bq in bq_list:
+        out_lines.append(f"  - [{bq.get('tradeoff_id', '')}] {bq.get('title', '')}")
+    out_lines.append(f"PENDING_RESEARCH_MERGES: {len(merge_list)}")
+    for mg in merge_list:
+        late_flag = "late=true" if mg.get("late_arrival") else "late=false"
+        out_lines.append(f"  - [{mg.get('research_id', '')}] {mg.get('topic', '')} ({late_flag})")
+    out_lines.append(f"INDEPENDENT_ACTIONS: {len(indep_list)}")
+    for act in indep_list:
+        ref_id = act.get("research_id") or act.get("task_id") or ""
+        label = act.get("topic") or act.get("title") or ""
+        out_lines.append(f"  - {act.get('action', '')}: {ref_id} {label}".rstrip())
+    if conflicts:
+        out_lines.append(f"MODEL_CONFLICTS: {len(conflicts)}")
+        for cf in conflicts:
+            out_lines.append(f"  - [{cf.get('code', '')}] {cf.get('object_id', '')}: {cf.get('detail', '')}")
+    if stale_confs:
+        out_lines.append(f"STALE_CONFIRMATIONS: {len(stale_confs)}")
+        for sc in stale_confs:
+            out_lines.append(f"  - {sc.get('target_id', '')}: {sc.get('status', '')}")
+    out_lines.append(f"SUMMARY: {derived.get('summary', '')}")
+    return 0, lines, "\n".join(out_lines) + "\n"
+
+
 def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
     """v3 六态与硬熔断纯函数步进渲染，返回 (rc, lines, rendered_output)。"""
     rc, v3_lines, meta = ephemeral_engine.derive_v3_step_state(str(cdir), repo_root=str(repo))
@@ -748,6 +912,8 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
         out = _format_with_diagnosis(out_lines, v3_lines) if v3_lines else "\n".join(out_lines) + "\n"
         return rc, v3_lines, out
 
+    common_meta.extend(_publish_recovery_lines(repo, meta))
+
     if state == "S0_NEED_PROBE":
         out_lines = [
             *header,
@@ -760,6 +926,8 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
 
     if state == "S1_DIFF_PLAN_AND_SIGN":
         substate = meta.get("substate", "")
+        if substate == "PLAN_MISSING" and _has_collab_state(cdir):
+            return _cmd_step_model_discovery(cdir, repo, pub_state=meta)
         if substate in ("PLAN_MISSING", "PLAN_PARSE_ERROR", "PLAN_INVALID"):
             if substate == "PLAN_MISSING" and not v3_lines:
                 fail(
@@ -788,6 +956,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
         cmds = _resolved_cli_commands(cdir, sha, ack_mask)
         review_cmd = cmds["review_cmd"]
         sign_cmd_masked = cmds["sign_cmd"].replace(shlex.quote(ack_mask), ack_mask)
+        collab_blockers = _format_model_collab_blockers(cdir, repo)
         out_lines = [
             *header,
             *common_meta,
@@ -799,6 +968,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
             f"REVIEW_VIEW: {cdir / 'LOGICAL_PLAN.html'}",
             f"REVIEW_SERVER_ACTION: {review_cmd}",
             f"OFFLINE_SIGN_FALLBACK: {sign_cmd_masked}",
+            *collab_blockers,
         ]
         if substate == "DRIFTED":
             locked_sha = meta.get("locked_sha256") or "<缺失>"
@@ -879,6 +1049,13 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
                 for hb in hard_blocks
             )
             out_lines.append(f"HARD_BLOCKS: {hb_summary}")
+        missing_pv = meta.get("missing_proven_verifiers") or []
+        if missing_pv:
+            preview = ", ".join(missing_pv[:8]) + (f" (+{len(missing_pv) - 8} more)" if len(missing_pv) > 8 else "")
+            out_lines.append(
+                f"MISSING_PROVEN_VERIFIERS: count={len(missing_pv)} orders=[{preview}] "
+                "(synth will mount read-only fallback package tests for touched files unless OSMP_SYNTH_FALLBACK_PKG_TEST=0)"
+            )
         ckpt_summary = ephemeral_engine.load_synth_checkpoint_summary(cdir, repo_root=repo)
         mutant_count = 0
         if ckpt_summary is not None and int(ckpt_summary.get("total_mutants") or 0) > 0:
@@ -1075,7 +1252,27 @@ def cmd_step(change_dir, repo_root=None, force_v3: bool = False) -> tuple:
     if _is_v3_change(cdir, force_v3=force_v3):
         return _cmd_step_v3(cdir, repo)
 
+    has_collab = _has_collab_state(cdir)
+    pub_state = ephemeral_engine.model_fold.inspect_publish_state(repo) if has_collab else None
+    if has_collab:
+        halted_stage, fail_cnt = ephemeral_engine.consecutive_failures(cdir)
+        if halted_stage is not None:
+            validate_sh_abs = str((Path(SCRIPTS_DIR) / "validate.sh").resolve())
+            vq = shlex.quote(validate_sh_abs)
+            cq = shlex.quote(str(cdir.resolve()))
+            out_lines = [
+                *_routing_header("STATE: FUSE_HALTED", "HUMAN_FUSE_INTERVENTION"),
+                f"CHANGE: {cdir.name}",
+                f"HALTED_STAGE: {halted_stage}",
+                f"CONSECUTIVE_FAILURES: {fail_cnt}",
+                f"MAX_RETRY: {ephemeral_engine.MAX_RETRY}",
+                f"RESET_CMD: bash {vq} osmp step {cq} --reset-fuse",
+            ]
+            return 1, lines, "\n".join(out_lines) + "\n"
+
     if not (cdir / "plan.json").is_file() and not (cdir / "plan.yaml").is_file():
+        if has_collab:
+            return _cmd_step_model_discovery(cdir, repo, pub_state=pub_state)
         fail(lines, f"osmp:未找到 plan.json 或 plan.yaml ({rel_cdir})", "osmp:计划缺失")
         out = _format_with_diagnosis(_routing_header("STATE: S2_PLAN_BLOCKED", "OMEGA_PLAN_REPAIR"), lines)
         return 1, lines, out
@@ -1124,6 +1321,7 @@ def cmd_step(change_dir, repo_root=None, force_v3: bool = False) -> tuple:
         review_cmd = cmds["review_cmd"]
         sign_cmd_masked = cmds["sign_cmd"].replace(shlex.quote(ack_mask), ack_mask)
         ok(lines, "osmp:等待人类在 LOGICAL_PLAN.html 逐项勾选审阅焦点并签字", "osmp:待签字检查点")
+        extra_lines = [*(_publish_recovery_lines(repo, pub_state) if has_collab else []), *(_format_model_collab_blockers(cdir, repo) if has_collab else [])]
         out = "\n".join([
             *_routing_header("STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)", "HUMAN_SIGN_CHECKPOINT"),
             f"CHANGE: {plan['change']}",
@@ -1132,6 +1330,7 @@ def cmd_step(change_dir, repo_root=None, force_v3: bool = False) -> tuple:
             f"REVIEW_UNITS: {len(units)}",
             f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html",
             f"REVIEW_SERVER_CMD: {review_cmd}",
+            *extra_lines,
             f"ACTION_REQUIRED: 请启动本地审阅服务在图上勾选全部 {len(units)} 个决策单元（覆盖 {len(checkpoints)} 项审阅焦点）后一键直签，或执行绝对路径静态签字命令：",
             f"  {review_cmd}",
             f"  {sign_cmd_masked}",
@@ -1153,6 +1352,7 @@ def cmd_step(change_dir, repo_root=None, force_v3: bool = False) -> tuple:
             "osmp:签字快照漂移",
         )
         _append_diagnostics_log(cdir, lines)
+        extra_lines = [*(_publish_recovery_lines(repo, pub_state) if has_collab else []), *(_format_model_collab_blockers(cdir, repo) if has_collab else [])]
         header = [
             *_routing_header("STATE: S5_HUMAN_CHECKPOINT (DRIFTED)", "HUMAN_DRIFT_RULING"),
             f"CHANGE: {plan['change']}",
@@ -1162,6 +1362,7 @@ def cmd_step(change_dir, repo_root=None, force_v3: bool = False) -> tuple:
             f"REVIEW_UNITS: {len(units)}",
             f"LOGICAL_PLAN_HTML: {rel_cdir}/LOGICAL_PLAN.html",
             f"REVIEW_SERVER_CMD: {review_cmd}",
+            *extra_lines,
             f"RECOVER_OR_RESIGN: 请启动本地审阅服务重新在图上勾选全部 {len(units)} 个决策单元（覆盖 {len(checkpoints)} 项审阅焦点）一键重签，或执行绝对路径静态重签命令：",
             f"  {review_cmd}",
             f"  {sign_cmd_masked}",
@@ -1375,6 +1576,287 @@ class _ReviewHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def _validate_review_token(headers, payload: dict, token: str) -> bool:
+    header_tok = headers.get("X-OSMP-Token")
+    has_body_tok = "token" in payload
+    body_tok = payload.get("token") if has_body_tok else None
+    if header_tok is not None and has_body_tok:
+        return (
+            isinstance(header_tok, str)
+            and isinstance(body_tok, str)
+            and bool(header_tok)
+            and bool(body_tok)
+            and secrets.compare_digest(header_tok, token)
+            and secrets.compare_digest(body_tok, token)
+        )
+    if header_tok is not None:
+        return (
+            isinstance(header_tok, str)
+            and bool(header_tok)
+            and secrets.compare_digest(header_tok, token)
+        )
+    if has_body_tok:
+        return (
+            isinstance(body_tok, str)
+            and bool(body_tok)
+            and secrets.compare_digest(body_tok, token)
+        )
+    return False
+
+
+def _load_or_init_collab(
+    cdir: Path,
+    repo: Path,
+    *,
+    mode: str = "single_request",
+    contributor: str = "user",
+) -> tuple[dict, dict, bool]:
+    base_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
+    if _has_collab_state(cdir):
+        return base_model, discovery_engine.load_collaboration_state(cdir), False
+    plan_obj = None
+    if (cdir / "plan.json").is_file() or (cdir / "plan.yaml").is_file():
+        try:
+            plan_obj = plan_ir.load_plan(str(cdir))
+        except Exception:
+            plan_obj = None
+    state = discovery_engine.init_collaboration(
+        base_model,
+        change=cdir.name,
+        mode=mode,
+        contributor=contributor,
+        plan=plan_obj,
+    )
+    return base_model, state, True
+
+
+def _compute_model_object_hashes(by_id: dict[str, dict]) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for oid, obj in sorted(by_id.items()):
+        if not isinstance(obj, dict):
+            continue
+        prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
+        sha = str(prov.get("content_sha256") or obj.get("content_sha256") or "").strip()
+        if not sha:
+            sha = discovery_engine.compute_content_sha256(obj)
+        hashes[str(oid)] = sha
+    return hashes
+
+
+def _resolve_model_feedback_context(repo: Path, cdir: Path | None) -> tuple[dict | None, str, dict[str, str] | None, set[str] | None]:
+    manifest_path = repo / discovery_engine.MODEL_DIR_REL / "manifest.json"
+    if manifest_path.is_file():
+        base_model = discovery_engine.load_model(repo, allow_empty=False, validate=False)
+        rev = discovery_engine.compute_model_revision(base_model)
+        idx = discovery_engine.index_model(base_model)
+        by_id = idx["by_id"]
+        return base_model, rev, _compute_model_object_hashes(by_id), set(by_id.keys())
+
+    if cdir is not None and ((cdir / "plan.json").is_file() or (cdir / "plan.yaml").is_file()):
+        plan = plan_ir.load_plan(str(cdir))
+        binding = plan_ir.plan_model_binding_of(plan) if hasattr(plan_ir, "plan_model_binding_of") else None
+        if isinstance(binding, dict) and str(binding.get("base_revision") or "").strip():
+            rev = str(binding["base_revision"]).strip()
+        else:
+            rev = plan_ir.semantic_hash(plan)
+        return None, rev, None, None
+
+    empty = discovery_engine.load_model(repo, allow_empty=True, validate=False)
+    return empty, discovery_engine.compute_model_revision(empty), {}, None
+
+
+def _handle_model_feedback_request(
+    repo: Path,
+    feedback_dir: Path,
+    payload: dict,
+) -> tuple[int, dict]:
+    try:
+        base_model, current_rev, obj_hashes, valid_ids = _resolve_model_feedback_context(repo, feedback_dir)
+    except Exception as exc:
+        return 400, {"ok": False, "code": "MODEL_LOAD_FAILED", "error": str(exc)}
+
+    valid_ok, http_status, msg, normalized = logical_view.validate_model_feedback_payload(
+        payload,
+        current_revision=current_rev,
+        current_object_hashes=obj_hashes,
+        valid_object_ids=valid_ids,
+    )
+    if (
+        not valid_ok
+        and http_status == 409
+        and "STALE_OBJECT_VERSION" in msg
+        and base_model is not None
+        and isinstance(obj_hashes, dict)
+    ):
+        oid = str(payload.get("object_id") or "").strip()
+        exp_sha = str(payload.get("expected_content_sha256") or "").strip()
+        if oid and exp_sha:
+            proj = logical_view.model_projection.project_views(base_model, mode="project", root=repo)
+            view_hashes = logical_view._compute_object_content_hashes(proj.get("navigation") or {})
+            if view_hashes.get(oid) == exp_sha and oid in obj_hashes:
+                aligned = dict(payload)
+                aligned["expected_content_sha256"] = obj_hashes[oid]
+                valid_ok, http_status, msg, normalized = logical_view.validate_model_feedback_payload(
+                    aligned,
+                    current_revision=current_rev,
+                    current_object_hashes=obj_hashes,
+                    valid_object_ids=valid_ids,
+                )
+    if not valid_ok:
+        code = msg.split(":", 1)[0].strip() if ":" in msg else "INVALID_PAYLOAD"
+        return http_status, {
+            "ok": False,
+            "code": code,
+            "error": msg,
+            **normalized,
+        }
+
+    if not _has_collab_state(feedback_dir):
+        model_for_init = base_model if base_model is not None else discovery_engine.load_model(repo, allow_empty=True, validate=False)
+        init_mode = str(normalized.get("mode") or "single_request")
+        if init_mode not in discovery_engine.ENTRY_MODES:
+            init_mode = "single_request"
+        init_state = discovery_engine.init_collaboration(
+            model_for_init,
+            change=feedback_dir.name,
+            mode=init_mode,
+            contributor=normalized["contributor"],
+        )
+        # 仅当 plan fallback 修订与空模型修订不同时对齐当前基线修订
+        init_state["base_revision"] = current_rev
+        discovery_engine.save_collaboration_state(feedback_dir, init_state)
+
+    ext_payload = {
+        k: v
+        for k, v in payload.items()
+        if k not in ("token", "action", "object_id", "base_revision", "raw_quote", "contributor")
+    }
+    for opt_k, opt_v in normalized.items():
+        if opt_k not in ("action", "object_id", "base_revision", "raw_quote", "contributor"):
+            ext_payload[opt_k] = opt_v
+
+    try:
+        receipt = discovery_engine.record_review_feedback(
+            feedback_dir,
+            object_id=normalized["object_id"],
+            base_revision=normalized["base_revision"],
+            action=normalized["action"],
+            raw_quote=normalized["raw_quote"],
+            contributor=normalized["contributor"],
+            payload=ext_payload,
+        )
+    except discovery_engine.StaleBaseRevisionError as exc:
+        err_code = "STALE_OBJECT_VERSION" if "object version" in str(exc).lower() else "STALE_REVISION"
+        return 409, {"ok": False, "code": err_code, "error": str(exc)}
+    except discovery_engine.QuestionCannotConfirmError as exc:
+        return 400, {"ok": False, "code": exc.code, "error": str(exc)}
+    except discovery_engine.CollaborationError as exc:
+        return 400, {"ok": False, "code": exc.code, "error": str(exc)}
+
+    return 200, {
+        "ok": True,
+        "status": "MODEL_FEEDBACK_RECORDED",
+        "revision": current_rev,
+        "feedback": receipt["feedback"],
+        "action_result": receipt["action_result"],
+        "state_paths": receipt["state_paths"],
+    }
+
+
+def _resolve_change_candidate_delta(
+    base_model: dict,
+    cdir: Path,
+    *,
+    root: Path,
+    candidate_id: str | None = None,
+) -> tuple[dict | None, str]:
+    if candidate_id is not None:
+        return discovery_engine.load_delta(cdir, candidate_id=candidate_id), f"candidate:{candidate_id}"
+    delta_file = cdir / "model" / "delta.json"
+    if delta_file.is_file():
+        return discovery_engine.load_delta(cdir), "delta.json"
+    if (cdir / "plan.json").is_file() or (cdir / "plan.yaml").is_file():
+        plan = plan_ir.load_plan(str(cdir))
+        return discovery_engine.delta_from_plan(base_model, plan, root=root), "plan.json"
+    return None, ""
+
+
+def _render_model_view_file(
+    base_model: dict,
+    *,
+    root: Path,
+    out_path: Path,
+    mode: str,
+    cdir: Path | None = None,
+    candidate_id: str | None = None,
+    focus_id: str | None = None,
+    require_delta: bool = False,
+) -> tuple[int, list[str], str, dict | None]:
+    target_model = None
+    delta_obj = None
+    collab_state = None
+    candidates_map = None
+    pkg = None
+
+    if cdir is not None:
+        if _has_collab_state(cdir):
+            collab_state = discovery_engine.load_collaboration_state(cdir)
+        disk_cands = _load_disk_candidate_deltas(cdir)
+        if disk_cands:
+            candidates_map = {}
+            for cid, d_raw in disk_cands.items():
+                try:
+                    candidates_map[cid] = discovery_engine.create_candidate(
+                        base_model,
+                        d_raw,
+                        candidate_id=cid,
+                        root=root,
+                        strict_base_revision=False,
+                        validate=False,
+                    )
+                except Exception:
+                    continue
+        if mode in ("change_review", "co_creation") or candidate_id is not None or require_delta:
+            try:
+                delta_obj, _src = _resolve_change_candidate_delta(
+                    base_model, cdir, root=root, candidate_id=candidate_id
+                )
+            except Exception:
+                if require_delta or candidate_id is not None:
+                    raise
+                delta_obj = None
+            if delta_obj is not None:
+                eff_cid = candidate_id or str(delta_obj.get("candidate_id") or "") or None
+                pkg = discovery_engine.create_candidate(
+                    base_model,
+                    delta_obj,
+                    candidate_id=eff_cid,
+                    root=root,
+                    strict_base_revision=False,
+                    validate=False,
+                )
+                target_model = pkg["model"]
+                if candidates_map is None:
+                    candidates_map = {pkg["candidate_id"]: pkg}
+                else:
+                    candidates_map[pkg["candidate_id"]] = pkg
+            elif require_delta:
+                raise FileNotFoundError(f"未在 {cdir} 找到候选 delta 或 plan.json")
+
+    rc, lines, rendered_path = logical_view.render_model_html(
+        base_model,
+        output_path=out_path,
+        mode=mode,
+        target_model=target_model,
+        delta=delta_obj,
+        collab_state=collab_state,
+        candidates=candidates_map,
+        focus_id=focus_id,
+        root=root,
+    )
+    return rc, lines, rendered_path, pkg
+
+
 def create_review_http_server(
     change_dir,
     repo_root=None,
@@ -1423,31 +1905,7 @@ def create_review_http_server(
             self._send_bytes(status_code, "text/html; charset=utf-8", html_text.encode("utf-8"))
 
         def _validate_session_token(self, payload: dict) -> bool:
-            header_tok = self.headers.get("X-OSMP-Token")
-            has_body_tok = "token" in payload
-            body_tok = payload.get("token") if has_body_tok else None
-            if header_tok is not None and has_body_tok:
-                return (
-                    isinstance(header_tok, str)
-                    and isinstance(body_tok, str)
-                    and bool(header_tok)
-                    and bool(body_tok)
-                    and secrets.compare_digest(header_tok, token)
-                    and secrets.compare_digest(body_tok, token)
-                )
-            if header_tok is not None:
-                return (
-                    isinstance(header_tok, str)
-                    and bool(header_tok)
-                    and secrets.compare_digest(header_tok, token)
-                )
-            if has_body_tok:
-                return (
-                    isinstance(body_tok, str)
-                    and bool(body_tok)
-                    and secrets.compare_digest(body_tok, token)
-                )
-            return False
+            return _validate_review_token(self.headers, payload, token)
 
         def do_GET(self):
             req_path = urllib.parse.urlsplit(self.path).path
@@ -1529,7 +1987,7 @@ def create_review_http_server(
 
         def do_POST(self):
             req_path = urllib.parse.urlsplit(self.path).path
-            if req_path not in ("/api/sign", "/api/rule", "/api/feedback"):
+            if req_path not in ("/api/sign", "/api/rule", "/api/feedback", "/api/model-feedback"):
                 self._send_json(404, {"ok": False, "error": f"not found: {req_path}"})
                 return
 
@@ -1561,6 +2019,14 @@ def create_review_http_server(
                         "diagnosis": diag,
                     })
                     return
+
+            if req_path == "/api/model-feedback":
+                with sign_lock:
+                    status_code, body_obj = _handle_model_feedback_request(repo, cdir, payload)
+                self._send_json(status_code, body_obj)
+                if once and status_code == 200:
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+                return
 
             if req_path == "/api/feedback":
                 with sign_lock:
@@ -1775,6 +2241,194 @@ def cmd_review_server(
     print(f"REVIEW_SERVER_URL: {url}", flush=True)
     print(f"LOGICAL_PLAN_HTML: {cdir / 'LOGICAL_PLAN.html'}", flush=True)
     print(f"REVIEW_HINT: 请在浏览器打开 {url} 完成图表原位点批并点击「一键批准签字」", flush=True)
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception as exc:
+            print(f"WARN: webbrowser.open skipped: {exc}", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0, lines, url
+
+
+def create_model_review_http_server(
+    change_dir=None,
+    *,
+    repo_root=None,
+    mode: str = "project",
+    candidate_id: str | None = None,
+    focus_id: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    once: bool = False,
+) -> tuple[ThreadingHTTPServer, str, str]:
+    """创建仅绑定本地回环接口的一次性令牌模型审阅 HTTP 服务（token 仅内存注入，绝不落盘）。"""
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"osmp model review 仅允许绑定回环地址 127.0.0.1/localhost，拒绝绑定: {host}")
+    if mode not in ("project", "co_creation", "change_review"):
+        raise ValueError(f"unsupported model review mode: {mode!r}")
+
+    cdir = Path(change_dir).resolve() if change_dir else None
+    if cdir is not None:
+        repo = _infer_repo_root(cdir, repo_root)
+        feedback_dir = cdir
+        html_path = repo / "openspec" / ".generated" / "changes" / cdir.name / f"{mode}.html"
+    else:
+        repo = Path(repo_root).resolve() if repo_root else Path.cwd().resolve()
+        feedback_dir = repo / "openspec" / ".generated" / "project-review"
+        html_path = repo / "openspec" / ".generated" / "project" / f"{mode}.html"
+
+    manifest_path = repo / discovery_engine.MODEL_DIR_REL / "manifest.json"
+    if not manifest_path.is_file() and cdir is None:
+        raise ValueError(f"未找到持久化项目模型: {manifest_path}")
+
+    base_model = discovery_engine.load_model(repo, allow_empty=(cdir is not None), validate=False)
+    r_rc, r_lines, rendered_out, _pkg = _render_model_view_file(
+        base_model,
+        root=repo,
+        out_path=html_path,
+        mode=mode,
+        cdir=cdir,
+        candidate_id=candidate_id,
+        focus_id=focus_id,
+        require_delta=False,
+    )
+    if r_rc != 0:
+        raise ValueError("\n".join(r_lines) or "model view render failed")
+    html_file = Path(rendered_out)
+    token = secrets.token_urlsafe(24)
+    req_lock = threading.Lock()
+
+    class _ModelReviewHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send_bytes(self, status_code: int, content_type: str, body: bytes):
+            self.send_response(status_code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def _send_json(self, status_code: int, payload_obj: dict):
+            raw = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status_code, "application/json; charset=utf-8", raw)
+
+        def _send_html(self, status_code: int, html_text: str):
+            self._send_bytes(status_code, "text/html; charset=utf-8", html_text.encode("utf-8"))
+
+        def do_GET(self):
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path not in ("", "/", "/index.html"):
+                self._send_json(404, {"ok": False, "error": f"not found: {req_path}"})
+                return
+            with req_lock:
+                try:
+                    cur_model = discovery_engine.load_model(repo, allow_empty=(cdir is not None), validate=False)
+                    cur_rev = discovery_engine.compute_model_revision(cur_model)
+                    rc_now, _ln_now, out_now, _p = _render_model_view_file(
+                        cur_model,
+                        root=repo,
+                        out_path=html_file,
+                        mode=mode,
+                        cdir=cdir,
+                        candidate_id=candidate_id,
+                        focus_id=focus_id,
+                        require_delta=False,
+                    )
+                    target_html = Path(out_now) if rc_now == 0 and out_now else html_file
+                except Exception:
+                    if not html_file.is_file():
+                        self._send_json(500, {"ok": False, "error": "model view render failed"})
+                        return
+                    cur_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
+                    cur_rev = discovery_engine.compute_model_revision(cur_model)
+                    target_html = html_file
+                raw_html = target_html.read_text(encoding="utf-8")
+            live_html = logical_view.inject_model_live_session(
+                raw_html,
+                session_token=token,
+                model_revision=cur_rev,
+                endpoint="/api/model-feedback",
+                mode=mode,
+            )
+            self._send_html(200, live_html)
+
+        def do_POST(self):
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path != "/api/model-feedback":
+                self._send_json(404, {"ok": False, "error": f"not found: {req_path}"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            raw_body = self.rfile.read(max(0, length))
+            try:
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except (UnicodeDecodeError, ValueError) as exc:
+                self._send_json(400, {"ok": False, "error": f"invalid JSON: {exc}"})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                return
+            if not _validate_review_token(self.headers, payload, token):
+                err_lines: list[str] = []
+                if fail(err_lines, "osmp:审阅会话令牌非法 拒绝未授权模型反馈请求 (✗R42)", "osmp:审阅会话令牌非法") != 0:
+                    self._send_json(403, {
+                        "ok": False,
+                        "code": "INVALID_TOKEN",
+                        "error": err_lines[0],
+                        "lines": err_lines,
+                        "diagnosis": antipattern.diagnose_lines(err_lines),
+                    })
+                    return
+            with req_lock:
+                status_code, body_obj = _handle_model_feedback_request(repo, feedback_dir, payload)
+            self._send_json(status_code, body_obj)
+            if once and status_code == 200:
+                threading.Thread(target=server.shutdown, daemon=True).start()
+
+    server = _ReviewHTTPServer((host, int(port)), _ModelReviewHandler)
+    actual_port = server.server_address[1]
+    url_host = "127.0.0.1" if host == "127.0.0.1" else "localhost"
+    url = f"http://{url_host}:{actual_port}/"
+    return server, token, url
+
+
+def cmd_model_review_server(
+    change_dir=None,
+    *,
+    repo_root=None,
+    mode: str = "project",
+    candidate_id: str | None = None,
+    focus_id: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    open_browser: bool = True,
+    once: bool = False,
+) -> tuple[int, list[str], str]:
+    """启动本地回环模型审阅微服务端，按对象和版本接收反馈。"""
+    server, _token, url = create_model_review_http_server(
+        change_dir,
+        repo_root=repo_root,
+        mode=mode,
+        candidate_id=candidate_id,
+        focus_id=focus_id,
+        host=host,
+        port=port,
+        once=once,
+    )
+    lines = [f"PASS model:review 模型审阅微服务端已就绪 {url} ({mode})"]
+    print(f"MODEL_REVIEW_SERVER_URL: {url}", flush=True)
+    print(f"MODEL_REVIEW_MODE: {mode}", flush=True)
     if open_browser:
         try:
             webbrowser.open(url)
@@ -3158,8 +3812,1442 @@ def cmd_doctor(repo_root=None) -> tuple[int, list[str], str]:
     return rc, lines, "\n".join(out_lines) + "\n"
 
 
+_MODEL_USAGE = (
+    "usage: osmp.py model <init|status|validate|inspect|drift|render|preview|diff|contribute|research|recover|review> "
+    "[args...] [--root DIR | --repo DIR] [--json]\n"
+    "  init [--from-plan PATH] [--project NAME] [--unknown-scope SCOPE ...] [--contributor NAME]\n"
+    "  status\n"
+    "  validate\n"
+    "  inspect [OBJECT_ID] [--kind KIND] [--domain DOM] [--text QUERY] [--trace]\n"
+    "  drift [--scan-dir DIR ...] [--fail-on-drift]\n"
+    "  render [--out PATH] [--mode project|co_creation|change_review] [--change-dir DIR] [--candidate ID] [--focus OBJ_ID]\n"
+    "  preview <change-dir> [--candidate ID] [--out PATH] [--mode change_review|co_creation] [--focus OBJ_ID] [--no-render]\n"
+    "  diff <change-dir> [--candidate ID] [--against CAND_B]\n"
+    "  contribute <change-dir> --kind fact|hypothesis|preference|question|confirmation --quote TEXT --contributor NAME "
+    "[--content TEXT_OR_JSON] [--target ID ...] [--dep K=V ...] [--mode single_request|rough_idea|full_proposal]\n"
+    "  research <change-dir> <register|budget|counter-evidence|collect|merge|terminate|list> [args...]\n"
+    "  recover\n"
+    "  review [change-dir] [--mode project|co_creation|change_review] [--candidate ID] [--focus OBJ_ID] "
+    "[--host HOST] [--port PORT] [--no-browser] [--once]"
+)
+
+
+def _extract_model_common_flags(argv: list[str]) -> tuple[list[str], Path | None, bool, str | None]:
+    rest: list[str] = []
+    root_override: Path | None = None
+    as_json = False
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--json":
+            as_json = True
+            idx += 1
+            continue
+        if tok in ("--root", "--repo", "--repo-root"):
+            if idx + 1 >= len(argv):
+                return [], None, as_json, f"missing value for {tok}"
+            root_override = Path(argv[idx + 1]).resolve()
+            idx += 2
+            continue
+        matched_eq = False
+        for flag in ("--root=", "--repo=", "--repo-root="):
+            if tok.startswith(flag):
+                val = tok[len(flag):].strip()
+                if not val:
+                    return [], None, as_json, f"empty value for {flag[:-1]}"
+                root_override = Path(val).resolve()
+                idx += 1
+                matched_eq = True
+                break
+        if matched_eq:
+            continue
+        rest.append(tok)
+        idx += 1
+    return rest, root_override, as_json, None
+
+
+def _parse_text_or_json(raw: str):
+    stripped = raw.strip()
+    if stripped and stripped[0] in ("{", "[", '"'):
+        try:
+            return json.loads(stripped)
+        except ValueError:
+            return raw
+    return raw
+
+
+def _model_output(rc: int, payload: dict, text_lines: list[str], *, as_json: bool) -> tuple[int, list[str], str]:
+    if as_json:
+        return rc, text_lines, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    return rc, text_lines, "\n".join(text_lines) + ("\n" if text_lines else "")
+
+
+def _model_error(
+    subcmd: str,
+    message: str,
+    *,
+    code: str = "model_error",
+    as_json: bool = False,
+    rc: int = 1,
+    extra: dict | None = None,
+) -> tuple[int, list[str], str]:
+    lines = [f"FAIL model:{subcmd} [{code}] {message}"]
+    payload = {"ok": False, "command": subcmd, "code": code, "error": message}
+    if extra:
+        payload.update(extra)
+    return _model_output(rc, payload, lines, as_json=as_json)
+
+
+def _model_cmd_init(args: list[str], root: Path, *, as_json: bool) -> tuple[int, list[str], str]:
+    from_plan = None
+    project = ""
+    unknown_scopes: list[str] = []
+    contributor = "init"
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--from-plan" and idx + 1 < len(args):
+            from_plan = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--from-plan="):
+            from_plan = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--project" and idx + 1 < len(args):
+            project = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--project="):
+            project = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--unknown-scope" and idx + 1 < len(args):
+            unknown_scopes.append(args[idx + 1])
+            idx += 2
+        elif tok.startswith("--unknown-scope="):
+            unknown_scopes.append(tok.split("=", 1)[1])
+            idx += 1
+        elif tok == "--contributor" and idx + 1 < len(args):
+            contributor = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--contributor="):
+            contributor = tok.split("=", 1)[1]
+            idx += 1
+        else:
+            return _model_error("init", f"unknown or incomplete argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    plan_arg = None
+    if from_plan is not None:
+        fp = Path(from_plan)
+        if fp.is_absolute() or fp.exists():
+            plan_arg = fp.resolve()
+        elif (root / fp).exists():
+            plan_arg = (root / fp).resolve()
+        else:
+            plan_arg = fp
+
+    try:
+        model = discovery_engine.init_model(
+            root,
+            from_plan=plan_arg,
+            project=project,
+            unknown_scopes=unknown_scopes or None,
+            contributor=contributor,
+        )
+        validation = discovery_engine.validate_model(model, root=root)
+        rev = discovery_engine.compute_model_revision(model)
+    except Exception as exc:
+        code = getattr(exc, "code", type(exc).__name__)
+        return _model_error("init", str(exc), code=str(code), as_json=as_json, rc=1)
+
+    summary = validation.get("summary") or {}
+    payload = {
+        "ok": True,
+        "command": "init",
+        "root": str(root),
+        "model_dir": str(root / discovery_engine.MODEL_DIR_REL),
+        "revision": rev,
+        "baseline_state": (model.get("manifest") or {}).get("baseline_state", ""),
+        "object_count": summary.get("object_count", 0),
+        "counts_by_kind": summary.get("counts_by_kind", {}),
+        "unknown_scopes": (model.get("manifest") or {}).get("unknown_scopes", []),
+    }
+    lines = [
+        f"PASS model:init root={root} revision={rev[:12]} objects={payload['object_count']} baseline={payload['baseline_state']}",
+    ]
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_status(args: list[str], root: Path, *, as_json: bool) -> tuple[int, list[str], str]:
+    if args:
+        return _model_error("status", f"unexpected argument: {args[0]}", code="usage_error", as_json=as_json, rc=2)
+    manifest_path = root / discovery_engine.MODEL_DIR_REL / "manifest.json"
+    pub_state = ephemeral_engine.model_fold.inspect_publish_state(root)
+    if not manifest_path.is_file():
+        payload = {
+            "ok": True,
+            "command": "status",
+            "root": str(root),
+            "exists": False,
+            "valid": False,
+            "baseline_state": "absent",
+            "revision": "",
+            "object_count": 0,
+            "counts_by_kind": {},
+            "unknown_scopes": [],
+            "publish_needs_recovery": bool(pub_state.get("needs_recovery")),
+            "publish_state": pub_state,
+        }
+        lines = [
+            f"MODEL_STATUS: absent root={root} publish_needs_recovery={str(payload['publish_needs_recovery']).lower()}",
+        ]
+        return _model_output(0, payload, lines, as_json=as_json)
+
+    try:
+        model = discovery_engine.load_model(root, allow_empty=False, validate=False)
+        rev = discovery_engine.compute_model_revision(model)
+        validation = discovery_engine.validate_model(model, root=root)
+    except Exception as exc:
+        return _model_error(
+            "status",
+            str(exc),
+            code=type(exc).__name__,
+            as_json=as_json,
+            rc=1,
+            extra={
+                "root": str(root),
+                "exists": True,
+                "valid": False,
+                "publish_needs_recovery": bool(pub_state.get("needs_recovery")),
+                "publish_state": pub_state,
+            },
+        )
+
+    manifest = model.get("manifest") or {}
+    summary = validation.get("summary") or {}
+    payload = {
+        "ok": True,
+        "command": "status",
+        "root": str(root),
+        "exists": True,
+        "valid": bool(validation.get("ok")),
+        "baseline_state": manifest.get("baseline_state", ""),
+        "revision": rev,
+        "object_count": summary.get("object_count", 0),
+        "counts_by_kind": summary.get("counts_by_kind", {}),
+        "unknown_scopes": manifest.get("unknown_scopes", []),
+        "error_count": summary.get("error_count", 0),
+        "warning_count": summary.get("warning_count", 0),
+        "publish_needs_recovery": bool(pub_state.get("needs_recovery")),
+        "publish_state": pub_state,
+    }
+    lines = [
+        f"MODEL_STATUS: present valid={str(payload['valid']).lower()} baseline={payload['baseline_state']} "
+        f"revision={rev[:12]} objects={payload['object_count']} "
+        f"unknown_scopes={len(payload['unknown_scopes'])} "
+        f"publish_needs_recovery={str(payload['publish_needs_recovery']).lower()}",
+    ]
+    if summary.get("counts_by_kind"):
+        counts_str = ", ".join(f"{k}={v}" for k, v in sorted(summary["counts_by_kind"].items()))
+        lines.append(f"COUNTS_BY_KIND: {counts_str}")
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_validate(args: list[str], root: Path, *, as_json: bool) -> tuple[int, list[str], str]:
+    if args:
+        return _model_error("validate", f"unexpected argument: {args[0]}", code="usage_error", as_json=as_json, rc=2)
+    try:
+        model = discovery_engine.load_model(root, allow_empty=False, validate=False)
+        report = discovery_engine.validate_model(model, root=root)
+        rev = discovery_engine.compute_model_revision(model)
+    except discovery_engine.ModelValidationError as exc:
+        errs = getattr(exc, "errors", []) or [{"code": "invalid_model", "message": str(exc)}]
+        lines = [f"FAIL model:validate [{e.get('code', 'invalid_model')}] {e.get('message', '')}" for e in errs]
+        payload = {"ok": False, "command": "validate", "root": str(root), "errors": errs, "warnings": [], "summary": {}}
+        return _model_output(1, payload, lines, as_json=as_json)
+    except Exception as exc:
+        return _model_error("validate", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    errors = report.get("errors") or []
+    warnings = report.get("warnings") or []
+    summary = report.get("summary") or {}
+    payload = {
+        "ok": bool(report.get("ok")),
+        "command": "validate",
+        "root": str(root),
+        "revision": rev,
+        "errors": errors,
+        "warnings": warnings,
+        "summary": summary,
+    }
+    if not report.get("ok"):
+        lines = [
+            f"FAIL model:validate [{e.get('code', 'error')}] {e.get('message', '')}"
+            + (f" ({e.get('field') or e.get('path')})" if (e.get("field") or e.get("path")) else "")
+            for e in errors
+        ]
+        return _model_output(1, payload, lines, as_json=as_json)
+    lines = [
+        f"PASS model:validate root={root} revision={rev[:12]} objects={summary.get('object_count', 0)} warnings={len(warnings)}",
+    ]
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_inspect(args: list[str], root: Path, *, as_json: bool) -> tuple[int, list[str], str]:
+    object_id = None
+    kind = None
+    domain = None
+    text = None
+    do_trace = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--trace":
+            do_trace = True
+            idx += 1
+        elif tok == "--kind" and idx + 1 < len(args):
+            kind = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--kind="):
+            kind = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--domain" and idx + 1 < len(args):
+            domain = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--domain="):
+            domain = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--text" and idx + 1 < len(args):
+            text = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--text="):
+            text = tok.split("=", 1)[1]
+            idx += 1
+        elif tok.startswith("-"):
+            return _model_error("inspect", f"unknown or incomplete argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+        elif object_id is None:
+            object_id = tok
+            idx += 1
+        else:
+            return _model_error("inspect", f"unexpected positional argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    try:
+        model = discovery_engine.load_model(root, allow_empty=False, validate=False)
+        rev = discovery_engine.compute_model_revision(model)
+        res = discovery_engine.query_model(model, object_id, kind=kind, domain=domain, text=text)
+    except Exception as exc:
+        return _model_error("inspect", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    if object_id is not None and res.get("total", 0) == 0:
+        return _model_error("inspect", f"object not found: {object_id}", code="NOT_FOUND", as_json=as_json, rc=1)
+
+    payload: dict = {
+        "ok": True,
+        "command": "inspect",
+        "root": str(root),
+        "revision": rev,
+        "query": {"object_id": object_id, "kind": kind, "domain": domain, "text": text, "trace": do_trace},
+        **res,
+    }
+    try:
+        if object_id is not None:
+            payload["trace"] = discovery_engine.trace_object(model, object_id, root=root)
+        elif do_trace:
+            payload["traces"] = {
+                str(item["id"]): discovery_engine.trace_object(model, str(item["id"]), root=root)
+                for item in (res.get("items") or [])
+                if isinstance(item, dict) and item.get("id")
+            }
+    except Exception as exc:
+        return _model_error("inspect", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    lines = [f"MODEL_INSPECT: total={res.get('total', 0)} revision={rev[:12]}"]
+    for item in res.get("items") or []:
+        if isinstance(item, dict):
+            label = item.get("title") or item.get("name") or item.get("label") or ""
+            lines.append(f"  - [{item.get('kind', '')}] {item.get('id', '')} {label}".rstrip())
+    if "trace" in payload:
+        chain = payload["trace"].get("chain") or []
+        lines.append(f"TRACE_EDGES: {len(chain)}")
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_drift(args: list[str], root: Path, *, as_json: bool) -> tuple[int, list[str], str]:
+    scan_dirs: list[str] = []
+    fail_on_drift = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--fail-on-drift":
+            fail_on_drift = True
+            idx += 1
+        elif tok == "--scan-dir" and idx + 1 < len(args):
+            scan_dirs.append(args[idx + 1])
+            idx += 2
+        elif tok.startswith("--scan-dir="):
+            scan_dirs.append(tok.split("=", 1)[1])
+            idx += 1
+        else:
+            return _model_error("drift", f"unknown or incomplete argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    try:
+        model = discovery_engine.load_model(root, allow_empty=False, validate=False)
+        report = discovery_engine.detect_drift(model, root, scan_dirs=scan_dirs or None)
+    except Exception as exc:
+        return _model_error("drift", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    has_drift = bool(report.get("has_drift"))
+    rc = 1 if (fail_on_drift and has_drift) else 0
+    payload = {
+        "ok": rc == 0,
+        "command": "drift",
+        "root": str(root),
+        **report,
+    }
+    findings = report.get("findings") or []
+    lines = [
+        f"MODEL_DRIFT: has_drift={str(has_drift).lower()} findings={len(findings)} "
+        f"impacted={len(report.get('impacted_object_ids') or [])} revision={str(report.get('revision') or '')[:12]}",
+    ]
+    for fnd in findings:
+        if isinstance(fnd, dict):
+            lines.append(f"  - [{fnd.get('category', '')}] {fnd.get('object_id', '')}: {fnd.get('detail', '')}")
+    return _model_output(rc, payload, lines, as_json=as_json)
+
+
+def _model_cmd_render(args: list[str], root: Path, *, as_json: bool) -> tuple[int, list[str], str]:
+    out_arg = None
+    mode = "project"
+    change_dir = None
+    candidate_id = None
+    focus_id = None
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--out" and idx + 1 < len(args):
+            out_arg = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--out="):
+            out_arg = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--mode" and idx + 1 < len(args):
+            mode = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--mode="):
+            mode = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--change-dir" and idx + 1 < len(args):
+            change_dir = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--change-dir="):
+            change_dir = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--candidate" and idx + 1 < len(args):
+            candidate_id = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--candidate="):
+            candidate_id = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--focus" and idx + 1 < len(args):
+            focus_id = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--focus="):
+            focus_id = tok.split("=", 1)[1]
+            idx += 1
+        else:
+            return _model_error("render", f"unknown or incomplete argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    if mode not in ("project", "co_creation", "change_review"):
+        return _model_error("render", f"unsupported mode: {mode}", code="usage_error", as_json=as_json, rc=2)
+
+    out_path = Path(out_arg).resolve() if out_arg else (root / "openspec" / ".generated" / "project" / "project.html")
+    cdir = Path(change_dir).resolve() if change_dir else None
+    try:
+        base_model = discovery_engine.load_model(root, allow_empty=False, validate=False)
+        rev = discovery_engine.compute_model_revision(base_model)
+        r_rc, r_lines, rendered_out, _pkg = _render_model_view_file(
+            base_model,
+            root=root,
+            out_path=out_path,
+            mode=mode,
+            cdir=cdir,
+            candidate_id=candidate_id,
+            focus_id=focus_id,
+            require_delta=False,
+        )
+    except Exception as exc:
+        return _model_error("render", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    if r_rc != 0:
+        payload = {"ok": False, "command": "render", "root": str(root), "mode": mode, "lines": r_lines, "error": "; ".join(r_lines)}
+        return _model_output(1, payload, r_lines or ["FAIL model:render failed"], as_json=as_json)
+
+    payload = {
+        "ok": True,
+        "command": "render",
+        "root": str(root),
+        "mode": mode,
+        "revision": rev,
+        "output": rendered_out,
+        "lines": r_lines,
+    }
+    lines = [f"PASS model:render mode={mode} output={rendered_out} revision={rev[:12]}"]
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_preview(args: list[str], root_override: Path | None, *, as_json: bool) -> tuple[int, list[str], str]:
+    change_arg = None
+    candidate_id = None
+    out_arg = None
+    mode = "change_review"
+    focus_id = None
+    no_render = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--no-render":
+            no_render = True
+            idx += 1
+        elif tok == "--candidate" and idx + 1 < len(args):
+            candidate_id = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--candidate="):
+            candidate_id = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--out" and idx + 1 < len(args):
+            out_arg = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--out="):
+            out_arg = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--mode" and idx + 1 < len(args):
+            mode = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--mode="):
+            mode = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--focus" and idx + 1 < len(args):
+            focus_id = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--focus="):
+            focus_id = tok.split("=", 1)[1]
+            idx += 1
+        elif tok.startswith("-"):
+            return _model_error("preview", f"unknown or incomplete argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+        elif change_arg is None:
+            change_arg = tok
+            idx += 1
+        else:
+            return _model_error("preview", f"unexpected positional argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    if not change_arg:
+        return _model_error("preview", "missing required <change-dir>", code="usage_error", as_json=as_json, rc=2)
+    if mode not in ("change_review", "co_creation"):
+        return _model_error("preview", f"unsupported preview mode: {mode}", code="usage_error", as_json=as_json, rc=2)
+
+    cdir = Path(change_arg).resolve()
+    repo = _infer_repo_root(cdir, str(root_override) if root_override else None)
+    out_path = Path(out_arg).resolve() if out_arg else (repo / "openspec" / ".generated" / "changes" / cdir.name / "preview.html")
+
+    try:
+        base_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
+        delta_obj, delta_src = _resolve_change_candidate_delta(base_model, cdir, root=repo, candidate_id=candidate_id)
+        if delta_obj is None:
+            return _model_error("preview", f"no candidate delta or plan found under {cdir}", code="NOT_FOUND", as_json=as_json, rc=1)
+        eff_cid = candidate_id or str(delta_obj.get("candidate_id") or "") or None
+        pkg = discovery_engine.create_candidate(
+            base_model,
+            delta_obj,
+            candidate_id=eff_cid,
+            root=repo,
+            strict_base_revision=False,
+            validate=False,
+        )
+        validation = discovery_engine.validate_model(pkg["model"], root=repo)
+        rendered_out = ""
+        if not no_render:
+            collab_state = discovery_engine.load_collaboration_state(cdir) if _has_collab_state(cdir) else None
+            cands = {pkg["candidate_id"]: pkg}
+            r_rc, r_lines, rendered_out = logical_view.render_model_html(
+                base_model,
+                output_path=out_path,
+                mode=mode,
+                target_model=pkg["model"],
+                delta=delta_obj,
+                collab_state=collab_state,
+                candidates=cands,
+                focus_id=focus_id,
+                root=repo,
+            )
+            if r_rc != 0:
+                return _model_output(
+                    1,
+                    {"ok": False, "command": "preview", "error": "; ".join(r_lines), "lines": r_lines},
+                    r_lines or ["FAIL model:preview render failed"],
+                    as_json=as_json,
+                )
+    except Exception as exc:
+        return _model_error("preview", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    diff = pkg["diff"]
+    impact = pkg["impact"]
+    payload = {
+        "ok": True,
+        "command": "preview",
+        "root": str(repo),
+        "change_dir": str(cdir),
+        "mode": mode,
+        "source": delta_src,
+        "candidate_id": pkg["candidate_id"],
+        "base_revision": pkg["base_revision"],
+        "candidate_revision": pkg["candidate_revision"],
+        "freshness": pkg["freshness"],
+        "validation_ok": bool(validation.get("ok")),
+        "validation_errors": validation.get("errors") or [],
+        "diff": diff,
+        "impact": impact,
+        "rendered": not no_render,
+        "output": rendered_out,
+    }
+    lines = [
+        f"PASS model:preview candidate={pkg['candidate_id']} source={delta_src} "
+        f"base={pkg['base_revision'][:12]} target={pkg['candidate_revision'][:12]} "
+        f"fresh={str(bool((pkg.get('freshness') or {}).get('fresh', True))).lower()} "
+        f"validation_ok={str(payload['validation_ok']).lower()} "
+        f"changed={len(diff.get('changed_ids') or [])} impacted={len(impact.get('impacted_ids') or [])}",
+    ]
+    if rendered_out:
+        lines.append(f"PREVIEW_OUTPUT: {rendered_out}")
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_diff(args: list[str], root_override: Path | None, *, as_json: bool) -> tuple[int, list[str], str]:
+    change_arg = None
+    cand_a = None
+    cand_b = None
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--candidate" and idx + 1 < len(args):
+            cand_a = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--candidate="):
+            cand_a = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--against" and idx + 1 < len(args):
+            cand_b = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--against="):
+            cand_b = tok.split("=", 1)[1]
+            idx += 1
+        elif tok.startswith("-"):
+            return _model_error("diff", f"unknown or incomplete argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+        elif change_arg is None:
+            change_arg = tok
+            idx += 1
+        else:
+            return _model_error("diff", f"unexpected positional argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    if not change_arg:
+        return _model_error("diff", "missing required <change-dir>", code="usage_error", as_json=as_json, rc=2)
+
+    cdir = Path(change_arg).resolve()
+    repo = _infer_repo_root(cdir, str(root_override) if root_override else None)
+    try:
+        base_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
+        delta_a, src_a = _resolve_change_candidate_delta(base_model, cdir, root=repo, candidate_id=cand_a)
+        if delta_a is None:
+            return _model_error("diff", f"no candidate delta or plan found under {cdir}", code="NOT_FOUND", as_json=as_json, rc=1)
+        cid_a = cand_a or str(delta_a.get("candidate_id") or "") or "candidate-a"
+        pkg_a = discovery_engine.create_candidate(
+            base_model,
+            delta_a,
+            candidate_id=cid_a,
+            root=repo,
+            strict_base_revision=False,
+            validate=False,
+        )
+        if cand_b is not None:
+            delta_b = discovery_engine.load_delta(cdir, candidate_id=cand_b)
+            pkg_b = discovery_engine.create_candidate(
+                base_model,
+                delta_b,
+                candidate_id=cand_b,
+                root=repo,
+                strict_base_revision=False,
+                validate=False,
+            )
+            ab_diff = discovery_engine.diff_models(pkg_a["model"], pkg_b["model"])
+            ab_impact = discovery_engine.compute_impact_closure(pkg_a["model"], ab_diff["changed_ids"], target_model=pkg_b["model"])
+            pair_conflicts = discovery_engine.detect_conflicts(base_model, delta_a, delta_b)
+            comparison = discovery_engine.compare_candidates(
+                base_model,
+                {cid_a: pkg_a, cand_b: pkg_b},
+                root=repo,
+            )
+            payload = {
+                "ok": True,
+                "command": "diff",
+                "mode": "candidate_vs_candidate",
+                "root": str(repo),
+                "change_dir": str(cdir),
+                "candidate_a": cid_a,
+                "candidate_b": cand_b,
+                "diff": ab_diff,
+                "impact": ab_impact,
+                "conflicts": pair_conflicts,
+                "comparison": {
+                    "base_revision": comparison.get("base_revision"),
+                    "has_any_conflict": comparison.get("has_any_conflict"),
+                    "pairwise_conflicts": comparison.get("pairwise_conflicts"),
+                    "preserved_ids": comparison.get("preserved_ids"),
+                },
+            }
+            lines = [
+                f"MODEL_DIFF: {cid_a} vs {cand_b} changed={len(ab_diff.get('changed_ids') or [])} "
+                f"impacted={len(ab_impact.get('impacted_ids') or [])} "
+                f"has_conflicts={str(bool(pair_conflicts.get('has_conflicts'))).lower()}",
+            ]
+            return _model_output(0, payload, lines, as_json=as_json)
+
+        validation = discovery_engine.validate_model(pkg_a["model"], root=repo)
+        diff = pkg_a["diff"]
+        impact = pkg_a["impact"]
+        payload = {
+            "ok": True,
+            "command": "diff",
+            "mode": "baseline_vs_candidate",
+            "root": str(repo),
+            "change_dir": str(cdir),
+            "source": src_a,
+            "candidate_id": pkg_a["candidate_id"],
+            "base_revision": pkg_a["base_revision"],
+            "candidate_revision": pkg_a["candidate_revision"],
+            "freshness": pkg_a["freshness"],
+            "validation_ok": bool(validation.get("ok")),
+            "validation_errors": validation.get("errors") or [],
+            "diff": diff,
+            "impact": impact,
+            "conflicts": {"has_conflicts": False, "conflicts": []},
+        }
+        lines = [
+            f"MODEL_DIFF: baseline({pkg_a['base_revision'][:12]}) -> {pkg_a['candidate_id']}({pkg_a['candidate_revision'][:12]}) "
+            f"changed={len(diff.get('changed_ids') or [])} impacted={len(impact.get('impacted_ids') or [])} "
+            f"fresh={str(bool((pkg_a.get('freshness') or {}).get('fresh', True))).lower()}",
+        ]
+        return _model_output(0, payload, lines, as_json=as_json)
+    except Exception as exc:
+        return _model_error("diff", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+
+def _model_cmd_contribute(args: list[str], root_override: Path | None, *, as_json: bool) -> tuple[int, list[str], str]:
+    change_arg = None
+    kind = None
+    quote = None
+    contributor = None
+    content_raw = None
+    targets: list[str] = []
+    deps: dict[str, str] = {}
+    mode = "single_request"
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--kind" and idx + 1 < len(args):
+            kind = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--kind="):
+            kind = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--quote" and idx + 1 < len(args):
+            quote = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--quote="):
+            quote = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--contributor" and idx + 1 < len(args):
+            contributor = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--contributor="):
+            contributor = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--content" and idx + 1 < len(args):
+            content_raw = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--content="):
+            content_raw = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--target" and idx + 1 < len(args):
+            targets.append(args[idx + 1])
+            idx += 2
+        elif tok.startswith("--target="):
+            targets.append(tok.split("=", 1)[1])
+            idx += 1
+        elif tok == "--dep" and idx + 1 < len(args):
+            kv = args[idx + 1]
+            if "=" not in kv or not kv.split("=", 1)[0].strip():
+                return _model_error("contribute", f"invalid --dep format (expected K=V): {kv}", code="usage_error", as_json=as_json, rc=2)
+            k, v = kv.split("=", 1)
+            deps[k.strip()] = v
+            idx += 2
+        elif tok.startswith("--dep="):
+            kv = tok.split("=", 1)[1]
+            if "=" not in kv or not kv.split("=", 1)[0].strip():
+                return _model_error("contribute", f"invalid --dep format (expected K=V): {kv}", code="usage_error", as_json=as_json, rc=2)
+            k, v = kv.split("=", 1)
+            deps[k.strip()] = v
+            idx += 1
+        elif tok == "--mode" and idx + 1 < len(args):
+            mode = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--mode="):
+            mode = tok.split("=", 1)[1]
+            idx += 1
+        elif tok.startswith("-"):
+            return _model_error("contribute", f"unknown or incomplete argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+        elif change_arg is None:
+            change_arg = tok
+            idx += 1
+        else:
+            return _model_error("contribute", f"unexpected positional argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    if not change_arg or not kind or quote is None or not contributor:
+        return _model_error(
+            "contribute",
+            "missing required arguments: <change-dir> --kind --quote --contributor",
+            code="usage_error",
+            as_json=as_json,
+            rc=2,
+        )
+    if kind not in discovery_engine.CONTRIBUTION_KINDS:
+        return _model_error("contribute", f"unsupported kind: {kind}", code="usage_error", as_json=as_json, rc=2)
+    if mode not in discovery_engine.ENTRY_MODES:
+        return _model_error("contribute", f"unsupported mode: {mode}", code="usage_error", as_json=as_json, rc=2)
+
+    cdir = Path(change_arg).resolve()
+    repo = _infer_repo_root(cdir, str(root_override) if root_override else None)
+    content_val = _parse_text_or_json(content_raw) if content_raw is not None else {"text": quote}
+
+    try:
+        _base_model, state, _created = _load_or_init_collab(cdir, repo, mode=mode, contributor=contributor)
+        if kind == "confirmation":
+            if not targets:
+                raise discovery_engine.CollaborationError(
+                    "confirmation contribution requires at least one --target",
+                    code="missing_target_ids",
+                )
+            records = []
+            for tid in targets:
+                records.append(
+                    discovery_engine.confirm_target(
+                        state,
+                        target_id=tid,
+                        content=content_val,
+                        dependency_versions=deps or None,
+                        contributor=contributor,
+                        raw_quote=quote,
+                        entry_kind="confirmation",
+                    )
+                )
+            saved_paths = discovery_engine.save_collaboration_state(cdir, state)
+            result_obj = records[0] if len(records) == 1 else records
+        else:
+            entry = discovery_engine.record_contribution(
+                state,
+                kind=kind,
+                content=content_val,
+                raw_quote=quote,
+                contributor=contributor,
+                target_ids=targets or None,
+                dependency_versions=deps or None,
+            )
+            saved_paths = discovery_engine.save_collaboration_state(cdir, state)
+            result_obj = entry
+    except discovery_engine.QuestionCannotConfirmError as exc:
+        return _model_error("contribute", str(exc), code=exc.code, as_json=as_json, rc=1)
+    except discovery_engine.CollaborationError as exc:
+        return _model_error("contribute", str(exc), code=exc.code, as_json=as_json, rc=1)
+    except Exception as exc:
+        return _model_error("contribute", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    payload = {
+        "ok": True,
+        "command": "contribute",
+        "change_dir": str(cdir),
+        "kind": kind,
+        "result": result_obj,
+        "state_paths": {k: str(v) for k, v in saved_paths.items()},
+    }
+    rec_id = ""
+    if isinstance(result_obj, dict):
+        rec_id = str(result_obj.get("confirmation_id") or result_obj.get("contribution_id") or "")
+    lines = [f"PASS model:contribute kind={kind} id={rec_id} contributor={contributor}"]
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_research(args: list[str], root_override: Path | None, *, as_json: bool) -> tuple[int, list[str], str]:
+    if len(args) < 2:
+        return _model_error(
+            "research",
+            "usage: osmp.py model research <change-dir> <register|budget|counter-evidence|collect|merge|terminate|list> [args...]",
+            code="usage_error",
+            as_json=as_json,
+            rc=2,
+        )
+    cdir = Path(args[0]).resolve()
+    action = args[1]
+    rest = args[2:]
+    repo = _infer_repo_root(cdir, str(root_override) if root_override else None)
+
+    if action == "list":
+        if rest:
+            return _model_error("research", f"unexpected argument for list: {rest[0]}", code="usage_error", as_json=as_json, rc=2)
+        if not _has_collab_state(cdir):
+            payload = {"ok": True, "command": "research", "action": "list", "tasks": [], "total": 0}
+            return _model_output(0, payload, ["MODEL_RESEARCH: total=0"], as_json=as_json)
+        try:
+            state = discovery_engine.load_collaboration_state(cdir)
+        except Exception as exc:
+            return _model_error("research", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+        tasks = list(state.get("research") or [])
+        payload = {"ok": True, "command": "research", "action": "list", "tasks": tasks, "total": len(tasks)}
+        lines = [f"MODEL_RESEARCH: total={len(tasks)}"]
+        for t in tasks:
+            if isinstance(t, dict):
+                lines.append(
+                    f"  - {t.get('research_id', '')} status={t.get('status', '')} "
+                    f"merged={str(bool(t.get('merged'))).lower()} late={str(bool(t.get('late_arrival'))).lower()} "
+                    f"topic={t.get('topic', '')}"
+                )
+        return _model_output(0, payload, lines, as_json=as_json)
+
+    try:
+        if action == "register":
+            topic = question = counter_hyp = ""
+            contributor = "agent"
+            targets: list[str] = []
+            blocks: list[str] = []
+            budget: dict = {}
+            independent = True
+            idx = 0
+            while idx < len(rest):
+                tok = rest[idx]
+                if tok == "--topic" and idx + 1 < len(rest):
+                    topic = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--topic="):
+                    topic = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--question" and idx + 1 < len(rest):
+                    question = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--question="):
+                    question = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--target" and idx + 1 < len(rest):
+                    targets.append(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--target="):
+                    targets.append(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--blocks-decision" and idx + 1 < len(rest):
+                    blocks.append(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--blocks-decision="):
+                    blocks.append(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--max-steps" and idx + 1 < len(rest):
+                    budget["max_steps"] = int(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--max-steps="):
+                    budget["max_steps"] = int(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--max-seconds" and idx + 1 < len(rest):
+                    budget["max_seconds"] = float(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--max-seconds="):
+                    budget["max_seconds"] = float(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--max-items" and idx + 1 < len(rest):
+                    budget["max_items"] = int(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--max-items="):
+                    budget["max_items"] = int(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--counter-hypothesis" and idx + 1 < len(rest):
+                    counter_hyp = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--counter-hypothesis="):
+                    counter_hyp = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--contributor" and idx + 1 < len(rest):
+                    contributor = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--contributor="):
+                    contributor = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--independent":
+                    independent = True
+                    idx += 1
+                elif tok == "--blocking":
+                    independent = False
+                    idx += 1
+                else:
+                    return _model_error("research", f"unknown or incomplete argument for register: {tok}", code="usage_error", as_json=as_json, rc=2)
+            if not topic or not question:
+                return _model_error("research", "register requires --topic and --question", code="usage_error", as_json=as_json, rc=2)
+            _bm, state, _created = _load_or_init_collab(cdir, repo, contributor=contributor)
+            result = discovery_engine.register_research(
+                state,
+                topic=topic,
+                question=question,
+                target_ids=targets or None,
+                budget=budget or None,
+                owner=contributor,
+                counter_hypothesis=counter_hyp,
+                independent=independent,
+                blocks_decision_ids=blocks or None,
+            )
+            paths = discovery_engine.save_collaboration_state(cdir, state)
+            payload = {"ok": True, "command": "research", "action": action, "task": result, "state_paths": {k: str(v) for k, v in paths.items()}}
+            return _model_output(0, payload, [f"PASS model:research register id={result['research_id']} status={result['status']}"], as_json=as_json)
+
+        if action == "budget":
+            res_id = ""
+            steps = 1
+            seconds = 0.0
+            items = 0
+            idx = 0
+            while idx < len(rest):
+                tok = rest[idx]
+                if tok == "--id" and idx + 1 < len(rest):
+                    res_id = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--id="):
+                    res_id = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--steps" and idx + 1 < len(rest):
+                    steps = int(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--steps="):
+                    steps = int(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--seconds" and idx + 1 < len(rest):
+                    seconds = float(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--seconds="):
+                    seconds = float(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--items" and idx + 1 < len(rest):
+                    items = int(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--items="):
+                    items = int(tok.split("=", 1)[1])
+                    idx += 1
+                else:
+                    return _model_error("research", f"unknown or incomplete argument for budget: {tok}", code="usage_error", as_json=as_json, rc=2)
+            if not res_id:
+                return _model_error("research", "budget requires --id", code="usage_error", as_json=as_json, rc=2)
+            state = discovery_engine.load_collaboration_state(cdir)
+            try:
+                result = discovery_engine.consume_research_budget(state, res_id, steps=steps, seconds=seconds, items=items)
+            except discovery_engine.ResearchBudgetExceededError as exc:
+                discovery_engine.save_collaboration_state(cdir, state)
+                return _model_error("research", str(exc), code=exc.code, as_json=as_json, rc=1, extra={"action": action, "details": exc.details})
+            paths = discovery_engine.save_collaboration_state(cdir, state)
+            payload = {"ok": True, "command": "research", "action": action, "task": result, "state_paths": {k: str(v) for k, v in paths.items()}}
+            return _model_output(0, payload, [f"PASS model:research budget id={res_id} status={result['status']}"], as_json=as_json)
+
+        if action == "counter-evidence":
+            res_id = claim = evidence_raw = quote = ""
+            contributor = "agent"
+            targets = []
+            refutes = True
+            idx = 0
+            while idx < len(rest):
+                tok = rest[idx]
+                if tok == "--id" and idx + 1 < len(rest):
+                    res_id = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--id="):
+                    res_id = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--claim" and idx + 1 < len(rest):
+                    claim = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--claim="):
+                    claim = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--evidence" and idx + 1 < len(rest):
+                    evidence_raw = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--evidence="):
+                    evidence_raw = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--quote" and idx + 1 < len(rest):
+                    quote = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--quote="):
+                    quote = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--contributor" and idx + 1 < len(rest):
+                    contributor = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--contributor="):
+                    contributor = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--target" and idx + 1 < len(rest):
+                    targets.append(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--target="):
+                    targets.append(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--no-refute":
+                    refutes = False
+                    idx += 1
+                else:
+                    return _model_error("research", f"unknown or incomplete argument for counter-evidence: {tok}", code="usage_error", as_json=as_json, rc=2)
+            if not res_id or not claim or not evidence_raw:
+                return _model_error("research", "counter-evidence requires --id, --claim, and --evidence", code="usage_error", as_json=as_json, rc=2)
+            state = discovery_engine.load_collaboration_state(cdir)
+            result = discovery_engine.record_counter_evidence(
+                state,
+                res_id,
+                claim=claim,
+                evidence=_parse_text_or_json(evidence_raw),
+                refutes_hypothesis=refutes,
+                contributor=contributor,
+                raw_quote=quote,
+                target_ids=targets or None,
+            )
+            paths = discovery_engine.save_collaboration_state(cdir, state)
+            payload = {"ok": True, "command": "research", "action": action, "counter_evidence": result, "state_paths": {k: str(v) for k, v in paths.items()}}
+            return _model_output(0, payload, [f"PASS model:research counter-evidence id={res_id} ce={result['counter_evidence_id']}"], as_json=as_json)
+
+        if action == "collect":
+            res_id = conclusion = ""
+            contributor = "agent"
+            findings: list = []
+            ev_refs: list[str] = []
+            late_flag = None
+            idx = 0
+            while idx < len(rest):
+                tok = rest[idx]
+                if tok == "--id" and idx + 1 < len(rest):
+                    res_id = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--id="):
+                    res_id = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--finding" and idx + 1 < len(rest):
+                    findings.append(_parse_text_or_json(rest[idx + 1]))
+                    idx += 2
+                elif tok.startswith("--finding="):
+                    findings.append(_parse_text_or_json(tok.split("=", 1)[1]))
+                    idx += 1
+                elif tok == "--conclusion" and idx + 1 < len(rest):
+                    conclusion = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--conclusion="):
+                    conclusion = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--evidence" and idx + 1 < len(rest):
+                    ev_refs.append(rest[idx + 1])
+                    idx += 2
+                elif tok.startswith("--evidence="):
+                    ev_refs.append(tok.split("=", 1)[1])
+                    idx += 1
+                elif tok == "--contributor" and idx + 1 < len(rest):
+                    contributor = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--contributor="):
+                    contributor = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--late":
+                    late_flag = True
+                    idx += 1
+                else:
+                    return _model_error("research", f"unknown or incomplete argument for collect: {tok}", code="usage_error", as_json=as_json, rc=2)
+            if not res_id:
+                return _model_error("research", "collect requires --id", code="usage_error", as_json=as_json, rc=2)
+            state = discovery_engine.load_collaboration_state(cdir)
+            result = discovery_engine.collect_research(
+                state,
+                res_id,
+                findings=findings,
+                conclusion=conclusion,
+                evidence_refs=ev_refs or None,
+                arrived_late=late_flag,
+                contributor=contributor,
+            )
+            paths = discovery_engine.save_collaboration_state(cdir, state)
+            payload = {"ok": True, "command": "research", "action": action, "task": result, "state_paths": {k: str(v) for k, v in paths.items()}}
+            return _model_output(0, payload, [f"PASS model:research collect id={res_id} status={result['status']} late={str(bool(result.get('late_arrival'))).lower()}"], as_json=as_json)
+
+        if action == "merge":
+            res_id = note = ""
+            resolution = "integrate"
+            contributor = "agent"
+            target_updates = None
+            idx = 0
+            while idx < len(rest):
+                tok = rest[idx]
+                if tok == "--id" and idx + 1 < len(rest):
+                    res_id = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--id="):
+                    res_id = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--resolution" and idx + 1 < len(rest):
+                    resolution = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--resolution="):
+                    resolution = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--note" and idx + 1 < len(rest):
+                    note = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--note="):
+                    note = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--contributor" and idx + 1 < len(rest):
+                    contributor = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--contributor="):
+                    contributor = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--target-updates" and idx + 1 < len(rest):
+                    parsed_tu = json.loads(rest[idx + 1])
+                    if not isinstance(parsed_tu, dict):
+                        raise ValueError("--target-updates must be a JSON object")
+                    target_updates = parsed_tu
+                    idx += 2
+                elif tok.startswith("--target-updates="):
+                    parsed_tu = json.loads(tok.split("=", 1)[1])
+                    if not isinstance(parsed_tu, dict):
+                        raise ValueError("--target-updates must be a JSON object")
+                    target_updates = parsed_tu
+                    idx += 1
+                else:
+                    return _model_error("research", f"unknown or incomplete argument for merge: {tok}", code="usage_error", as_json=as_json, rc=2)
+            if not res_id:
+                return _model_error("research", "merge requires --id", code="usage_error", as_json=as_json, rc=2)
+            state = discovery_engine.load_collaboration_state(cdir)
+            result = discovery_engine.merge_research(
+                state,
+                res_id,
+                resolution=resolution,
+                target_updates=target_updates,
+                contributor=contributor,
+                note=note,
+            )
+            paths = discovery_engine.save_collaboration_state(cdir, state)
+            payload = {"ok": True, "command": "research", "action": action, "task": result, "state_paths": {k: str(v) for k, v in paths.items()}}
+            return _model_output(0, payload, [f"PASS model:research merge id={res_id} status={result['status']}"], as_json=as_json)
+
+        if action == "terminate":
+            res_id = reason = ""
+            outcome = "terminated"
+            contributor = "agent"
+            idx = 0
+            while idx < len(rest):
+                tok = rest[idx]
+                if tok == "--id" and idx + 1 < len(rest):
+                    res_id = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--id="):
+                    res_id = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--reason" and idx + 1 < len(rest):
+                    reason = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--reason="):
+                    reason = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--outcome" and idx + 1 < len(rest):
+                    outcome = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--outcome="):
+                    outcome = tok.split("=", 1)[1]
+                    idx += 1
+                elif tok == "--contributor" and idx + 1 < len(rest):
+                    contributor = rest[idx + 1]
+                    idx += 2
+                elif tok.startswith("--contributor="):
+                    contributor = tok.split("=", 1)[1]
+                    idx += 1
+                else:
+                    return _model_error("research", f"unknown or incomplete argument for terminate: {tok}", code="usage_error", as_json=as_json, rc=2)
+            if not res_id or not reason:
+                return _model_error("research", "terminate requires --id and --reason", code="usage_error", as_json=as_json, rc=2)
+            state = discovery_engine.load_collaboration_state(cdir)
+            result = discovery_engine.terminate_research(
+                state,
+                res_id,
+                reason=reason,
+                outcome=outcome,
+                contributor=contributor,
+            )
+            paths = discovery_engine.save_collaboration_state(cdir, state)
+            payload = {"ok": True, "command": "research", "action": action, "task": result, "state_paths": {k: str(v) for k, v in paths.items()}}
+            return _model_output(0, payload, [f"PASS model:research terminate id={res_id} status={result['status']}"], as_json=as_json)
+
+        return _model_error("research", f"unsupported research action: {action}", code="usage_error", as_json=as_json, rc=2)
+    except discovery_engine.CollaborationError as exc:
+        return _model_error("research", str(exc), code=exc.code, as_json=as_json, rc=1)
+    except ValueError as exc:
+        return _model_error("research", str(exc), code="invalid_value", as_json=as_json, rc=1)
+    except Exception as exc:
+        return _model_error("research", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+
+def _model_cmd_recover(args: list[str], root: Path, *, as_json: bool) -> tuple[int, list[str], str]:
+    if args:
+        return _model_error("recover", f"unexpected argument: {args[0]}", code="usage_error", as_json=as_json, rc=2)
+    try:
+        res = ephemeral_engine.model_fold.recover_publish(root)
+    except Exception as exc:
+        return _model_error("recover", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+    payload = {"ok": True, "command": "recover", "root": str(root), **res}
+    lines = [
+        f"PASS model:recover status={res.get('status', '')} recovered={str(bool(res.get('recovered'))).lower()} "
+        f"restored_revision={str(res.get('restored_revision') or '')[:12]}",
+    ]
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_review(args: list[str], root_override: Path | None) -> tuple[int, list[str], str]:
+    change_arg = None
+    mode = "project"
+    candidate_id = None
+    focus_id = None
+    host = "127.0.0.1"
+    port = 0
+    open_browser = True
+    once = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--no-browser":
+            open_browser = False
+            idx += 1
+        elif tok == "--once":
+            once = True
+            idx += 1
+        elif tok == "--mode" and idx + 1 < len(args):
+            mode = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--mode="):
+            mode = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--candidate" and idx + 1 < len(args):
+            candidate_id = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--candidate="):
+            candidate_id = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--focus" and idx + 1 < len(args):
+            focus_id = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--focus="):
+            focus_id = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--host" and idx + 1 < len(args):
+            host = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--host="):
+            host = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--port" and idx + 1 < len(args):
+            try:
+                port = int(args[idx + 1])
+            except ValueError:
+                return 2, [f"FAIL model:review invalid --port: {args[idx + 1]}"], f"FAIL model:review invalid --port: {args[idx + 1]}\n"
+            idx += 2
+        elif tok.startswith("--port="):
+            try:
+                port = int(tok.split("=", 1)[1])
+            except ValueError:
+                return 2, [f"FAIL model:review invalid --port: {tok}"], f"FAIL model:review invalid --port: {tok}\n"
+            idx += 1
+        elif tok.startswith("-"):
+            return 2, [f"FAIL model:review unknown argument: {tok}"], f"FAIL model:review unknown argument: {tok}\n"
+        elif change_arg is None:
+            change_arg = tok
+            idx += 1
+        else:
+            return 2, [f"FAIL model:review unexpected positional argument: {tok}"], f"FAIL model:review unexpected positional argument: {tok}\n"
+
+    try:
+        rc, lines, url = cmd_model_review_server(
+            change_arg,
+            repo_root=str(root_override) if root_override else None,
+            mode=mode,
+            candidate_id=candidate_id,
+            focus_id=focus_id,
+            host=host,
+            port=port,
+            open_browser=open_browser,
+            once=once,
+        )
+        return rc, lines, f"{url}\n"
+    except ValueError as exc:
+        return 2, [f"FAIL model:review {exc}"], f"FAIL model:review {exc}\n"
+    except Exception as exc:
+        return 1, [f"FAIL model:review {exc}"], f"FAIL model:review {exc}\n"
+
+
+def cmd_model(argv: list[str]) -> tuple[int, list[str], str]:
+    """统一模型命令入口，涵盖建模初始化、检查、查询、漂移、渲染、预览、比较、协作、研究、恢复与审阅服务。"""
+    if not argv:
+        return 2, [_MODEL_USAGE], _MODEL_USAGE + "\n"
+    if argv[0] in ("-h", "--help"):
+        return 0, [_MODEL_USAGE], _MODEL_USAGE + "\n"
+
+    rest, root_override, as_json, err = _extract_model_common_flags(list(argv))
+    if err is not None:
+        return _model_error("model", err, code="usage_error", as_json=as_json, rc=2)
+    if not rest:
+        return 2, [_MODEL_USAGE], _MODEL_USAGE + "\n"
+    if rest[0] in ("-h", "--help") or any(tok in ("-h", "--help") for tok in rest[1:]):
+        return 0, [_MODEL_USAGE], _MODEL_USAGE + "\n"
+
+    subcmd = rest[0]
+    sub_args = rest[1:]
+    root = root_override if root_override is not None else Path.cwd().resolve()
+
+    if subcmd == "init":
+        return _model_cmd_init(sub_args, root, as_json=as_json)
+    if subcmd == "status":
+        return _model_cmd_status(sub_args, root, as_json=as_json)
+    if subcmd == "validate":
+        return _model_cmd_validate(sub_args, root, as_json=as_json)
+    if subcmd == "inspect":
+        return _model_cmd_inspect(sub_args, root, as_json=as_json)
+    if subcmd == "drift":
+        return _model_cmd_drift(sub_args, root, as_json=as_json)
+    if subcmd == "render":
+        return _model_cmd_render(sub_args, root, as_json=as_json)
+    if subcmd == "preview":
+        return _model_cmd_preview(sub_args, root_override, as_json=as_json)
+    if subcmd == "diff":
+        return _model_cmd_diff(sub_args, root_override, as_json=as_json)
+    if subcmd == "contribute":
+        return _model_cmd_contribute(sub_args, root_override, as_json=as_json)
+    if subcmd == "research":
+        return _model_cmd_research(sub_args, root_override, as_json=as_json)
+    if subcmd == "recover":
+        return _model_cmd_recover(sub_args, root, as_json=as_json)
+    if subcmd == "review":
+        return _model_cmd_review(sub_args, root_override)
+
+    return _model_error("model", f"unknown model subcommand: {subcmd}", code="usage_error", as_json=as_json, rc=2, extra={"usage": _MODEL_USAGE})
+
+
 def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
+    if args and args[0] == "model":
+        rc, _lines, out = cmd_model(args[1:])
+        stream = sys.stderr if rc == 2 and not out.lstrip().startswith("{") else sys.stdout
+        if out:
+            stream.write(out)
+        return rc
     if args and args[0] == "doctor":
         repo = None
         idx = 1
@@ -3179,12 +5267,12 @@ def main(argv=None) -> int:
         return rc
 
     valid_subcmds = (
-        "doctor", "probe", "step", "sign", "feedback", "done", "reopen", "check-harness",
+        "doctor", "model", "probe", "step", "sign", "feedback", "done", "reopen", "check-harness",
         "synth", "rule", "fold", "compile", "view", "status", "review",
     )
     if len(args) < 2 or args[0] not in valid_subcmds:
         print(
-            "usage: osmp.py <doctor|probe|step|sign|feedback|done|reopen|check-harness|synth|rule|fold|compile|view|status|review> [change-dir] "
+            "usage: osmp.py <doctor|model|probe|step|sign|feedback|done|reopen|check-harness|synth|rule|fold|compile|view|status|review> [change-dir] "
             "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] [--cascade] "
             "[--pilot [N]] [--time-budget SEC] "
             "[--feedback-json JSON] [--rulings-json JSON | --rulings-file PATH] [--repo DIR] "

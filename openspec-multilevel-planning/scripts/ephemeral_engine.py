@@ -35,11 +35,13 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import model_fold  # noqa: E402
 import plan_ir  # noqa: E402
 from verdict import fail, ok  # noqa: E402
 
 MAX_RETRY = 2
 DEFAULT_WO_VERIFY_MAX_SEC = 15.0
+DEFAULT_WO_VERIFY_COMPILED_MAX_SEC = 30.0
 DEFAULT_CORE_SUITE_MAX_SEC = 120.0
 DEFAULT_MIN_MUTATION_KILL_RATE = 0.8
 DEFAULT_SYNTH_PILOT_SIZE = 12
@@ -273,15 +275,30 @@ def _try_render_html(cdir: Path) -> None:
 # 1. Paths & Sandbox Helpers
 # ---------------------------------------------------------------------------
 
+def _persistent_ephemeral_base_dir() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser().resolve() / "osmp-ephemeral"
+    try:
+        return Path.home().resolve() / ".cache" / "osmp-ephemeral"
+    except RuntimeError:
+        return Path(tempfile.gettempdir()).resolve()
+
+
 def ephemeral_root_of(repo: Path, change_name: str) -> Path:
-    """解析仓外即焚沙箱根目录：优先 OSMP_EPHEMERAL_ROOT，否则挂入系统临时目录 osmp-ephemeral-<hash>/<change>."""
+    """解析仓外沙箱根目录：优先 OSMP_EPHEMERAL_ROOT；默认落用户持久缓存目录并平滑兼容既有 /tmp 存量目录。"""
     repo_path = Path(repo).resolve()
     safe_name = _norm_rel(change_name).replace("/", "_") or "default"
     override = os.environ.get("OSMP_EPHEMERAL_ROOT", "").strip()
     if override:
         return Path(override).resolve() / safe_name
     repo_hash = hashlib.sha256(str(repo_path).encode("utf-8")).hexdigest()[:12]
-    return Path(tempfile.gettempdir()).resolve() / f"osmp-ephemeral-{repo_hash}" / safe_name
+    leaf_parent = f"osmp-ephemeral-{repo_hash}"
+    persistent_root = _persistent_ephemeral_base_dir() / leaf_parent / safe_name
+    legacy_root = Path(tempfile.gettempdir()).resolve() / leaf_parent / safe_name
+    if not persistent_root.exists() and legacy_root.exists():
+        return legacy_root
+    return persistent_root
 
 
 def _worktree_project_root(wt_path: Path, repo: Path) -> Path:
@@ -1491,6 +1508,67 @@ def sign_v3(change_dir, given_sha: str, given_ack: str, repo_root=None) -> tuple
 # 4. 候选树变更扫描、proven 收据与 done_v3
 # ---------------------------------------------------------------------------
 
+def _is_model_publish_internal_rel(rel: str) -> bool:
+    norm = _norm_rel(rel)
+    if norm in (
+        model_fold.PUBLISH_JOURNAL_REL,
+        model_fold.PUBLISH_LOCK_REL,
+        model_fold.PUBLISH_LEDGER_REL,
+    ):
+        return True
+    return norm.startswith("openspec/.model-stage-") or norm.startswith("openspec/.model-backup-")
+
+
+def _collect_budget_artifact_exempt_paths(repo: Path, rel_cdir: str = "", plan: dict | None = None) -> tuple[set[str], set[str]]:
+    """收集有效 product_budgets 声明的构建产物精确路径与专用临时前缀（如 .osmp-bin），免受候选树变更扫描干扰。"""
+    exact: set[str] = set()
+    prefixes: set[str] = set()
+    eff_plan = plan
+    if eff_plan is None and rel_cdir:
+        cpath = repo / rel_cdir
+        if cpath.is_dir() and ((cpath / "plan.json").is_file() or (cpath / "plan.yaml").is_file() or (cpath / "plan.yml").is_file()):
+            try:
+                eff_plan = plan_ir.load_plan(str(cpath))
+            except Exception:
+                eff_plan = None
+    eff_cs = None
+    if isinstance(eff_plan, dict):
+        try:
+            eff_cs = plan_ir.resolve_effective_core_suite(eff_plan, repo_root=repo)
+        except Exception:
+            eff_cs = None
+    if eff_cs is None:
+        topo_p = repo / "openspec" / "topology.json"
+        if topo_p.is_file():
+            try:
+                topo = json.loads(topo_p.read_text(encoding="utf-8"))
+                if isinstance(topo, dict) and isinstance(topo.get("core_suite"), dict):
+                    eff_cs = topo["core_suite"]
+            except (OSError, ValueError):
+                eff_cs = None
+    budgets = (eff_cs.get("product_budgets") or []) if isinstance(eff_cs, dict) else []
+    for b in budgets:
+        if not isinstance(b, dict):
+            continue
+        ap = _norm_rel(str(b.get("artifact_path") or ""))
+        if not ap:
+            continue
+        exact.add(ap)
+        top = ap.split("/", 1)[0]
+        if top == ".osmp-bin":
+            prefixes.add(top)
+    return exact, prefixes
+
+
+def _is_budget_artifact_exempt(rel: str, exact: set[str], prefixes: set[str]) -> bool:
+    if rel in exact:
+        return True
+    for pref in prefixes:
+        if rel == pref or rel.startswith(pref + "/"):
+            return True
+    return False
+
+
 def _candidate_changed_files(repo: Path, base_commit: str, rel_cdir: str = "") -> list[str]:
     changed: set[str] = set()
     diff_proc = subprocess.run(
@@ -1512,9 +1590,14 @@ def _candidate_changed_files(repo: Path, base_commit: str, rel_cdir: str = "") -
             if rel:
                 changed.add(rel)
 
+    budget_exact, budget_prefixes = _collect_budget_artifact_exempt_paths(repo, rel_cdir=rel_cdir)
     filtered = []
     for rel in sorted(changed):
         if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".DS_Store")):
+            continue
+        if _is_model_publish_internal_rel(rel):
+            continue
+        if _is_budget_artifact_exempt(rel, budget_exact, budget_prefixes):
             continue
         if rel_cdir and (rel == rel_cdir or rel.startswith(rel_cdir + "/")):
             continue
@@ -1597,7 +1680,26 @@ def _resolve_wo_verify_scripts(harness_dir: Path, order_id: str, leaves: list[st
     return []
 
 
-def _resolve_wo_verify_budget_sec() -> float:
+_COMPILED_PROJECT_MARKERS = (
+    "go.mod",
+    "Cargo.toml",
+    "CMakeLists.txt",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Package.swift",
+    "meson.build",
+)
+
+
+def _is_compiled_project_repo(repo: Path | None) -> bool:
+    if repo is None:
+        return False
+    rp = Path(repo)
+    return any((rp / marker).is_file() for marker in _COMPILED_PROJECT_MARKERS)
+
+
+def _resolve_wo_verify_budget_sec(repo: Path | None = None) -> float:
     raw = os.environ.get("OSMP_WO_VERIFY_MAX_SEC", "").strip()
     if raw:
         try:
@@ -1606,6 +1708,8 @@ def _resolve_wo_verify_budget_sec() -> float:
                 return val
         except ValueError:
             pass
+    if _is_compiled_project_repo(repo):
+        return DEFAULT_WO_VERIFY_COMPILED_MAX_SEC
     return DEFAULT_WO_VERIFY_MAX_SEC
 
 
@@ -2011,7 +2115,7 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
             "osmp:探针脚本失格",
         )
     else:
-        budget_sec = _resolve_wo_verify_budget_sec()
+        budget_sec = _resolve_wo_verify_budget_sec(repo)
         warm_retry_env = os.environ.get("OSMP_WO_VERIFY_WARM_RETRY", "").strip()
         allow_warm_retry = (budget_sec >= 5.0 and warm_retry_env != "0") or warm_retry_env == "1"
         strict_timeout_sec = max(1, int(math.ceil(budget_sec)))
@@ -2773,13 +2877,297 @@ def _detect_inline_test_spans(file_text: str, rel_file: str) -> list[tuple[int, 
     return _merge_line_spans(spans)
 
 
+_GO_FUNC_DECL_RE = re.compile(
+    r"^func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*(?:\[[^\]]*\])?\s*\("
+)
+_GO_STATIC_ASSERT_RE = re.compile(
+    r"^_\s+(?:[\w.*\[\]()\s]+?)?=\s*(?:(?:\(\s*\*?[\w.\[\]]+\s*\)|[\w.\[\]]+)\s*\(\s*nil\s*\)|&?[\w.\[\]]+\s*\{\s*\}|nil)\s*;?$"
+)
+
+
+def _go_strip_line_comments_and_strings(raw: str, in_block_comment: bool, in_raw_str: bool) -> tuple[str, bool, bool]:
+    """剥离 Go 单行/块注释并将字符串字面量替换为空串占位，供声明块结构扫描。"""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    in_dq = False
+    in_sq = False
+    esc = False
+    while i < n:
+        ch = raw[i]
+        nxt = raw[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_raw_str:
+            if ch == "`":
+                in_raw_str = False
+                out.append('""')
+            i += 1
+            continue
+        if in_dq:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+                out.append('""')
+            i += 1
+            continue
+        if in_sq:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_sq = False
+                out.append("''")
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "`":
+            in_raw_str = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), in_block_comment, in_raw_str
+
+
+def _go_is_non_exec_var_spec(spec: str) -> bool:
+    s = spec.strip()
+    if not s or s in (")", "}"):
+        return True
+    if "=" not in s:
+        return True
+    return bool(_GO_STATIC_ASSERT_RE.match(s))
+
+
+def _go_scan_func_sig_line(code: str, paren_depth: int, type_brace_depth: int) -> tuple[bool, bool, int, int]:
+    """扫描 Go func 签名行，返回 (found_body_lbrace, has_body_stmt_on_line, paren_depth, type_brace_depth)。"""
+    n = len(code)
+    for idx, ch in enumerate(code):
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif ch == "{":
+            if paren_depth > 0:
+                type_brace_depth += 1
+            else:
+                prefix = code[:idx].rstrip()
+                if prefix.endswith(("interface", "struct")):
+                    type_brace_depth += 1
+                else:
+                    rest = code[idx + 1 :].strip()
+                    has_stmt = bool(rest) and rest != "}"
+                    return True, has_stmt, paren_depth, type_brace_depth
+        elif ch == "}":
+            if type_brace_depth > 0:
+                type_brace_depth -= 1
+    return False, False, paren_depth, type_brace_depth
+
+
+def _compute_go_non_exec_lines(file_lines: list[str]) -> set[int]:
+    """精确识别 Go 编译期非可执行声明行（package/import/type/struct/interface/多行 func 签名/静态 var 断言/无初值零值 var）。"""
+    non_exec: set[int] = set()
+    in_block_comment = False
+    in_raw_str = False
+    state = "none"
+    parent_state = "none"
+    paren_depth = 0
+    brace_depth = 0
+    type_brace_depth = 0
+
+    for idx, raw in enumerate(file_lines):
+        ln_no = idx + 1
+        code, in_block_comment, in_raw_str = _go_strip_line_comments_and_strings(raw, in_block_comment, in_raw_str)
+        cleaned = code.strip()
+        if not cleaned:
+            continue
+
+        if state == "import_paren":
+            non_exec.add(ln_no)
+            paren_depth += cleaned.count("(") - cleaned.count(")")
+            if paren_depth <= 0:
+                paren_depth = 0
+                state = "none"
+            continue
+
+        if state == "type_paren":
+            non_exec.add(ln_no)
+            paren_depth += cleaned.count("(") - cleaned.count(")")
+            if paren_depth <= 0:
+                paren_depth = 0
+                state = "none"
+            continue
+
+        if state == "type_brace":
+            non_exec.add(ln_no)
+            closed_type = False
+            for ch in cleaned:
+                if ch == "{":
+                    brace_depth += 1
+                elif ch == "}":
+                    brace_depth -= 1
+                    if brace_depth <= 0:
+                        brace_depth = 0
+                        closed_type = True
+                        break
+            if closed_type:
+                state = parent_state
+                parent_state = "none"
+            continue
+
+        if state == "var_brace":
+            non_exec.add(ln_no)
+            brace_depth += cleaned.count("{") - cleaned.count("}")
+            if brace_depth <= 0:
+                brace_depth = 0
+                state = parent_state
+                parent_state = "none"
+            continue
+
+        if state == "var_paren":
+            new_pd = paren_depth + cleaned.count("(") - cleaned.count(")")
+            if cleaned == ")" and new_pd <= 0:
+                non_exec.add(ln_no)
+                paren_depth = 0
+                state = "none"
+                continue
+            if _go_is_non_exec_var_spec(cleaned):
+                non_exec.add(ln_no)
+                b_delta = cleaned.count("{") - cleaned.count("}")
+                if b_delta > 0 and "=" not in cleaned:
+                    brace_depth = b_delta
+                    parent_state = "var_paren"
+                    state = "var_brace"
+            paren_depth = max(0, new_pd)
+            if paren_depth == 0 and state == "var_paren":
+                state = "none"
+            continue
+
+        if state == "func_sig":
+            found_body, has_stmt, paren_depth, type_brace_depth = _go_scan_func_sig_line(
+                cleaned, paren_depth, type_brace_depth
+            )
+            if found_body:
+                if not has_stmt:
+                    non_exec.add(ln_no)
+                state = "none"
+                paren_depth = 0
+                type_brace_depth = 0
+            else:
+                non_exec.add(ln_no)
+                if paren_depth == 0 and type_brace_depth == 0 and not cleaned.endswith(","):
+                    state = "none"
+            continue
+
+        if re.match(r"^package\s+[A-Za-z_]\w*\s*;?$", cleaned):
+            non_exec.add(ln_no)
+            continue
+
+        if re.match(r"^import\s*\(", cleaned):
+            non_exec.add(ln_no)
+            pd = cleaned.count("(") - cleaned.count(")")
+            if pd > 0:
+                paren_depth = pd
+                state = "import_paren"
+            continue
+
+        if re.match(r"^import\s+", cleaned):
+            non_exec.add(ln_no)
+            continue
+
+        if re.match(r"^type\s*\(", cleaned):
+            non_exec.add(ln_no)
+            pd = cleaned.count("(") - cleaned.count(")")
+            if pd > 0:
+                paren_depth = pd
+                state = "type_paren"
+            continue
+
+        if re.match(r"^type\s+[A-Za-z_]\w*\b", cleaned):
+            non_exec.add(ln_no)
+            bd = cleaned.count("{") - cleaned.count("}")
+            pd = cleaned.count("(") - cleaned.count(")")
+            if bd > 0:
+                brace_depth = bd
+                parent_state = "none"
+                state = "type_brace"
+            elif pd > 0:
+                paren_depth = pd
+                state = "type_paren"
+            continue
+
+        if re.match(r"^var\s*\(", cleaned):
+            non_exec.add(ln_no)
+            pd = cleaned.count("(") - cleaned.count(")")
+            if pd > 0:
+                paren_depth = pd
+                state = "var_paren"
+            continue
+
+        m_var = re.match(r"^var\s+(.+)$", cleaned)
+        if m_var:
+            rest_var = m_var.group(1)
+            if _go_is_non_exec_var_spec(rest_var):
+                non_exec.add(ln_no)
+                bd = rest_var.count("{") - rest_var.count("}")
+                if bd > 0 and "=" not in rest_var:
+                    brace_depth = bd
+                    parent_state = "none"
+                    state = "var_brace"
+            continue
+
+        if _GO_FUNC_DECL_RE.match(cleaned):
+            found_body, has_stmt, pd, tbd = _go_scan_func_sig_line(cleaned, 0, 0)
+            if found_body:
+                if not has_stmt:
+                    non_exec.add(ln_no)
+            else:
+                non_exec.add(ln_no)
+                if pd > 0 or tbd > 0 or cleaned.endswith(","):
+                    paren_depth = pd
+                    type_brace_depth = tbd
+                    state = "func_sig"
+            continue
+
+        if re.search(r"\bstruct\s*\{\s*$", cleaned):
+            brace_depth = 1
+            parent_state = "none"
+            state = "type_brace"
+            continue
+
+    return non_exec
+
+
 def _compute_non_exec_block_lines(file_lines: list[str], ext: str) -> set[int]:
-    """标记多行属性块 #[...] 与 Go/TS 多行 import (...) / import { ... } 块所在 1-based 行号集合。"""
+    """标记多行属性块 #[...]、Go 编译期非可执行声明块与 TS/JS 多行 import 块所在 1-based 行号集合。"""
+    if ext == ".go":
+        return _compute_go_non_exec_lines(file_lines)
     non_exec: set[int] = set()
     n = len(file_lines)
     in_block_comment = False
     attr_depth = 0
-    in_go_import_paren = False
     in_js_import_brace = False
     for idx in range(n):
         raw = file_lines[idx]
@@ -2802,16 +3190,6 @@ def _compute_non_exec_block_lines(file_lines: list[str], ext: str) -> set[int]:
             if delta > 0:
                 attr_depth = delta
             continue
-        if ext == ".go":
-            if in_go_import_paren:
-                non_exec.add(ln_no)
-                if ")" in cleaned:
-                    in_go_import_paren = False
-                continue
-            if re.match(r"^import\s*\(\s*$", cleaned):
-                non_exec.add(ln_no)
-                in_go_import_paren = True
-                continue
         if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
             if in_js_import_brace:
                 non_exec.add(ln_no)
@@ -3205,7 +3583,7 @@ def _mark_reformat_only_hunks(
     if not remaining:
         return
 
-    # 2) 按邻近行距聚簇做局部窗口 Token 差分，兼容格式化器把单条语句拆分到多个相距数行的单行 hunk
+    # 2) 按紧邻行距聚簇做局部窗口 Token 差分，严格核对整簇守恒或局部等距对齐，防止跨段误标实质改写为 reformat_only
     remaining.sort(key=lambda item: (int(item.get("cand_start") or 1), int(item.get("cand_end") or 1)))
     clusters: list[list[dict]] = []
     for h in remaining:
@@ -3217,7 +3595,7 @@ def _mark_reformat_only_hunks(
         prev_b_end = int(prev.get("base_start") or 1) + max(0, int(prev.get("base_count") or 0))
         cur_c_start = int(h.get("cand_start") or 1)
         cur_b_start = int(h.get("base_start") or 1)
-        if (cur_c_start - prev_c_end) <= 25 and abs(cur_b_start - prev_b_end) <= 25:
+        if (cur_c_start - prev_c_end) <= 8 and abs(cur_b_start - prev_b_end) <= 8:
             clusters[-1].append(h)
         else:
             clusters.append([h])
@@ -3240,24 +3618,56 @@ def _mark_reformat_only_hunks(
 
         base_strs = [t for t, _ in base_toks]
         cand_strs = [t for t, _ in cand_toks]
+        if base_strs == cand_strs:
+            for h in cluster:
+                h["reformat_only"] = True
+                h["mutatable"] = False
+            continue
+
         sm = difflib.SequenceMatcher(None, base_strs, cand_strs, autojunk=False)
         changed_cand_lines: set[int] = set()
-        for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
-            if tag in ("replace", "insert"):
+        changed_base_lines: set[int] = set()
+        cand_to_base_lns: dict[int, set[int]] = {}
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for off in range(j2 - j1):
+                    b_ln = base_toks[i1 + off][1]
+                    c_ln = cand_toks[j1 + off][1]
+                    cand_to_base_lns.setdefault(c_ln, set()).add(b_ln)
+            elif tag in ("replace", "insert"):
                 for k in range(j1, j2):
                     changed_cand_lines.add(cand_toks[k][1])
+                for k in range(i1, i2):
+                    changed_base_lines.add(base_toks[k][1])
             elif tag == "delete":
+                for k in range(i1, i2):
+                    changed_base_lines.add(base_toks[k][1])
                 if j1 < len(cand_toks):
                     changed_cand_lines.add(cand_toks[j1][1])
                 if j1 > 0:
                     changed_cand_lines.add(cand_toks[j1 - 1][1])
 
         cand_lines_with_tokens = {ln for _, ln in cand_toks}
+        base_lines_with_tokens = {ln for _, ln in base_toks}
         for h in cluster:
             hs = int(h.get("cand_start") or 1)
             he = int(h.get("cand_end") or hs)
+            bs = max(1, int(h.get("base_start") or 1))
+            bc = max(0, int(h.get("base_count") or 0))
+            be = bs + max(1, bc) - 1 if bc > 0 else bs
             hunk_tok_lines = [ln for ln in range(hs, he + 1) if ln in cand_lines_with_tokens]
-            if hunk_tok_lines and not any(ln in changed_cand_lines for ln in hunk_tok_lines):
+            if not hunk_tok_lines or any(ln in changed_cand_lines for ln in hunk_tok_lines):
+                continue
+            if bc > 0:
+                base_hunk_tok_lines = [ln for ln in range(bs, be + 1) if ln in base_lines_with_tokens]
+                if any(ln in changed_base_lines for ln in base_hunk_tok_lines):
+                    continue
+            # 要求匹配到的 base token 全部位于当前 hunk 对应的邻近区间内，拒绝跨段张冠李戴
+            near_lo, near_hi = bs - 4, be + 4
+            matched_bases: set[int] = set()
+            for ln in hunk_tok_lines:
+                matched_bases.update(cand_to_base_lns.get(ln, ()))
+            if matched_bases and all(near_lo <= b_ln <= near_hi for b_ln in matched_bases):
                 h["reformat_only"] = True
                 h["mutatable"] = False
 
@@ -4075,6 +4485,77 @@ def _normalized_code_sha256(raw_bytes: bytes, rel_file: str) -> str:
     return _sha256_bytes(collapsed.encode("utf-8"))
 
 
+def _hash_and_check_mutated_bytes(raw_bytes: bytes, rel_file: str) -> tuple[str, bool, str]:
+    """合并源码归一化语义哈希与语法预检，避免 Python 变异体重复 ast.parse。"""
+    ext = Path(rel_file).suffix.lower()
+    if ext == ".py":
+        text = raw_bytes.decode("utf-8", errors="replace")
+        try:
+            tree = ast.parse(text, filename=rel_file)
+            compile(tree, rel_file, "exec")
+        except (SyntaxError, ValueError) as exc:
+            return (
+                _normalized_code_sha256(raw_bytes, rel_file),
+                False,
+                f"COMPILE_ERROR in {rel_file}: {type(exc).__name__}: {exc}",
+            )
+        stripped_tree = _strip_py_docstrings_and_annotations(tree)
+        return _sha256_bytes(ast.unparse(stripped_tree).encode("utf-8")), True, ""
+    norm = _normalized_code_sha256(raw_bytes, rel_file)
+    syn_ok, syn_err = _check_mutated_bytes_syntax(raw_bytes, rel_file)
+    return norm, syn_ok, syn_err
+
+
+def _prevalidate_mutant_chunk_worker(
+    task: tuple[str, bytes, str, list[tuple[int, str, bool]]],
+) -> list[tuple[int, bool, bool, bool, bool, str]]:
+    """顶层可序列化预检 worker：在内存中应用补丁并执行归一化哈希与语法预检。"""
+    rel_file, orig_bytes, before_norm, items = task
+    out: list[tuple[int, bool, bool, bool, bool, str]] = []
+    for item_idx, patch_text, is_zero_ctx in items:
+        mem_after_bytes, mem_zero_ctx = _apply_unified_patch_in_memory(orig_bytes, patch_text)
+        if mem_after_bytes is None:
+            out.append((item_idx, False, False, False, True, ""))
+            continue
+        use_unidiff_zero = bool(is_zero_ctx and mem_zero_ctx)
+        after_norm, syn_ok, syn_err = _hash_and_check_mutated_bytes(mem_after_bytes, rel_file)
+        out.append((item_idx, True, use_unidiff_zero, after_norm != before_norm, syn_ok, syn_err))
+    return out
+
+
+def _prevalidate_mutants_in_memory_parallel(
+    items_by_file: dict[str, list[tuple[int, str, bool]]],
+    orig_file_cache: dict[str, tuple[bytes, str]],
+) -> dict[int, tuple[bool, bool, bool, bool, str]]:
+    """批量内存预检：总量 >= 64 时启用多进程按块并行，显著降低大变更 synth/check-harness 启动耗时。"""
+    total = sum(len(v) for v in items_by_file.values())
+    if total == 0:
+        return {}
+    max_workers = min(max(1, os.cpu_count() or 4), 6)
+    chunk_size = max(16, min(64, (total + max_workers * 2 - 1) // max(1, max_workers * 2)))
+    tasks: list[tuple[str, bytes, str, list[tuple[int, str, bool]]]] = []
+    for rel_file, items in items_by_file.items():
+        orig_bytes, before_norm = orig_file_cache[rel_file]
+        for off in range(0, len(items), chunk_size):
+            tasks.append((rel_file, orig_bytes, before_norm, items[off : off + chunk_size]))
+
+    results: dict[int, tuple[bool, bool, bool, bool, str]] = {}
+    if total >= 64 and len(tasks) >= 2 and max_workers > 1:
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+                for chunk_res in pool.map(_prevalidate_mutant_chunk_worker, tasks):
+                    for item_idx, mem_ok, use_z, changed, syn_ok, syn_err in chunk_res:
+                        results[item_idx] = (mem_ok, use_z, changed, syn_ok, syn_err)
+            return results
+        except (OSError, PermissionError, RuntimeError):
+            results.clear()
+
+    for task in tasks:
+        for item_idx, mem_ok, use_z, changed, syn_ok, syn_err in _prevalidate_mutant_chunk_worker(task):
+            results[item_idx] = (mem_ok, use_z, changed, syn_ok, syn_err)
+    return results
+
+
 def _parse_patch_touched_lines(patch_text: str) -> tuple[dict[str, set[int]], bool]:
     """解析 unified diff patch 实际改动的目标文件与原文件行号，并识别是否为 0-context 补丁。"""
     touched: dict[str, set[int]] = {}
@@ -4438,6 +4919,58 @@ def _collect_proven_verify_scripts(harness_dir: Path, proven_orders: dict[str, d
                 seen.add(rp)
                 scripts.append(sp)
     return scripts
+
+
+def _find_missing_proven_verify_orders(
+    harness_dir: Path,
+    proven_orders: dict[str, dict],
+) -> list[tuple[str, list[str]]]:
+    """返回已在 .osmp/proven 结单但在仓外 harness/ 缺失对应 wo_*_verify 脚本的工单及触及文件清单。"""
+    missing: list[tuple[str, list[str]]] = []
+    for wo_id in sorted(proven_orders.keys()):
+        order = proven_orders[wo_id]
+        leaves = order.get("leaves") or []
+        if not _resolve_wo_verify_scripts(harness_dir, wo_id, leaves):
+            touches = [_norm_rel(str(t)) for t in (order.get("touches") or []) if isinstance(t, str) and str(t).strip()]
+            missing.append((wo_id, touches))
+    return missing
+
+
+def _discover_fallback_pkg_test_for_file(repo: Path, rel_file: str) -> tuple[str, list[str], str] | None:
+    """为缺失仓外 wo_*_verify 的已证文件推导只读包级原生测试命令（不向候选树写入任何测试文件）。"""
+    rel = _norm_rel(rel_file)
+    if not rel:
+        return None
+    fpath = repo / rel
+    if not fpath.is_file():
+        return None
+    ext = fpath.suffix.lower()
+    if ext == ".go":
+        pkg_dir = fpath.parent
+        if not any(pkg_dir.glob("*_test.go")):
+            return None
+        mod_dir = pkg_dir
+        repo_res = repo.resolve()
+        while True:
+            if (mod_dir / "go.mod").is_file():
+                break
+            if mod_dir.resolve() == repo_res or mod_dir.parent == mod_dir:
+                return None
+            mod_dir = mod_dir.parent
+        rel_mod = "." if mod_dir.resolve() == repo_res else mod_dir.resolve().relative_to(repo_res).as_posix()
+        rel_pkg = "." if pkg_dir.resolve() == mod_dir.resolve() else pkg_dir.resolve().relative_to(mod_dir.resolve()).as_posix()
+        pkg_arg = "." if rel_pkg == "." else f"./{rel_pkg}"
+        tag = f"fallback_pkg:go:{rel_mod}:{pkg_arg}"
+        return tag, ["go", "test", "-count=1", pkg_arg], rel_mod
+    if ext == ".py":
+        stem = fpath.stem
+        for cand_rel in (f"tests/test_{stem}.py", str((fpath.parent / f"test_{stem}.py").relative_to(repo).as_posix())):
+            if (repo / cand_rel).is_file():
+                return f"fallback_pkg:py:{cand_rel}", [sys.executable, "-m", "unittest", cand_rel], "."
+        return None
+    if ext == ".rs" and (repo / "Cargo.toml").is_file():
+        return "fallback_pkg:rs:lib", ["cargo", "test", "--lib"], "."
+    return None
 
 
 def _collect_proven_verify_entries(harness_dir: Path, proven_orders: dict[str, dict]) -> list[dict]:
@@ -6132,11 +6665,36 @@ def _extract_script_assert_token(script_path: Path) -> str:
     return m.group(1).strip() if m else ""
 
 
+_CHAIN_CAUSE_MARKERS = (
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:",
+)
+_TB_FILE_RE = re.compile(r'^\s*File\s+"([^"]+)"')
+
+
+def _is_production_exception_not_unrelated(combined: str, mut_file: str = "") -> bool:
+    """区分被测生产代码抛出的领域/异常链错误与真实环境故障，避免误判 UNRELATED_ERROR。"""
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    final_line = lines[-1]
+    if any(m in combined for m in _CHAIN_CAUSE_MARKERS):
+        if not _UNRELATED_ERR_RE.search(final_line):
+            return True
+    if mut_file and re.search(r"\b(?:FileNotFoundError|PermissionError):", final_line):
+        norm_mut = _norm_rel(mut_file)
+        tb_files = [_norm_rel(m.group(1)) for ln in combined.splitlines() if (m := _TB_FILE_RE.match(ln))]
+        if tb_files and any(f.endswith("/" + norm_mut) or f == norm_mut for f in tb_files[-3:]):
+            return True
+    return False
+
+
 def _classify_verifier_failure(
     rc: int,
     out: str,
     err: str,
     expected_assertion: str = "",
+    mut_file: str = "",
 ) -> str:
     combined = ((out or "") + "\n" + (err or "")).strip()
     if rc == 124:
@@ -6152,7 +6710,7 @@ def _classify_verifier_failure(
             return "TIMEOUT"
         if _COMPILE_ERR_RE.search(combined):
             return "COMPILE_ERROR"
-        if _UNRELATED_ERR_RE.search(combined):
+        if _UNRELATED_ERR_RE.search(combined) and not _is_production_exception_not_unrelated(combined, mut_file=mut_file):
             return "UNRELATED_ERROR"
     if expected_assertion and expected_assertion not in combined:
         return "UNRELATED_ERROR"
@@ -6188,6 +6746,7 @@ def _run_mutation_suite_on_scratch(
     extra_env: dict | None = None,
     prebuild_script: Path | None = None,
     mut_file: str = "",
+    fallback_pkg_cmd: tuple[str, list[str], str] | None = None,
 ) -> tuple[bool, str]:
     passed_names: list[str] = []
     anomalies: list[tuple[str, str]] = []
@@ -6246,12 +6805,42 @@ def _run_mutation_suite_on_scratch(
         if timings_out is not None:
             timings_out[vscript.name] = round(time.monotonic() - t0, 4)
         req_tok = expected_assertion or _extract_script_assert_token(vscript)
-        cls = _classify_verifier_failure(vrc, vout, verr, expected_assertion=req_tok)
+        cls = _classify_verifier_failure(vrc, vout, verr, expected_assertion=req_tok, mut_file=mut_file)
         if cls == "PASSED":
             passed_names.append(vscript.name)
             return "PASSED", ""
         tail = (((vout or "") + "\n" + (verr or "")).strip())[-600:]
         return cls, f"{vscript.name} {cls.lower()} (exit={vrc}): {tail}"
+
+    def _eval_fallback_pkg(fb_spec: tuple[str, list[str], str]) -> tuple[str, str]:
+        fb_tag, fb_argv, fb_cwd_rel = fb_spec
+        t0 = time.monotonic()
+        fb_to = _script_timeout_for(fb_tag, max(timeout, 45), script_timings, dynamic_timeout)
+        fb_cwd = scratch if fb_cwd_rel in ("", ".") else (scratch / fb_cwd_rel)
+        fb_env = sandbox_env(eph_root, extra=active_env)
+        try:
+            proc = subprocess.run(
+                fb_argv,
+                cwd=str(fb_cwd),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=fb_to,
+                env=fb_env,
+            )
+            frc, fout, ferr = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            frc, fout, ferr = 124, (exc.stdout or ""), f"TIMEOUT after {fb_to}s"
+        except OSError as exc:
+            frc, fout, ferr = 126, "", f"EXEC_ERROR: {exc}"
+        if timings_out is not None:
+            timings_out[fb_tag] = round(time.monotonic() - t0, 4)
+        cls = _classify_verifier_failure(frc, fout, ferr, expected_assertion=expected_assertion, mut_file=mut_file)
+        if cls == "PASSED":
+            passed_names.append(fb_tag)
+            return "PASSED", ""
+        tail = (((fout or "") + "\n" + (ferr or "")).strip())[-600:]
+        return cls, f"{fb_tag} {cls.lower()} (exit={frc}): {tail}"
 
     def _eval_sym() -> tuple[str, str]:
         if control_passed is not None and sym_script.name not in control_passed:
@@ -6264,7 +6853,7 @@ def _run_mutation_suite_on_scratch(
         if timings_out is not None:
             timings_out[sym_script.name] = round(time.monotonic() - t0, 4)
         req_tok = expected_assertion or _extract_script_assert_token(sym_script)
-        cls = _classify_verifier_failure(rc, out, err, expected_assertion=req_tok)
+        cls = _classify_verifier_failure(rc, out, err, expected_assertion=req_tok, mut_file=mut_file)
         if cls == "PASSED":
             passed_names.append(sym_script.name)
             return "PASSED", ""
@@ -6305,6 +6894,8 @@ def _run_mutation_suite_on_scratch(
     if matched_scripts is not None or unmatched_scripts is not None:
         for vscript in (matched_scripts or []):
             ordered_calls.append(("verify", vscript))
+        if fallback_pkg_cmd is not None:
+            ordered_calls.append(("fallback_pkg", None))
         if script_timings is not None:
             tail_checks: list[tuple[float, int, str, str, Path | None]] = []
             for vscript in (unmatched_scripts or []):
@@ -6323,6 +6914,8 @@ def _run_mutation_suite_on_scratch(
         ordered_calls.append(("symptom", None))
         for vscript in verify_scripts:
             ordered_calls.append(("verify", vscript))
+        if fallback_pkg_cmd is not None:
+            ordered_calls.append(("fallback_pkg", None))
         ordered_calls.append(("pbt", None))
 
     is_control_mode = (control_passed is None and detail_out is not None and detail_out.get("mode") == "control")
@@ -6330,6 +6923,9 @@ def _run_mutation_suite_on_scratch(
         if kind == "verify" and vsp is not None:
             cls, msg = _eval_verify(vsp)
             tag = vsp.name
+        elif kind == "fallback_pkg" and fallback_pkg_cmd is not None:
+            cls, msg = _eval_fallback_pkg(fallback_pkg_cmd)
+            tag = fallback_pkg_cmd[0]
         elif kind == "symptom":
             cls, msg = _eval_sym()
             tag = "symptom_witness"
@@ -6656,10 +7252,6 @@ def _verify_budget_ci_execution_integrity(eff_cs: dict | None, repo: Path) -> tu
     budgets = eff_cs.get("product_budgets") or []
     if not budgets:
         return True, ""
-    try:
-        import yaml
-    except ImportError:
-        return False, "核验预算 CI 完整性需要 PyYAML"
 
     by_manifest: dict[str, list[dict]] = {}
     for b in budgets:
@@ -6671,7 +7263,7 @@ def _verify_budget_ci_execution_integrity(eff_cs: dict | None, repo: Path) -> tu
         if not mpath.is_file():
             return False, f"预算 CI 清单不存在: {norm_manifest}"
         try:
-            wf = yaml.safe_load(mpath.read_text(encoding="utf-8", errors="replace"))
+            wf = plan_ir.safe_load_yaml(mpath.read_text(encoding="utf-8", errors="replace"))
         except Exception as exc:
             return False, f"预算 CI 清单解析失败: {exc}"
         jobs = wf.get("jobs") if isinstance(wf, dict) else None
@@ -6794,6 +7386,7 @@ def _evaluate_product_budgets(
     ]
     newest_prod_mtime = max(prod_mtimes) if prod_mtimes else 0.0
 
+    built_artifacts: set[str] = set()
     for idx, budget in enumerate(budgets):
         metric = str(budget.get("metric") or f"budget_{idx}")
         unit = str(budget.get("unit") or "")
@@ -6801,6 +7394,7 @@ def _evaluate_product_budgets(
         threshold = float(budget.get("threshold"))
         art_rel = _norm_rel(str(budget.get("artifact_path") or ""))
         m_cmd = str(budget.get("measurement_command") or "").strip()
+        b_cmd = str(budget.get("build_command") or "").strip()
         art_file = repo / art_rel
         key_id = f"{idx}:{art_rel}"
 
@@ -6809,6 +7403,41 @@ def _evaluate_product_budgets(
             errors.append(err)
             records.append({"metric": metric, "artifact_path": art_rel, "passed": False, "error": err})
             continue
+
+        if expected_hashes is None and b_cmd and art_rel not in built_artifacts:
+            if _STALE_CI_BUILD_RE.search(b_cmd):
+                err = f"预算 {metric} 构建命令包含跳过构建标记: {b_cmd}"
+                errors.append(err)
+                records.append({"metric": metric, "artifact_path": art_rel, "passed": False, "error": err})
+                continue
+            b_env = sandbox_env(eph_root, {
+                "OSMP_REPO": str(repo),
+                "OSMP_EPHEMERAL_DIR": str(eph_root),
+                "OSMP_ARTIFACT_PATH": art_rel,
+                "OSMP_CAND_TREE_SHA256": cand_sha,
+            })
+            try:
+                b_proc = subprocess.run(
+                    b_cmd,
+                    shell=True,
+                    cwd=str(repo),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=_resolve_core_suite_budget_sec(),
+                    env=b_env,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                err = f"预算 {metric} 构建执行异常: {exc}"
+                errors.append(err)
+                records.append({"metric": metric, "artifact_path": art_rel, "passed": False, "error": err})
+                continue
+            if b_proc.returncode != 0:
+                err = f"预算 {metric} 构建失败 (exit={b_proc.returncode}): {((b_proc.stderr or '') + ' ' + (b_proc.stdout or '')).strip()[:200]}"
+                errors.append(err)
+                records.append({"metric": metric, "artifact_path": art_rel, "passed": False, "error": err})
+                continue
+            built_artifacts.add(art_rel)
 
         pre_exists = art_file.is_file()
         pre_sha = _sha256_file(art_file) if pre_exists else ""
@@ -7687,6 +8316,50 @@ def cmd_synth(
         e["script"]
         for e in sorted(verify_entries, key=lambda e: (float(e.get("elapsed_sec", 5.0)), e["script"].name))
     ]
+    missing_proven_orders = _find_missing_proven_verify_orders(dirs["harness"], proven_orders)
+    calibration["missing_proven_verifiers"] = len(missing_proven_orders)
+    fallback_pkg_by_file: dict[str, tuple[str, list[str], str]] = {}
+    allow_fallback_pkg = os.environ.get("OSMP_SYNTH_FALLBACK_PKG_TEST", "").strip() != "0"
+    if missing_proven_orders and allow_fallback_pkg:
+        covered_touch_files: set[str] = set()
+        for ve in verify_entries:
+            for t in ve.get("touches") or ():
+                covered_touch_files.add(_norm_rel(str(t)))
+        missing_files: list[str] = []
+        for _wo_id, touches in missing_proven_orders:
+            for t in touches:
+                nt = _norm_rel(t)
+                if nt and nt not in covered_touch_files and nt not in missing_files:
+                    missing_files.append(nt)
+        validated_pkg_specs: dict[str, tuple[str, list[str], str] | None] = {}
+        for mf in missing_files:
+            fb_spec = _discover_fallback_pkg_test_for_file(tree_scratch_proj, mf)
+            if fb_spec is None:
+                continue
+            fb_tag, fb_argv, fb_cwd_rel = fb_spec
+            if fb_tag not in validated_pkg_specs:
+                fb_cwd = tree_scratch_proj if fb_cwd_rel in ("", ".") else (tree_scratch_proj / fb_cwd_rel)
+                try:
+                    fb_t0 = time.monotonic()
+                    fb_proc = subprocess.run(
+                        fb_argv,
+                        cwd=str(fb_cwd),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        env=sandbox_env(eph_root),
+                    )
+                    if fb_proc.returncode == 0:
+                        validated_pkg_specs[fb_tag] = fb_spec
+                    else:
+                        validated_pkg_specs[fb_tag] = None
+                except (subprocess.TimeoutExpired, OSError):
+                    validated_pkg_specs[fb_tag] = None
+            if validated_pkg_specs.get(fb_tag) is not None:
+                fallback_pkg_by_file[mf] = fb_spec
+        if fallback_pkg_by_file:
+            calibration["fallback_pkg_tests"] = sorted({v[0] for v in fallback_pkg_by_file.values()})
 
     prebuild_script = _find_harness_script(dirs["harness"], "mutant_prebuild")
     if prebuild_script is not None:
@@ -7864,6 +8537,9 @@ def cmd_synth(
         for mh in mutatable_hunks:
             mutatable_ranges_by_file.setdefault(mh["file"], []).append((mh["cand_start"], mh["cand_end"]))
 
+        staged_pre_items: list[dict] = []
+        items_by_file: dict[str, list[tuple[int, str, bool]]] = {}
+
         for idx, m in enumerate(raw_mutants):
             if not isinstance(m, dict):
                 mut_bad += fail(lines, f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — manifest[{idx}] 必须为对象 (✗R46)", "osmp:变异探针失格")
@@ -7964,15 +8640,34 @@ def cmd_synth(
                 target_fp0 = tree_scratch_proj / mfile
                 ob0 = target_fp0.read_bytes() if target_fp0.is_file() else b""
                 orig_file_cache[mfile] = (ob0, _normalized_code_sha256(ob0, mfile))
+
+            stage_idx = len(staged_pre_items)
+            staged_pre_items.append({
+                "mid": mid,
+                "mfile": mfile,
+                "touched_lines": touched_lines,
+                "is_zero_ctx": is_zero_ctx,
+                "patch_path": patch_path,
+                "patch_text": patch_text,
+                "expected_assertion": str(m.get("expected_assertion") or "").strip(),
+            })
+            items_by_file.setdefault(mfile, []).append((stage_idx, patch_text, is_zero_ctx))
+
+        pre_mem_results = _prevalidate_mutants_in_memory_parallel(items_by_file, orig_file_cache)
+
+        for stage_idx, item in enumerate(staged_pre_items):
+            mid = item["mid"]
+            mfile = item["mfile"]
+            touched_lines = item["touched_lines"]
+            is_zero_ctx = item["is_zero_ctx"]
+            patch_path = item["patch_path"]
+            patch_text = item["patch_text"]
             orig_bytes, before_norm = orig_file_cache[mfile]
 
-            mem_after_bytes, mem_zero_ctx = _apply_unified_patch_in_memory(orig_bytes, patch_text)
-            if mem_after_bytes is not None:
-                use_unidiff_zero = bool(is_zero_ctx and mem_zero_ctx)
-                after_bytes = mem_after_bytes
-                after_norm = _normalized_code_sha256(after_bytes, mfile)
-                pre_syn_ok, pre_syn_err = _check_mutated_bytes_syntax(after_bytes, mfile)
-            else:
+            mem_ok, use_unidiff_zero, norm_changed, pre_syn_ok, pre_syn_err = pre_mem_results.get(
+                stage_idx, (False, False, False, True, "")
+            )
+            if not mem_ok:
                 _m_dir_args = _git_apply_dir_args if (_git_prefix and not mfile.startswith(_git_prefix + "/")) else []
                 apply_flags = ["git", "-C", str(tree_scratch_proj), "apply", *_m_dir_args]
                 check_proc = subprocess.run([*apply_flags, "--check", str(patch_path)], capture_output=True, text=True)
@@ -8007,11 +8702,12 @@ def cmd_synth(
                         continue
                     after_bytes = target_fp.read_bytes() if target_fp.is_file() else b""
                     after_norm = _normalized_code_sha256(after_bytes, mfile)
+                    norm_changed = (before_norm != after_norm)
                     pre_syn_ok, pre_syn_err = _check_mutated_file_syntax(target_fp, mfile)
                 finally:
                     _restore_scratch_files(tree_scratch_proj, [mfile], cand_snapshot, tree_base_proj)
 
-            if before_norm == after_norm:
+            if not norm_changed:
                 hard_blocks.append({
                     "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
                     "code": "CALIBRATION_FAIL:MUTATOR_FAKE",
@@ -8034,7 +8730,7 @@ def cmd_synth(
                 "file": mfile,
                 "line": touched_lines[0],
                 "touched_lines": touched_lines,
-                "expected_assertion": str(m.get("expected_assertion") or "").strip(),
+                "expected_assertion": item["expected_assertion"],
                 "pre_syn_ok": pre_syn_ok,
                 "pre_syn_err": pre_syn_err,
                 "patch_path": patch_path,
@@ -8361,6 +9057,7 @@ def cmd_synth(
                         extra_env=slot_env,
                         prebuild_script=prebuild_script,
                         mut_file=mut["file"],
+                        fallback_pkg_cmd=fallback_pkg_by_file.get(mut_rel),
                     )
                     verdict = str(mut_detail.get("verdict") or ("SURVIVED" if suite_passed else "KILLED"))
                     if verdict not in _VALID_MUTANT_VERDICTS:
@@ -8428,7 +9125,7 @@ def cmd_synth(
                         time_budget_sec is not None
                         and time_budget_sec > 0
                         and evaluated_now > 0
-                        and (time.monotonic() - t_cmd0) >= time_budget_sec
+                        and (time.monotonic() - t_synth0) >= time_budget_sec
                     ):
                         paused_by_budget = True
 
@@ -9156,6 +9853,8 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                         orig_cache: dict[str, tuple[bytes, str]] = {}
                         covered_hunks: set[int] = set()
                         valid_touched_by_file: dict[str, set[int]] = {}
+                        chk_staged: list[tuple[str, str, list[int]]] = []
+                        chk_items_by_file: dict[str, list[tuple[int, str, bool]]] = {}
                         for idx_m, m in enumerate(raw_mutants):
                             if not isinstance(m, dict):
                                 bad += fail(lines, f"osmp:变异探针失格 manifest[{idx_m}] 非对象 (✗R46)", "osmp:变异探针失格")
@@ -9168,7 +9867,7 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                                 bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 缺少文件或补丁 ({pname}) (✗R46)", "osmp:变异探针失格")
                                 continue
                             ptxt = ppath.read_text(encoding="utf-8", errors="replace")
-                            touched_map, _is_z = _parse_patch_touched_lines(ptxt)
+                            touched_map, is_z = _parse_patch_touched_lines(ptxt)
                             t_lines = sorted(touched_map.get(mf) or ())
                             if not t_lines:
                                 bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 补丁未修改 {mf} (✗R46)", "osmp:变异探针失格")
@@ -9179,16 +9878,22 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                                 tfp = chk_scratch_proj / mf
                                 ob = tfp.read_bytes() if tfp.is_file() else b""
                                 orig_cache[mf] = (ob, _normalized_code_sha256(ob, mf))
-                            ob, bnorm = orig_cache[mf]
-                            after_b, _ = _apply_unified_patch_in_memory(ob, ptxt)
-                            if after_b is None:
+                            st_idx = len(chk_staged)
+                            chk_staged.append((mid, mf, t_lines))
+                            chk_items_by_file.setdefault(mf, []).append((st_idx, ptxt, is_z))
+
+                        chk_mem_res = _prevalidate_mutants_in_memory_parallel(chk_items_by_file, orig_cache)
+                        for st_idx, (mid, mf, t_lines) in enumerate(chk_staged):
+                            mem_ok, _use_z, norm_changed, syn_ok, syn_err = chk_mem_res.get(
+                                st_idx, (False, False, False, True, "")
+                            )
+                            if not mem_ok:
                                 bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 补丁上下文失配 ({mf}:{t_lines[0]}) (✗R46)", "osmp:变异探针失格")
                                 continue
                             mutants_checked += 1
-                            if _normalized_code_sha256(after_b, mf) == bnorm:
+                            if not norm_changed:
                                 bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 为纯注释/空白假变异 ({mf}:{t_lines[0]}) (✗R46)", "osmp:变异探针失格")
                                 continue
-                            syn_ok, syn_err = _check_mutated_bytes_syntax(after_b, mf)
                             if not syn_ok:
                                 syntax_err_count += 1
                                 bad += fail(lines, f"osmp:变异探针失格 变异体 {mid} 语法预检失败: {syn_err} (✗R46)", "osmp:变异探针失格")
@@ -9226,6 +9931,16 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
             if chk_mutants.exists():
                 shutil.rmtree(chk_mutants, ignore_errors=True)
 
+    missing_proven_orders = _find_missing_proven_verify_orders(harness_dir, proven_orders_v3(cdir))
+    if missing_proven_orders:
+        preview = ", ".join(wo_id for wo_id, _ in missing_proven_orders[:8]) + (
+            f" (+{len(missing_proven_orders) - 8} more)" if len(missing_proven_orders) > 8 else ""
+        )
+        warnings.append(
+            f"缺失已证工单仓外验证脚本 {len(missing_proven_orders)} 份 ({preview})；"
+            "synth 将自动为对应触及文件挂载只读包级原生单测兜底（可通过 OSMP_SYNTH_FALLBACK_PKG_TEST=0 关闭）"
+        )
+
     header = "CHECK_HARNESS: OK" if bad == 0 else "CHECK_HARNESS: FAILED"
     summary_lines = [
         header,
@@ -9233,6 +9948,11 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         f"SCRIPTS_CHECKED: {checked_scripts}",
         f"MUTATABLE_HUNKS: {mutatable_hunk_count} (reformat_only_exempted={reformat_exempt_count})",
         f"MUTANTS_PRECHECKED: {mutants_checked} (syntax_errors={syntax_err_count}, uncovered_hunks={uncovered_hunk_count}, uncovered_branches={uncovered_branch_count})",
+        *(
+            [f"MISSING_PROVEN_VERIFIERS: {len(missing_proven_orders)}"]
+            if missing_proven_orders
+            else []
+        ),
         f"WARNINGS: {len(warnings)}",
         *[f"WARN: {w}" for w in warnings],
         "FUSE_IMPACT: NONE (zero-fuse preflight)",
@@ -9767,7 +10487,7 @@ def _unexpected_post_synth_drifts(
     all_keys = sorted(changed_now | set(recorded.keys()))
     drifts: list[str] = []
     for rel in all_keys:
-        if rel in allowed_files:
+        if rel in allowed_files or _is_model_publish_internal_rel(rel):
             continue
         cur_h = _file_hash_or_absent(repo / rel)
         prev_h = recorded.get(rel)
@@ -9835,7 +10555,7 @@ def check_fold_laws_ready(cdir: Path, repo: Path, plan: dict) -> tuple[bool, lis
     return (len(unmet) == 0), unmet
 
 
-def _fold_topology_snapshot(repo: Path, plan: dict, cand_graph: dict, fold_laws: list[dict]) -> Path:
+def _build_folded_topology_snapshot(repo: Path, plan: dict, cand_graph: dict, fold_laws: list[dict]) -> dict:
     topo_file = repo / "openspec" / "topology.json"
     existing = {}
     if topo_file.is_file():
@@ -9995,6 +10715,12 @@ def _fold_topology_snapshot(repo: Path, plan: dict, cand_graph: dict, fold_laws:
         if eff_cs.get("waive_orphan_golden_reason"):
             persisted_cs["waive_orphan_golden_reason"] = eff_cs["waive_orphan_golden_reason"]
         snapshot["core_suite"] = persisted_cs
+    return snapshot
+
+
+def _fold_topology_snapshot(repo: Path, plan: dict, cand_graph: dict, fold_laws: list[dict]) -> Path:
+    topo_file = repo / "openspec" / "topology.json"
+    snapshot = _build_folded_topology_snapshot(repo, plan, cand_graph, fold_laws)
     topo_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_topo = topo_file.with_name(f"{topo_file.name}.tmp.{os.getpid()}")
     tmp_topo.write_text(
@@ -10005,14 +10731,14 @@ def _fold_topology_snapshot(repo: Path, plan: dict, cand_graph: dict, fold_laws:
     return topo_file
 
 
-def _prune_entry_seeds(repo: Path, cand_graph: dict) -> None:
+def _build_pruned_entry_seeds(repo: Path, cand_graph: dict) -> dict | list | None:
     seeds_file = repo / "openspec" / "entry-seeds.json"
     if not seeds_file.is_file():
-        return
+        return None
     try:
         data = json.loads(seeds_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return
+        return None
     valid_syms = {s["id"] for s in (cand_graph.get("symbols") or [])}
     valid_shorts = {sid.split(".")[-1].split(":")[-1] for sid in valid_syms}
 
@@ -10031,16 +10757,139 @@ def _prune_entry_seeds(repo: Path, cand_graph: dict) -> None:
         return True
 
     if isinstance(data, list):
-        pruned = [x for x in data if keep_seed(x)]
-        seeds_file.write_text(json.dumps(pruned, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    elif isinstance(data, dict):
+        return [x for x in data if keep_seed(x)]
+    if isinstance(data, dict):
         changed_any = False
         for key in ("seeds", "entries", "entry_roots"):
             if isinstance(data.get(key), list):
                 data[key] = [x for x in data[key] if keep_seed(x)]
                 changed_any = True
         if changed_any:
-            seeds_file.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            return data
+    return None
+
+
+def _prune_entry_seeds(repo: Path, cand_graph: dict) -> None:
+    pruned = _build_pruned_entry_seeds(repo, cand_graph)
+    if pruned is None:
+        return
+    seeds_file = repo / "openspec" / "entry-seeds.json"
+    seeds_file.write_text(json.dumps(pruned, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _should_use_model_fold(repo: Path, plan: dict, cdir: Path) -> bool:
+    if (repo / model_fold.MODEL_DIR_REL / "manifest.json").is_file():
+        return True
+    if plan_ir.plan_model_binding_of(plan) is not None:
+        return True
+    if (cdir / "model" / "delta.json").is_file():
+        return True
+    return False
+
+
+def _prepare_change_specs_for_publish(cdir: Path, repo: Path) -> tuple[Path | None, dict[str, str] | None]:
+    src_specs = cdir / "specs"
+    if not src_specs.is_dir():
+        return None, None
+    dst_orch = repo / "openspec" / "specs" / "orchestration" / "spec.md"
+    src_orch = src_specs / "orchestration" / "spec.md"
+    # 与 _merge_change_specs 语义保持一致：项目已有 orchestration/spec.md 时不覆盖之
+    if (src_orch.is_file() or src_orch.is_symlink()) and dst_orch.is_file():
+        src_base = src_specs.resolve(strict=False)
+        updates: dict[str, str] = {}
+        for child in sorted(src_specs.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or child.name == "orchestration":
+                continue
+            spec_md = child / "spec.md"
+            if not spec_md.is_file() and not spec_md.is_symlink():
+                continue
+            resolved = model_fold.ensure_within_root(spec_md, src_base)
+            updates[child.name] = resolved.read_text(encoding="utf-8")
+        return None, updates if updates else None
+    return src_specs, None
+
+
+def _resolve_fold_delta_and_base(
+    repo: Path,
+    plan: dict,
+    cdir: Path,
+    base_model: dict,
+) -> tuple[dict, str]:
+    actual_base_rev = model_fold.compute_model_revision(base_model)
+    plan_binding = plan_ir.plan_model_binding_of(plan)
+    delta_file = cdir / "model" / "delta.json"
+
+    def _load_delta_file() -> dict:
+        raw = json.loads(delta_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("model/delta.json 必须为 JSON 对象")
+        return raw
+
+    if plan_binding is not None:
+        binding_base = str(plan_binding.get("base_revision") or "").strip()
+        binding_delta = plan_binding.get("model_delta")
+        if (
+            isinstance(binding_delta, dict)
+            and isinstance(binding_delta.get("operations"), list)
+            and binding_delta["operations"]
+        ):
+            delta = copy.deepcopy(binding_delta)
+        elif delta_file.is_file():
+            delta = _load_delta_file()
+        else:
+            delta = model_fold.delta_from_plan(base_model, plan, root=repo)
+        delta_base = str(delta.get("base_revision") or "").strip()
+        if binding_base and delta_base and binding_base != delta_base:
+            raise ValueError(
+                f"model_binding.base_revision ({binding_base}) 与 delta.base_revision ({delta_base}) 不一致"
+            )
+        expected_base_rev = binding_base or delta_base or actual_base_rev
+    elif delta_file.is_file():
+        delta = _load_delta_file()
+        delta_base = str(delta.get("base_revision") or "").strip()
+        expected_base_rev = delta_base or actual_base_rev
+    else:
+        delta = model_fold.delta_from_plan(base_model, plan, root=repo)
+        expected_base_rev = actual_base_rev
+
+    delta = copy.deepcopy(delta)
+    if expected_base_rev and not str(delta.get("base_revision") or "").strip():
+        delta["base_revision"] = expected_base_rev
+    return delta, expected_base_rev
+
+
+def _cleanup_generated_caches(repo: Path, change_name: str) -> None:
+    gen_root = repo / "openspec" / ".generated"
+    if not (gen_root.exists() or gen_root.is_symlink()):
+        return
+    repo_resolved = repo.resolve(strict=False)
+    safe_change = str(change_name or "").strip()
+    if safe_change and "/" not in safe_change and "\\" not in safe_change and safe_change not in (".", ".."):
+        gen_change = gen_root / "changes" / safe_change
+        if gen_change.is_symlink():
+            gen_change.unlink()
+        elif gen_change.exists():
+            resolved_change = model_fold.ensure_within_root(gen_change, repo_resolved)
+            if resolved_change.is_dir():
+                shutil.rmtree(resolved_change, ignore_errors=False)
+            elif resolved_change.exists():
+                resolved_change.unlink()
+    gen_proj = gen_root / "project"
+    if gen_proj.is_symlink():
+        gen_proj.unlink()
+    elif gen_proj.exists():
+        resolved_proj = model_fold.ensure_within_root(gen_proj, repo_resolved)
+        if resolved_proj.is_dir():
+            shutil.rmtree(resolved_proj, ignore_errors=False)
+        elif resolved_proj.exists():
+            resolved_proj.unlink()
+    for empty_dir in (gen_root / "changes", gen_root):
+        if empty_dir.is_dir() and not empty_dir.is_symlink():
+            try:
+                if not any(empty_dir.iterdir()):
+                    empty_dir.rmdir()
+            except OSError:
+                pass
 
 
 def _merge_change_specs(cdir: Path, repo: Path) -> None:
@@ -10088,6 +10937,15 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         missing = sorted(all_leaf_ids - proven_set)
         lines.append(f"FAIL osmp:尚有未证叶工单 {', '.join(missing)}，禁止折叠归档")
         return 1, lines, "\n".join(lines) + "\n"
+
+    use_model_fold = _should_use_model_fold(repo, plan, cdir)
+    if use_model_fold:
+        pub_state = model_fold.inspect_publish_state(repo)
+        if pub_state.get("needs_recovery"):
+            lines.append(
+                f"FAIL osmp:模型发布待恢复 state={pub_state.get('state', '')} publish_id={pub_state.get('publish_id', '')}，请先恢复发布后再重试折叠（未清理变更与沙箱）"
+            )
+            return 1, lines, "\n".join(lines) + "\n"
 
     eph_root = ephemeral_root_of(repo, plan["change"])
     dirs = ensure_ephemeral_dirs(eph_root)
@@ -10405,9 +11263,90 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         return 1, lines, "\n".join(lines) + "\n"
 
     # 定长状态折叠：State = Fold(State, Δ)
-    _fold_topology_snapshot(repo, plan, cand_graph, fold_laws)
-    _merge_change_specs(cdir, repo)
-    _prune_entry_seeds(repo, cand_graph)
+    model_receipt_lines: list[str] = []
+    if use_model_fold:
+        pub_state = model_fold.inspect_publish_state(repo)
+        if pub_state.get("needs_recovery"):
+            lines.append(
+                f"FAIL osmp:模型发布待恢复 state={pub_state.get('state', '')} publish_id={pub_state.get('publish_id', '')}，请先恢复发布后再重试折叠（未清理变更与沙箱）"
+            )
+            return 1, lines, "\n".join(lines) + "\n"
+
+        try:
+            base_model = model_fold.load_model(repo, allow_empty=True, validate=True)
+        except Exception as exc:
+            lines.append(f"FAIL osmp:模型加载失败 {exc}，未清理变更与沙箱")
+            return 1, lines, "\n".join(lines) + "\n"
+
+        try:
+            delta, expected_base_revision = _resolve_fold_delta_and_base(repo, plan, cdir, base_model)
+            target_model = model_fold.apply_delta(
+                base_model,
+                delta,
+                root=repo,
+                strict_base_revision=True,
+                validate=True,
+            )
+        except (model_fold.StaleBaseRevisionError, model_fold.DeltaError, model_fold.ModelValidationError, OSError, ValueError) as exc:
+            lines.append(f"FAIL osmp:目标模型合成失败 {exc}，未清理变更与沙箱")
+            return 1, lines, "\n".join(lines) + "\n"
+
+        impl_check = model_fold.verify_target_against_implementation(
+            target_model,
+            repo,
+            plan=plan,
+            changed_files=changed,
+        )
+        if not impl_check.get("ok"):
+            detail_parts = [
+                f"{m.get('kind', '?')}({m.get('object_id') or m.get('path') or '?'}: {m.get('detail') or m.get('drift_kind') or ''})"
+                for m in (impl_check.get("mismatches") or [])[:6]
+            ]
+            lines.append(
+                f"FAIL osmp:实现偏离已签目标 {'; '.join(detail_parts)}，已阻断发布且未清理变更与沙箱"
+            )
+            return 1, lines, "\n".join(lines) + "\n"
+
+        try:
+            topo_snap = _build_folded_topology_snapshot(repo, plan, cand_graph, fold_laws)
+            pruned_seeds = _build_pruned_entry_seeds(repo, cand_graph)
+            change_specs_dir, specs_updates = _prepare_change_specs_for_publish(cdir, repo)
+            publish_receipt = model_fold.publish_model(
+                repo,
+                target_model,
+                change=plan["change"],
+                expected_base_revision=expected_base_revision,
+                idempotency_key=f"{plan['change']}:{plan_sha}",
+                change_specs_dir=change_specs_dir,
+                specs_updates=specs_updates,
+                topology_snapshot=topo_snap,
+                entry_seeds=pruned_seeds,
+            )
+        except (model_fold.PublishError, Exception) as exc:
+            lines.append(f"FAIL osmp:模型发布失败 {exc}，未清理变更与沙箱")
+            return 1, lines, "\n".join(lines) + "\n"
+
+        pub_status = str(publish_receipt.get("status") or "") if isinstance(publish_receipt, dict) else ""
+        if (
+            not isinstance(publish_receipt, dict)
+            or publish_receipt.get("readback_verified") is not True
+            or pub_status not in ("published", "already_published")
+        ):
+            rb_val = publish_receipt.get("readback_verified") if isinstance(publish_receipt, dict) else None
+            lines.append(
+                f"FAIL osmp:模型发布失败 回执异常 status={pub_status!r} readback_verified={rb_val!r}，未清理变更与沙箱"
+            )
+            return 1, lines, "\n".join(lines) + "\n"
+
+        target_rev = str(publish_receipt.get("target_revision") or "")
+        model_receipt_lines = [
+            f"MODEL_REVISION: {target_rev}",
+            f"MODEL_PUBLISH_STATUS: {pub_status}",
+        ]
+    else:
+        _fold_topology_snapshot(repo, plan, cand_graph, fold_laws)
+        _merge_change_specs(cdir, repo)
+        _prune_entry_seeds(repo, cand_graph)
 
     waived_items = [
         f"{r['counterexample_id']}({r.get('reason', '')})"
@@ -10423,11 +11362,12 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         f"CHANGE: {plan['change']}",
         f"BASE_COMMIT: {base_commit}",
         f"PLAN_SHA256: {plan_sha}",
+        *model_receipt_lines,
         f"WAIVED_ITEMS: {', '.join(waived_items) if waived_items else 'none'}",
         f"FOLDED_LAWS: {', '.join(folded_law_items) if folded_law_items else 'none'}",
     ]
 
-    # 物理焚毁：拆卸 worktree、清空即焚沙箱与变更目录
+    # 物理焚毁：拆卸 worktree、清空即焚沙箱与变更目录（模型折叠同时清理派生缓存）
     _remove_worktree(repo, dirs["tree_base"])
     _remove_worktree(repo, dirs["tree_scratch"])
     if eph_root.exists():
@@ -10441,6 +11381,8 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
             pass
     if cdir.exists():
         shutil.rmtree(cdir, ignore_errors=False)
+    if use_model_fold:
+        _cleanup_generated_caches(repo, plan["change"])
 
     if eph_root.exists() or cdir.exists():
         lines.append(f"FAIL osmp:物理焚毁后仍有残留路径 (eph={eph_root.exists()}, cdir={cdir.exists()})")
@@ -10499,6 +11441,12 @@ def derive_v3_step_state(change_dir, repo_root=None) -> tuple[int, list[str], di
             "consecutive_failures": fail_cnt,
             "max_retry": MAX_RETRY,
         }
+
+    pub_state = model_fold.inspect_publish_state(repo)
+    if pub_state.get("needs_recovery"):
+        base_meta["publish_needs_recovery"] = True
+        base_meta["publish_state"] = str(pub_state.get("state") or "")
+        base_meta["publish_id"] = str(pub_state.get("publish_id") or "")
 
     lock_file = cdir / ".osmp" / "plan.lock.json"
     lock_data = None
@@ -10655,6 +11603,7 @@ def derive_v3_step_state(change_dir, repo_root=None) -> tuple[int, list[str], di
                 need_synth = True
 
     if need_synth:
+        missing_proven = _find_missing_proven_verify_orders(dirs["harness"], proven_orders_v3(cdir))
         return 0, lines, {
             **base_meta,
             "change": plan["change"],
@@ -10666,6 +11615,7 @@ def derive_v3_step_state(change_dir, repo_root=None) -> tuple[int, list[str], di
             "executor_role": "SUBAGENT",
             "recommended_subagent": "blind-adversary",
             "hard_blocks": hard_blocks,
+            "missing_proven_verifiers": [wo_id for wo_id, _ in missing_proven],
         }
 
     # 优先级 5：S4_COUNTEREXAMPLE_RULING（engineering 项零打扰直通；agent_repair 项打回子代理修代码；仅显式 human 项停机请人类拍板）

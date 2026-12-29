@@ -28,9 +28,11 @@ R# 全案与实证：[references/anti-patterns/README.md](references/anti-patter
 
 ```
 openspec/
-├── topology.json                            # v3 常数体积 O(|M|) 拓扑真相（含定长沉淀的常驻核心端到端套件 `core_suite`，fold 折叠写入）
+├── model/                                   # 持久项目建模真源（manifest.json、分面 overview/concepts/capabilities/architecture/data-model/constraints.json、分域 domains/<domain>/{model,mechanisms,scenarios}.json、决策 decisions/<adr>.json、证据索引 evidence/index.json）；清理临时变更后仍存，由 fold 原子同步
+├── .generated/                              # 可离线重建派生渲染缓存（project/<mode>.html、changes/<change>/<mode|preview>.html、project-review/）；⊘ 手改 ✗R36，fold 回读通过后清理，随时可经 model render 重建
+├── topology.json                            # v3 常数体积 O(|M|) 拓扑真相（含定长沉淀的常驻核心端到端套件 `core_suite`，fold 折叠写入；与 model/、specs/ 分权协作）
 ├── entry-seeds.json                         # 可选常数体积入口种子（probe 消费，fold 同步）
-├── specs/                                   # 长期规格真源（可选随 fold / F4 转正）
+├── specs/                                   # 长期可验收规格真源（与 model/ 分权协作，可选随 fold / F4 转正）
 └── changes/<top>/                           # 一级活跃变更（v3 fold 后物理焚毁，零 O(t) 历史验证债）
     ├── plan.json / LOGICAL_PLAN.html        # 唯一结构化计划真源 v3(schema_version: 3) / 兼容 v2(plan.yaml) + 按需编译、.gitignore 忽略不入库的 Projection 派生物（含 .osmp/archify/*.html，严禁随归档提交入 Git）零截断离线多模态 H5 Stage-A/B 审阅签字与反例裁决页
     ├── .osmp/                               # 无状态凭证目录（零 state.json）：probe.json / plan.lock.json(semantic_sha256+ack_digest) / compiled-manifest.json / proven/<WO>.json / counterexamples.json / feedback.json
@@ -50,6 +52,7 @@ Sandbox_ephemeral/                           # 仓外物理脱树隔离区：<te
 
 □ 一级 specs ≡ orchestration only（否则 CLI 4/4 不全）∧ 进度 = 一级 checkbox ≔ 叶状态派生视图（⚙leaf status 核对后由 Ω 更新，或由 `plan.json` 单向编译刷新；清单行勾选 ⊘ 凭记忆；派生文件 ⊘ 手改 ✗R36，`ORCHESTRATION.md` 第四节台账跨重编保留）
 □ 三档文档边界：specs/orchestration ≡ 可验收契约 ｜ design ≡ 静态决策（D 表）｜ ORCHESTRATION ≡ 驱动方式+当场账
+□ 长期架构原则与人机职责（配合上文 Ω 铁律，面向跨迭代持久模型）：OpenSpec（`openspec/model/`）承载项目持久建模（与 `openspec/specs/`、`openspec/topology.json`、`openspec/entry-seeds.json` 分权协作，清理临时变更后仍存）｜Archify 承载三态可视化渲染（离线可重建至 `openspec/.generated/`）｜Agent 负责现实世界与模型间语义转换（理解 / 提炼 / 调研 / 反证 / 推演 / 修订）｜程序负责一致性校验、增量影响、状态推导与可恢复演进｜人类负责目标、偏好、阻塞取舍与签核（操作细则见 `§七`）。
 
 ## 二 状态机 M（主流程）
 
@@ -113,6 +116,17 @@ scripts/validate.sh osmp synth <change-dir>                              # v3 S3
 scripts/validate.sh osmp rule <change-dir> --rulings-json '...'          # v3 S4：反例裁决（仅 escalation: human 停机）
 scripts/validate.sh osmp fold <change-dir>                               # v3 S5：fold_as_law 核验 + 复跑全部 wo_*_verify 后折叠
 scripts/validate.sh osmp compile|view|status <change-dir>                # 编译四件套 / 重绘 LOGICAL_PLAN.html / 只读状态
+scripts/validate.sh osmp model <init|status|validate|inspect|drift|render|preview|diff|contribute|research|recover|review> [args...] [--root DIR | --repo DIR] [--json] [--help]  # 持久项目模型 12 子命令（简写：scripts/validate.sh model ...）
+scripts/validate.sh osmp model init [--from-plan PATH] [--project NAME] [--unknown-scope SCOPE ...] [--contributor NAME]
+scripts/validate.sh osmp model status|validate|recover [--root DIR] [--json]
+scripts/validate.sh osmp model inspect [OBJECT_ID] [--kind KIND] [--domain DOM] [--text QUERY] [--trace]
+scripts/validate.sh osmp model drift [--scan-dir DIR ...] [--fail-on-drift]  # 只读检测代码漂移，不静默覆盖模型
+scripts/validate.sh osmp model render [--out PATH] [--mode project|co_creation|change_review] [--change-dir DIR] [--candidate ID] [--focus OBJ_ID]
+scripts/validate.sh osmp model preview <change-dir> [--candidate ID] [--out PATH] [--mode change_review|co_creation] [--focus OBJ_ID] [--no-render]
+scripts/validate.sh osmp model diff <change-dir> [--candidate ID] [--against CAND_B]
+scripts/validate.sh osmp model contribute <change-dir> --kind fact|hypothesis|preference|question|confirmation --quote TEXT --contributor NAME [--content TEXT_OR_JSON] [--target ID ...] [--dep K=V ...] [--mode single_request|rough_idea|full_proposal]
+scripts/validate.sh osmp model research <change-dir> <register|budget|counter-evidence|collect|merge|terminate|list> [args...]
+scripts/validate.sh osmp model review [change-dir] [--mode project|co_creation|change_review] [--candidate ID] [--focus OBJ_ID] [--host HOST] [--port PORT] [--no-browser] [--once]
 scripts/validate.sh witness <change-dir>                                 # 承诺见证三分类硬门
 scripts/validate.sh comments <change-dir> [--root DIR]                   # 约束性注释见证登记门（✗R37）
 scripts/validate.sh antipattern coverage|diagnose|report|retire|escalate # R01–R48 注册表与四要素诊断
@@ -140,3 +154,42 @@ v3 新增守卫速览：`✗R44` 分叶过粗与早合批并发塌缩（强制�
 
 S5→[review-checklist.md](review-checklist.md)｜S6/M'/M''→[apply-orchestration.md](apply-orchestration.md)｜复盘/回写/R 实证→[references/anti-patterns/README.md](references/anti-patterns/README.md)
 旧锚：六阶段↦t1–t7｜六条最易忘↦转移表卫列｜「收尾 F 任务」↦t7
+
+## 七 持久项目模型与协作流程
+
+全新会话无需记忆历史对话或依赖已清理的临时变更目录，直接以仓库 `openspec/model/` 为长期基线按以下规范推进；命令简写 `scripts/validate.sh model` 与 `scripts/validate.sh osmp model` 等价（通用参数 `--root DIR | --repo DIR`、`--json`、`--help`；全参数细则后续衔接 [references/commands.md](references/commands.md)）。禁止按样本项目写死规则或口径。
+
+### 7.1 五大协作流程（新会话照章执行）
+
+1. **首次建模（不强迫同时提变更需求）**：
+   - 导入已有计划：`scripts/validate.sh osmp model init --from-plan <path> --root <DIR>`；
+   - 无既有计划时以空基线（`empty`）或局部域渐进起步（传入 `--unknown-scope` 显式登记未建模边界，态为 `partial`）；
+   - 协作入口支持三种起步形态（`contribute --mode`）：单句诉求（`single_request`）、已有思路（`rough_idea`）、完整方案（`full_proposal`）。
+2. **局部更新与共创纪律**：
+   - 按稳定对象 ID 执行局部增量与影响闭包计算，仅重算受影响候选与失效依赖的局部确认，保留未受影响确认；
+   - 简单明确修改零无关追问，直接落增量并校验；
+   - 贡献记录（`contribute --kind`）严格区分五类：`fact`（事实）/ `hypothesis`（推测）/ `preference`（偏好）/ `question`（提问）/ `confirmation`（确认），必保留原话（`--quote`）与贡献人（`--contributor`）；**提问绝不可冒充或当作确认**；
+   - 研究六阶段分离：`register`（登记）/ `budget`（预算）/ `counter-evidence`（反证）/ `collect`（回收）/ `merge`（合入）/ `terminate`（终止），可用 `list` 查队列；**迟到研究（`late_arrival`）必入待合入队列（`pending_merge`），严禁漏合**；
+   - 独立任务不因阻塞取舍而冻结，受阻项单独列示等待人工裁定。
+3. **来源不明、证据缺失与代码漂移**：
+   - 严格区分空基线（`empty`）、部分已建模未知范围（`partial` + `unknown_scopes`）与完整基线（`complete`），⊘ 虚构未建模域；
+   - 证据状态四档严格区分：`实测 [verified]`、`推演 [inferred]`、`缺证据 [missing]`、`证据过期 [stale]`，缺失或过期条目不得标为实测；
+   - `model drift`（支持 `--scan-dir DIR`、`--fail-on-drift`）只读报告模型与代码的漂移差异，由 Agent 研判修订建议；程序绝不静默以代码覆盖模型。
+4. **两类审阅（职责边界互不替代）**：
+   - **① 共创 / 局部修订审阅**：通过 `model review` 本地服务及 `POST /api/model-feedback` 执行（与 `/api/sign`、`/api/rule`、`/api/feedback` 共用一次性内存会话令牌）；服务端按基线修订与对象内容哈希做 `409` `STALE_REVISION` / `STALE_OBJECT_VERSION` 防陈旧校验；支持四类操作：`annotate`（局部批注）、`request_research`（发起研究）、`propose_alternative`（提出替代）、`confirm_target`（局部确认）；提问绝不可冒充确认。
+   - **② 计划正式签核与反例裁决**：沿用既有 `osmp review` / `LOGICAL_PLAN.html` 6-Hash CAS 签核、`osmp sign`、Stage-B `osmp rule`、`osmp fold`——既有签核与审批门禁不可绕过，且熔断 `FUSE_HALTED`（`MAX_RETRY = 2`）始终优先。
+5. **三种阅读入口（Archify 离线渲染）**：
+   - **① 项目认知（`project`）**：无会话、无临时变更目录即可离线重建（`model render --mode project`），支持场景 → 机制 → 源码与测试往返追溯（`model inspect --trace`）；
+   - **② 方案共创（`co_creation`）**：呈现原话贡献、多候选对比、研究反证与阻塞取舍；
+   - **③ 变更审阅（`change_review`）**：呈现 7 维语义差异（`capabilities` / `structure` / `data` / `mechanisms` / `behavior` / `constraints` / `implementation`）、主线分叉点新旧对照与可展开全量细节差异。
+   - 三种入口均支持聚焦对象联动（`--focus OBJ_ID`）、层级展开与返回原位。
+
+### 7.2 可恢复发布与中断恢复
+
+- `osmp fold` 对启用持久模型的项目先核对已签目标与实际实现（发现偏离即阻断发布），再经 `model_fold` 同锁暂存四类长期产物（`openspec/model/`、`openspec/specs/`、`openspec/topology.json`、`openspec/entry-seeds.json`），完成校验、渲染核验与备份交换并**回读校验通过后**，才清理临时变更目录与 `openspec/.generated/` 派生缓存（`changes/<change>/`、`project/`）。
+- 任一阶段中断、实现偏离或渲染失败均保留原基线与临时数据（未清理变更目录与沙箱），先执行 `scripts/validate.sh osmp model recover --root <DIR>` 依据事务日志（`openspec/.model-publish-journal.json`、锁 `openspec/.model-publish.lock`、账本 `openspec/.model-publish-ledger.json`）恢复一致状态，再幂等重试 `osmp fold`。
+
+### 7.3 自动化验收与主观体验分离声明
+
+- **自动化留证范围**：自动回归、隔离项目两轮演进回放、无缓存离线重建与浏览器检查（含桌面 / 窄屏无关键标签截断与离线签字按钮键盘焦点可达）由自动化执行并输出可复跑凭据。
+- **主观体验边界**：理解效率与主观阅读体验明确标为**待用户实际应用后反馈**，严禁代填「已达标」或替用户确认主观感受。

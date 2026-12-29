@@ -1901,7 +1901,7 @@ print("wo verify ok")
         return cdir, eph_root, dirs, wo_id
 
     def test_default_offtree_sandbox_and_r47_relative_leak_guard(self):
-        """默认沙箱根脱树落入系统临时目录，S3 暴露 BLIND_WORKTREE_ROOT，R47 阻断相对路径越界。"""
+        """默认沙箱根脱树落入用户持久缓存目录，S3 暴露 BLIND_WORKTREE_ROOT，R47 阻断相对路径越界。"""
         saved_eph = os.environ.pop("OSMP_EPHEMERAL_ROOT", None)
         try:
             default_root = ephemeral_engine.ephemeral_root_of(self.repo, "x")
@@ -1909,9 +1909,9 @@ print("wo verify ok")
             if saved_eph is not None:
                 os.environ["OSMP_EPHEMERAL_ROOT"] = saved_eph
 
-        sys_tmp = Path(tempfile.gettempdir()).resolve()
+        persistent_base = ephemeral_engine._persistent_ephemeral_base_dir().resolve()
         repo_resolved = self.repo.resolve()
-        self.assertTrue(default_root.is_relative_to(sys_tmp), f"默认沙箱根不在系统临时目录内: {default_root} vs {sys_tmp}")
+        self.assertTrue(default_root.is_relative_to(persistent_base), f"默认沙箱根不在持久缓存目录内: {default_root} vs {persistent_base}")
         self.assertTrue(default_root.parent.name.startswith("osmp-ephemeral-"), f"默认沙箱父目录命名不符: {default_root}")
         self.assertFalse(default_root.is_relative_to(repo_resolved), f"默认沙箱根不应位于 repo 内: {default_root}")
         self.assertNotIn(default_root, {repo_resolved, *repo_resolved.parents})

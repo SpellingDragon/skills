@@ -112,22 +112,25 @@ class TestPlanIR(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 plan_ir.load_plan(empty_dir)
 
-            # 阻止 yaml 导入时 plan.json 依然零依赖可用，plan.yaml 明确报 plan:yaml缺依赖
+            # 阻止 yaml 导入时 plan.json 与 plan.yaml 均走零依赖解析器可用，非法 YAML 明确抛 ValueError
             json_file = root / "plan.json"
             yaml_file = root / "plan.yaml"
+            bad_yaml_syntax = root / "bad_syntax.yaml"
             json_file.write_text(json.dumps(base, ensure_ascii=False), encoding="utf-8")
             if yaml is not None:
                 yaml_file.write_text(yaml.safe_dump(base, allow_unicode=True), encoding="utf-8")
             else:
                 yaml_file.write_text("change: demo-flow\n", encoding="utf-8")
+            bad_yaml_syntax.write_text("change: [unclosed\n", encoding="utf-8")
             saved_yaml = sys.modules.get("yaml")
             sys.modules["yaml"] = None
             try:
                 loaded = plan_ir.load_plan(json_file)
                 self.assertEqual(loaded["change"], "demo-flow")
-                with self.assertRaises(ImportError) as ctx:
-                    plan_ir.load_plan(yaml_file)
-                self.assertIn("plan:yaml缺依赖", str(ctx.exception))
+                loaded_yaml = plan_ir.load_plan(yaml_file)
+                self.assertEqual(loaded_yaml["change"], "demo-flow")
+                with self.assertRaises(ValueError):
+                    plan_ir.load_plan(bad_yaml_syntax)
             finally:
                 if saved_yaml is not None:
                     sys.modules["yaml"] = saved_yaml

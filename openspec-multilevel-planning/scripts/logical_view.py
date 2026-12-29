@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """基于 Archify 一等硬依赖的一页式证据控制台原子编译器（logical_view）。
 
-依赖边界：仅导入 Python 标准库、plan_ir、leaf 与 verdict；不反向导入 osmp、plan_compile 或 ephemeral_engine。
+依赖边界：仅导入 Python 标准库、plan_ir、model_projection 与 verdict；不反向导入 project_model、model_delta、discovery_engine、model_fold、ephemeral_engine 或 osmp。
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import model_projection  # noqa: E402
 import plan_ir  # noqa: E402
 from verdict import fail, ok  # noqa: E402
 
@@ -813,12 +814,14 @@ def _run_archify_cached(
     canonical_key_text: str,
     sub_args: list[str],
     out_file: Path,
+    *,
+    cache_dir_override: Path | None = None,
 ) -> tuple[bool, str]:
     use_cache = _cache_enabled()
     cache_path: Path | None = None
     if use_cache:
         digest = _sha256_text(f"{version_salt}:{kind}:{canonical_key_text}")
-        cdir = _cache_dir()
+        cdir = Path(cache_dir_override) if cache_dir_override is not None else _cache_dir()
         cache_path = cdir / f"{kind}-{digest}.html"
         if cache_path.is_file():
             try:
@@ -2545,6 +2548,55 @@ def _build_stage_b_decision_table_panel(
     }
 
 
+def _build_model_binding_panel(id_reg: _IdRegistry, mb: dict) -> dict:
+    """将 plan.model_binding 投影为非单元绑定摘要面板（不影响既有审阅单元双射）。"""
+    base_rev = str(mb.get("base_revision") or "").strip()
+    target_rev = str(mb.get("target_revision") or "").strip()
+    selected = str(mb.get("selected_candidate") or "").strip()
+    delta_digest = str(mb.get("delta_digest") or "").strip()
+    model_delta = mb.get("model_delta") if isinstance(mb.get("model_delta"), dict) else {}
+    decisions = mb.get("high_level_decisions") if isinstance(mb.get("high_level_decisions"), list) else []
+    confirmed = mb.get("confirmed_targets") if isinstance(mb.get("confirmed_targets"), dict) else {}
+
+    ops = model_delta.get("operations") if isinstance(model_delta.get("operations"), list) else []
+    if ops:
+        delta_desc = f"共 {len(ops)} 项增量操作"
+    elif isinstance(model_delta.get("summary"), dict):
+        s = model_delta["summary"]
+        delta_desc = (
+            f"变更 {int(s.get('changed_count', 0))} 项"
+            f"（增 {int(s.get('added_count', 0))} / 改 {int(s.get('modified_count', 0))} / 删 {int(s.get('removed_count', 0))}）"
+        )
+    elif model_delta:
+        delta_desc = f"含 {len(model_delta)} 个增量摘要键"
+    else:
+        delta_desc = "无增量操作"
+
+    entries = [
+        {"key": "基线模型修订", "value": _clean_text(base_rev[:12] + (" (" + base_rev + ")" if len(base_rev) > 12 else ""), "未声明")},
+        {"key": "选定候选方案", "value": _clean_text(selected, "未选定候选")},
+        {"key": "目标模型修订", "value": _clean_text(target_rev[:12] + (" (" + target_rev + ")" if len(target_rev) > 12 else ""), "未声明")},
+        {"key": "增量摘要", "value": f"{delta_desc} · digest: {_clean_text(delta_digest[:16], '-')}"},
+        {"key": "高层决策绑定", "value": f"{len(decisions)} 项已绑定，{len(confirmed)} 项局部已确认"},
+    ]
+    blocks: list[dict] = [{"id": id_reg.claim("mb_facts"), "type": "facts", "entries": entries}]
+    if decisions:
+        items = [
+            f"[{_clean_text(d.get('id'), 'DEC')}] {_clean_text(d.get('title'), '-')} → {_clean_text(d.get('choice'), '-')}"
+            for d in decisions[:12]
+            if isinstance(d, dict)
+        ]
+        if items:
+            blocks.append({"id": id_reg.claim("mb_decisions"), "type": "list", "ordered": False, "items": items})
+
+    return {
+        "id": id_reg.claim("panel_model_binding", preferred="panel-model-binding"),
+        "title": "项目模型绑定摘要",
+        "span": 12,
+        "blocks": blocks,
+    }
+
+
 def _build_explainer_doc(
     plan: dict,
     proj: dict,
@@ -2833,6 +2885,11 @@ def _build_explainer_doc(
         ],
     })
 
+    # 6b. 若计划显式绑定了持久化项目模型（model_binding），追加非单元绑定摘要面板（旧计划零改动）
+    model_binding = plan_ir.plan_model_binding_of(norm)
+    if model_binding is not None:
+        panels.append(_build_model_binding_panel(id_reg, model_binding))
+
     sources = [
         {"id": id_reg.claim("src_plan_json"), "title": f"plan.json ({norm.get('change', '')})", "path": "plan.json"},
     ]
@@ -2984,6 +3041,7 @@ _DOCK_CSS = """
   .osmp-legend-inner {
     margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   }
+  .osmp-legend-inner[hidden] { display: none !important; }
   .osmp-legend-inner code {
     width: 100%; display: block; margin-top: 4px; padding: 6px 8px; border-radius: 6px;
     background: rgba(148, 163, 184, 0.14); word-break: break-all;
@@ -3580,6 +3638,7 @@ _DOCK_JS = r"""
       var ot = document.getElementById("osmp-offline-tools");
       if (ot) {
         ot.open = !ot.open;
+        syncOfflineToolsAccessibility();
         if (ot.open) ot.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
       return;
@@ -3590,6 +3649,30 @@ _DOCK_JS = r"""
     }
   });
 
+  function syncOfflineToolsAccessibility() {
+    var ot = document.getElementById("osmp-offline-tools");
+    if (!ot) return;
+    var isOpen = !!ot.open;
+    var inner = ot.querySelector(".osmp-legend-inner");
+    if (inner) inner.hidden = !isOpen;
+    var copyBtn = document.getElementById("osmp-copy-cmd");
+    if (copyBtn) {
+      copyBtn.disabled = !isOpen;
+      if (isOpen) {
+        copyBtn.removeAttribute("tabindex");
+        copyBtn.removeAttribute("aria-hidden");
+      } else {
+        copyBtn.setAttribute("tabindex", "-1");
+        copyBtn.setAttribute("aria-hidden", "true");
+      }
+    }
+  }
+
+  var offlineDetailsEl = document.getElementById("osmp-offline-tools");
+  if (offlineDetailsEl) {
+    offlineDetailsEl.addEventListener("toggle", syncOfflineToolsAccessibility);
+  }
+
   document.addEventListener("keydown", function (ev) {
     var tag = (ev.target && ev.target.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
@@ -3599,6 +3682,7 @@ _DOCK_JS = r"""
     if (ev.key === "j" || ev.key === "J") { ev.preventDefault(); focusPanelByIndex(state.focusIdx + 1); }
     else if (ev.key === "k" || ev.key === "K") { ev.preventDefault(); focusPanelByIndex(state.focusIdx - 1); }
     else if (ev.key === " ") {
+      if (tag === "BUTTON" || tag === "SUMMARY" || tag === "A") return;
       var allU = unitIds();
       var uid = allU[state.focusIdx];
       if (uid) {
@@ -3634,6 +3718,7 @@ _DOCK_JS = r"""
   if (DOCK.feedback_cmd_prefix && LIVE && !LIVE.feedbackUrl) {
     LIVE.feedbackUrl = "/api/feedback";
   }
+  syncOfflineToolsAccessibility();
   updateUI();
   pollLiveStatus();
 })();
@@ -4596,13 +4681,13 @@ def _inject_decision_dock(
     offline_tools = (
         f'<details id="osmp-offline-tools" class="osmp-legend-bar">'
         f'<summary>图例、快捷键与离线 CLI 签字命令（J/K 切换 · Space 确认 · C 批注 · Cmd+Enter 提交 · Esc 关闭）</summary>'
-        f'<div class="osmp-legend-inner">'
+        f'<div class="osmp-legend-inner" hidden>'
         f'<span>架构变更图例：</span>'
         f'<span class="op-add">+ ADD</span>'
         f'<span class="op-modify">~ MOD</span>'
         f'<span class="op-remove">- DEL</span>'
         f'<span class="op-keep">KEEP</span>'
-        f'<button type="button" id="osmp-copy-cmd" class="osmp-bar-btn">复制签字命令</button>'
+        f'<button type="button" id="osmp-copy-cmd" class="osmp-bar-btn" disabled tabindex="-1" aria-hidden="true">复制签字命令</button>'
         f'<code id="osmp-sign-cmd-preview">{_esc(masked_sign_cmd)}</code>'
         f'</div>'
         f'</details>'
@@ -4915,6 +5000,1530 @@ def render_html(change_dir, output_path=None) -> tuple:
 
     ok(lines, f"view:已生成 Archify 一页式证据控制台 {target.name} ({lock_info['status']})", "view:渲染成功")
     return 0, lines, final_html
+
+
+# ---------------------------------------------------------------------------
+# 持久化项目模型三态审阅工作台（project / co_creation / change_review）
+# ---------------------------------------------------------------------------
+
+MODEL_FEEDBACK_ACTIONS = ("annotate", "request_research", "propose_alternative", "confirm_target")
+MODEL_FEEDBACK_ACTION_LABELS: dict[str, str] = {
+    "annotate": "局部批注",
+    "request_research": "发起研究",
+    "propose_alternative": "提出替代",
+    "confirm_target": "局部确认",
+}
+MODEL_VIEW_MODE_LABELS: dict[str, str] = {
+    "project": "项目认知",
+    "co_creation": "方案共创",
+    "change_review": "变更审阅",
+}
+_DIMENSION_ZH: dict[str, str] = {
+    "domains": "业务域",
+    "concepts": "概念",
+    "architecture_components": "架构组件",
+    "architecture_edges": "架构边",
+    "scenarios": "代表场景",
+    "mechanisms": "核心机制",
+    "decisions": "关键决策",
+    "contracts": "契约",
+    "evidence": "证据",
+    "domain": "业务域",
+    "concept": "概念",
+    "component": "架构组件",
+    "edge": "架构边",
+    "scenario": "代表场景",
+    "mechanism": "核心机制",
+    "decision": "关键决策",
+    "contract": "契约",
+}
+_MODEL_WORKBENCH_KIND_PRIORITY = {
+    "scenario": 0,
+    "mechanism": 1,
+    "decision": 2,
+    "component": 3,
+    "concept": 4,
+    "contract": 5,
+    "evidence": 6,
+    "domain": 7,
+}
+_MODEL_WORKBENCH_CSS = """
+<style id="osmp-model-workbench-styles">
+  html, body { box-sizing: border-box; max-width: 100%; overflow-x: clip; }
+  *, *::before, *::after { box-sizing: border-box; }
+  #osmp-model-bar {
+    position: sticky; top: 0; z-index: 9000;
+    width: 100%; max-width: 100%;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+    padding: 8px 12px;
+    background: rgba(248, 250, 252, 0.97);
+    border-bottom: 1px solid #cbd5e1; color: #0f172a;
+    font: 500 12px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    backdrop-filter: blur(8px);
+  }
+  [data-theme="dark"] #osmp-model-bar {
+    background: rgba(15, 23, 42, 0.96); border-bottom-color: #334155; color: #f1f5f9;
+  }
+  .osmp-wb-badge {
+    display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    border: 1px solid #94a3b8; background: #e2e8f0; color: #0f172a;
+    max-width: 100%; overflow-wrap: anywhere; white-space: normal;
+  }
+  [data-theme="dark"] .osmp-wb-badge { background: #1e293b; border-color: #475569; color: #f1f5f9; }
+  .osmp-wb-mode-project { background: #dbeafe; border-color: #2563eb; color: #1e40af; }
+  .osmp-wb-mode-co_creation { background: #fae8ff; border-color: #a21caf; color: #86198f; }
+  .osmp-wb-mode-change_review { background: #fef3c7; border-color: #d97706; color: #92400e; }
+  [data-theme="dark"] .osmp-wb-mode-project { background: rgba(37, 99, 235, 0.25); color: #bfdbfe; }
+  [data-theme="dark"] .osmp-wb-mode-co_creation { background: rgba(162, 28, 175, 0.25); color: #f5d0fe; }
+  [data-theme="dark"] .osmp-wb-mode-change_review { background: rgba(217, 119, 6, 0.25); color: #fde68a; }
+  .osmp-wb-warn { background: #fee2e2; border-color: #dc2626; color: #991b1b; }
+  [data-theme="dark"] .osmp-wb-warn { background: rgba(220, 38, 38, 0.28); color: #fecaca; }
+  .osmp-wb-ev { font-size: 11px; color: #334155; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+  [data-theme="dark"] .osmp-wb-ev { color: #cbd5e1; }
+  .osmp-wb-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; max-width: 100%; }
+  .osmp-bar-btn, .osmp-wb-btn, .osmp-wb-chip {
+    border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a;
+    border-radius: 6px; padding: 4px 9px; font: 500 12px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    cursor: pointer; max-width: 100%; overflow-wrap: anywhere; white-space: normal; text-align: left;
+  }
+  [data-theme="dark"] .osmp-bar-btn,
+  [data-theme="dark"] .osmp-wb-btn,
+  [data-theme="dark"] .osmp-wb-chip {
+    background: #1e293b; border-color: #475569; color: #e2e8f0;
+  }
+  .osmp-bar-btn:disabled, .osmp-wb-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .osmp-wb-chip.is-active, .osmp-wb-btn.is-active {
+    border-color: #2563eb; background: #dbeafe; color: #1e3a8a; font-weight: 700;
+  }
+  [data-theme="dark"] .osmp-wb-chip.is-active,
+  [data-theme="dark"] .osmp-wb-btn.is-active {
+    background: rgba(37, 99, 235, 0.35); border-color: #60a5fa; color: #eff6ff;
+  }
+  .osmp-wb-primary {
+    border: 1px solid #1d4ed8; background: #1d4ed8; color: #ffffff;
+    border-radius: 6px; padding: 5px 12px; font: 600 12px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    cursor: pointer; max-width: 100%; overflow-wrap: anywhere; white-space: normal;
+  }
+  #osmp-stale-banner {
+    width: 100%; max-width: 100%;
+    padding: 8px 14px; background: #991b1b; color: #ffffff;
+    font: 600 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    overflow-wrap: anywhere; white-space: normal;
+  }
+  #osmp-stale-banner[hidden] { display: none !important; }
+  #osmp-model-workbench {
+    grid-column: 1 / -1;
+    max-width: 1200px; width: calc(100% - 24px); margin: 14px auto 18px; padding: 14px;
+    border: 1px solid #cbd5e1; border-radius: 10px;
+    background: #f8fafc; color: #0f172a;
+    font: 400 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  [data-theme="dark"] #osmp-model-workbench {
+    background: #0f172a; border-color: #334155; color: #e2e8f0;
+  }
+  #osmp-model-workbench h2 { margin: 0 0 8px; font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
+  #osmp-model-workbench h3 { margin: 0 0 6px; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+  .osmp-wb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; max-width: 100%; }
+  .osmp-wb-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+    gap: 12px; width: 100%;
+  }
+  .osmp-wb-card {
+    border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px 12px;
+    background: #ffffff; min-width: 0; max-width: 100%;
+    overflow-wrap: anywhere; word-break: break-word;
+  }
+  [data-theme="dark"] .osmp-wb-card { background: #1e293b; border-color: #475569; }
+  .osmp-wb-label { display: block; font-size: 11px; font-weight: 600; color: #475569; margin: 6px 0 3px; }
+  [data-theme="dark"] .osmp-wb-label { color: #94a3b8; }
+  .osmp-wb-input, .osmp-wb-select, .osmp-wb-textarea {
+    width: 100%; max-width: 100%; padding: 6px 8px; border-radius: 6px;
+    border: 1px solid #94a3b8; background: #ffffff; color: #0f172a;
+    font: 400 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  [data-theme="dark"] .osmp-wb-input,
+  [data-theme="dark"] .osmp-wb-select,
+  [data-theme="dark"] .osmp-wb-textarea {
+    background: #0f172a; border-color: #64748b; color: #f8fafc;
+  }
+  .osmp-wb-meta { font-size: 12px; color: #334155; margin: 4px 0; overflow-wrap: anywhere; white-space: normal; }
+  [data-theme="dark"] .osmp-wb-meta { color: #cbd5e1; }
+  .osmp-wb-code {
+    display: block; width: 100%; margin-top: 6px; padding: 6px 8px; border-radius: 6px;
+    background: rgba(148, 163, 184, 0.16);
+    font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+  }
+  .osmp-wb-result {
+    margin-top: 8px; padding: 6px 8px; border-radius: 6px; font-size: 12px;
+    border: 1px solid #cbd5e1; background: #f1f5f9; color: #0f172a;
+    overflow-wrap: anywhere; white-space: normal;
+  }
+  .osmp-wb-result.is-error { border-color: #dc2626; background: #fee2e2; color: #991b1b; }
+  .osmp-wb-result.is-ok { border-color: #16a34a; background: #dcfce7; color: #166534; }
+  .osmp-wb-result[hidden] { display: none !important; }
+  .osmp-table-wrap { width: 100%; overflow-x: auto; margin-top: 6px; }
+  .osmp-wb-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .osmp-wb-table th, .osmp-wb-table td {
+    padding: 6px 8px; border: 1px solid #cbd5e1; vertical-align: top; text-align: left;
+    white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+  }
+  [data-theme="dark"] .osmp-wb-table th, [data-theme="dark"] .osmp-wb-table td { border-color: #475569; }
+  .osmp-breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 6px 0; font-size: 11px; }
+  .osmp-layer-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 6px; }
+  .osmp-layer-list { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0; }
+  .osmp-fork-item {
+    border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; margin-top: 6px;
+    background: rgba(248, 250, 252, 0.7);
+  }
+  [data-theme="dark"] .osmp-fork-item { background: rgba(15, 23, 42, 0.55); border-color: #475569; }
+  details.osmp-legend-bar, details.osmp-full-diff {
+    grid-column: 1 / -1;
+    margin: 16px auto 22px; max-width: 1200px; width: calc(100% - 24px); padding: 10px 14px;
+    border: 1px solid #cbd5e1; border-radius: 8px; font-size: 12px;
+    background: rgba(248, 250, 252, 0.85); color: #0f172a;
+  }
+  [data-theme="dark"] details.osmp-legend-bar, [data-theme="dark"] details.osmp-full-diff {
+    background: rgba(15, 23, 42, 0.78); border-color: #475569; color: #e2e8f0;
+  }
+  details.osmp-legend-bar > summary, details.osmp-full-diff > summary {
+    cursor: pointer; font-weight: 600; overflow-wrap: anywhere; white-space: normal;
+  }
+  .osmp-legend-inner, .osmp-collapsible-body {
+    margin-top: 8px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .osmp-legend-inner[hidden], .osmp-collapsible-body[hidden] { display: none !important; }
+  .osmp-legend-bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .osmp-legend-inner code {
+    width: 100%; display: block; padding: 6px 8px; border-radius: 6px;
+    background: rgba(148, 163, 184, 0.16);
+    font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+  }
+  section.panel.osmp-focused { outline: 2px solid #2563eb; outline-offset: 2px; }
+  svg .osmp-arch-focused { outline: 2px solid #2563eb; filter: drop-shadow(0 0 6px rgba(37, 99, 235, 0.78)); }
+  #osmp-delta-dialog { width: min(96vw, 1360px); height: min(90vh, 880px); padding: 0; border: 1px solid #475569; border-radius: 10px; }
+  #osmp-delta-dialog header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; border-bottom: 1px solid #cbd5e1; font: 600 13px/1.3 sans-serif;
+  }
+  #osmp-delta-frame { width: 100%; height: calc(100% - 48px); border: 0; display: block; }
+  #osmp-cmd-receipt {
+    margin: 6px auto 0; max-width: 1200px; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px;
+    font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+  }
+  #osmp-cmd-receipt[hidden] { display: none !important; }
+  .ask-button, .js .ask-button.interactive, .ask-floating, [data-follow-up-ui], #explainer-follow-up-dialog, .follow-up-bar, [aria-controls^="explainer-follow-up-"], .follow-up-controls, .ask-dialog { display: none !important; }
+  main a, #osmp-model-workbench a { overflow-wrap: anywhere; word-break: break-word; }
+  @media (max-width: 768px) {
+    #osmp-model-bar { padding: 6px 8px; gap: 5px 6px; }
+    .osmp-wb-actions { margin-left: 0; width: 100%; }
+    #osmp-model-workbench { margin: 10px 0 14px; padding: 10px; border-radius: 8px; }
+    .osmp-wb-card { padding: 8px 10px; }
+    details.osmp-legend-bar, details.osmp-full-diff { padding: 8px 10px; }
+  }
+</style>
+"""
+
+_MODEL_WORKBENCH_JS = r"""
+<script id="osmp-model-workbench-runtime">
+(function () {
+  var dataEl = document.getElementById("osmp-model-projection-data");
+  if (!dataEl) return;
+  var DATA = JSON.parse(dataEl.textContent || "{}");
+  var LIVE = window.__OSMP_MODEL_REVIEW__ || null;
+  var NAV = DATA.navigation || {};
+  var OBJECTS = NAV.objects || {};
+  var CHAINS = NAV.roundtrip_chains || [];
+  var OBJECT_HASHES = DATA.object_hashes || {};
+  var STORAGE_KEY = "osmp:model:" + (DATA.mode || "project") + ":" + (DATA.model_revision || "none");
+  var KIND_LABELS = {
+    scenario: "场景",
+    mechanism: "机制",
+    decision: "决策",
+    component: "组件",
+    concept: "概念",
+    contract: "契约",
+    evidence: "证据",
+    domain: "业务域"
+  };
+
+  var state = {
+    focusId: DATA.initial_focus_id || "",
+    activeLayer: "overview",
+    history: [],
+    stale: false,
+    feedbackLog: []
+  };
+  try {
+    var saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+    if (saved && Array.isArray(saved.feedbackLog)) {
+      state.feedbackLog = saved.feedbackLog.slice(-20);
+    }
+  } catch (_e) {}
+
+  function saveLocal() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ feedbackLog: state.feedbackLog.slice(-20) }));
+    } catch (_e) {}
+  }
+
+  function shSingleQuote(s) {
+    return "'" + String(s).replace(/'/g, "'\"'\"'") + "'";
+  }
+
+  function copyWithFallback(text) {
+    var receipt = document.getElementById("osmp-cmd-receipt");
+    if (receipt) {
+      receipt.hidden = false;
+      var code = receipt.querySelector("code");
+      if (code) code.textContent = text;
+    }
+    var done = false;
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      done = document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch (_e) {}
+    if (!done && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(function () {});
+    }
+    return done;
+  }
+
+  function syncDetailsAccessibility(detailsEl) {
+    if (!detailsEl) return;
+    var isOpen = !!detailsEl.open;
+    var bodies = detailsEl.querySelectorAll(".osmp-legend-inner, .osmp-collapsible-body");
+    for (var i = 0; i < bodies.length; i++) {
+      bodies[i].hidden = !isOpen;
+    }
+    var controls = detailsEl.querySelectorAll("button, input, select, textarea, a[href]");
+    for (var j = 0; j < controls.length; j++) {
+      var el = controls[j];
+      if (el.tagName === "A") {
+        if (isOpen) {
+          el.removeAttribute("tabindex");
+          el.removeAttribute("aria-disabled");
+          el.removeAttribute("aria-hidden");
+        } else {
+          el.setAttribute("tabindex", "-1");
+          el.setAttribute("aria-disabled", "true");
+          el.setAttribute("aria-hidden", "true");
+        }
+      } else {
+        el.disabled = !isOpen;
+        if (isOpen) {
+          el.removeAttribute("tabindex");
+          el.removeAttribute("aria-hidden");
+        } else {
+          el.setAttribute("tabindex", "-1");
+          el.setAttribute("aria-hidden", "true");
+        }
+      }
+    }
+  }
+
+  function syncOfflineToolsAccessibility() {
+    syncDetailsAccessibility(document.getElementById("osmp-offline-tools"));
+  }
+
+  function showStaleBanner(msg) {
+    state.stale = true;
+    var banner = document.getElementById("osmp-stale-banner");
+    if (banner) {
+      banner.hidden = false;
+      banner.textContent = msg;
+    }
+  }
+
+  function highlightDomForObject(obj, shouldScroll) {
+    document.querySelectorAll("section.panel.osmp-focused").forEach(function (el) { el.classList.remove("osmp-focused"); });
+    document.querySelectorAll("svg .osmp-arch-focused").forEach(function (el) { el.classList.remove("osmp-arch-focused"); });
+    if (!obj) return;
+    var panelEl = null;
+    if (Array.isArray(obj.panel_ids) && obj.panel_ids.length) {
+      panelEl = document.getElementById(obj.panel_ids[0]);
+      if (panelEl) panelEl.classList.add("osmp-focused");
+    }
+    if (obj.arch_component_id) {
+      var cid = obj.arch_component_id;
+      var nodes = document.querySelectorAll('svg [data-node-id="' + cid + '"]');
+      for (var i = 0; i < nodes.length; i++) {
+        nodes[i].classList.add("osmp-arch-focused");
+      }
+      var byId = document.getElementById(cid);
+      if (byId && byId.closest && byId.closest("svg")) {
+        byId.classList.add("osmp-arch-focused");
+      }
+    }
+    if (shouldScroll && panelEl && panelEl.scrollIntoView) {
+      panelEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  function collectLayerItems(obj, layer) {
+    if (!obj) return [];
+    var out = [];
+    var seen = {};
+    function pushId(oid) {
+      if (!oid || seen[oid] || !OBJECTS[oid]) return;
+      seen[oid] = true;
+      out.push(OBJECTS[oid]);
+    }
+    if (layer === "overview") {
+      (obj.breadcrumbs || []).forEach(pushId);
+      if (obj.id) pushId(obj.id);
+      Object.keys(OBJECTS).forEach(function (k) {
+        if (OBJECTS[k].kind === "domain") pushId(k);
+      });
+    } else if (layer === "scenario") {
+      if (obj.kind === "scenario" || obj.kind === "mechanism") pushId(obj.id);
+      ((obj.trace && obj.trace.scenarios) || []).forEach(pushId);
+      ((obj.trace && obj.trace.mechanisms) || []).forEach(pushId);
+      (obj.related_ids || []).forEach(function (rid) {
+        var ro = OBJECTS[rid];
+        if (ro && (ro.kind === "scenario" || ro.kind === "mechanism")) pushId(rid);
+      });
+    } else if (layer === "component") {
+      if (obj.kind === "component") pushId(obj.id);
+      ((obj.trace && obj.trace.components) || []).forEach(pushId);
+      (obj.related_ids || []).forEach(function (rid) {
+        var ro = OBJECTS[rid];
+        if (ro && ro.kind === "component") pushId(rid);
+      });
+    } else if (layer === "evidence") {
+      if (obj.kind === "contract" || obj.kind === "evidence" || obj.kind === "decision") pushId(obj.id);
+      ((obj.trace && obj.trace.contracts) || []).forEach(pushId);
+      ((obj.trace && obj.trace.decisions) || []).forEach(pushId);
+      ((obj.trace && obj.trace.evidence) || []).forEach(pushId);
+      (obj.related_ids || []).forEach(function (rid) {
+        var ro = OBJECTS[rid];
+        if (ro && (ro.kind === "contract" || ro.kind === "evidence" || ro.kind === "decision")) pushId(rid);
+      });
+    }
+    return out.slice(0, 12);
+  }
+
+  function makeFocusButton(label, oid, active) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "osmp-wb-chip" + (active ? " is-active" : "");
+    btn.setAttribute("data-osmp-focus", oid);
+    btn.textContent = label;
+    return btn;
+  }
+
+  function renderInspector() {
+    var obj = OBJECTS[state.focusId] || null;
+    var selectEl = document.getElementById("osmp-object-select");
+    if (selectEl && obj && selectEl.value !== obj.id) selectEl.value = obj.id;
+
+    var backBtn = document.getElementById("osmp-model-back-btn");
+    if (backBtn) {
+      backBtn.disabled = state.history.length === 0;
+      backBtn.textContent = state.history.length ? ("返回原位 (" + state.history.length + ")") : "返回原位";
+    }
+
+    var titleEl = document.getElementById("osmp-focus-title");
+    var metaEl = document.getElementById("osmp-focus-meta");
+    var crumbEl = document.getElementById("osmp-focus-breadcrumbs");
+    var layerEl = document.getElementById("osmp-hierarchy-items");
+    var chainEl = document.getElementById("osmp-roundtrip-chain");
+    var fbTargetEl = document.getElementById("osmp-fb-target");
+    var fbPreviewEl = document.getElementById("osmp-fb-cmd-preview");
+
+    if (fbTargetEl) {
+      var hashStr = obj ? String(OBJECT_HASHES[obj.id] || "") : "";
+      fbTargetEl.textContent = obj
+        ? (obj.name + " [" + obj.id + "] · rev " + String(DATA.model_revision || "").slice(0, 12) + (hashStr ? (" · sha " + hashStr.slice(0, 12)) : ""))
+        : "未选择模型对象";
+    }
+    if (fbPreviewEl) {
+      fbPreviewEl.textContent = buildOfflineFeedbackCommand();
+    }
+
+    if (!obj) {
+      if (titleEl) titleEl.textContent = "未选择模型对象";
+      if (metaEl) metaEl.textContent = "从上方问题入口或对象选择器选择一个对象开始联动探索。";
+      if (crumbEl) crumbEl.textContent = "";
+      if (layerEl) layerEl.textContent = "";
+      if (chainEl) chainEl.textContent = "";
+      return;
+    }
+
+    if (titleEl) {
+      titleEl.textContent = obj.name + " (" + (KIND_LABELS[obj.kind] || obj.kind) + ")";
+    }
+    if (metaEl) {
+      var parts = [
+        "ID: " + obj.id,
+        "证据: " + (obj.evidence_label || obj.evidence_status || "缺证据"),
+        "差异: " + (obj.diff_status || "unchanged")
+      ];
+      if (obj.path) parts.push("源码: " + obj.path);
+      if (obj.arch_component_id) parts.push("架构节点: " + obj.arch_component_id);
+      metaEl.textContent = parts.join(" · ");
+    }
+    if (crumbEl) {
+      crumbEl.textContent = "";
+      var crumbs = obj.breadcrumbs || [];
+      crumbs.forEach(function (c, i) {
+        if (i > 0) {
+          var sep = document.createElement("span");
+          sep.textContent = " → ";
+          crumbEl.appendChild(sep);
+        }
+        if (OBJECTS[c]) {
+          crumbEl.appendChild(makeFocusButton(OBJECTS[c].name, c, c === obj.id));
+        } else {
+          var span = document.createElement("span");
+          span.textContent = c === "panel-overview" ? "概览" : c;
+          crumbEl.appendChild(span);
+        }
+      });
+      if (obj.source_id) {
+        var srcBtn = document.createElement("button");
+        srcBtn.type = "button";
+        srcBtn.className = "osmp-wb-chip";
+        srcBtn.setAttribute("data-osmp-scroll-id", obj.source_id);
+        srcBtn.textContent = "跳转来源";
+        crumbEl.appendChild(srcBtn);
+      }
+    }
+    if (layerEl) {
+      layerEl.textContent = "";
+      var items = collectLayerItems(obj, state.activeLayer);
+      if (!items.length) {
+        var empty = document.createElement("span");
+        empty.className = "osmp-wb-meta";
+        empty.textContent = "当前层级无直接关联对象。";
+        layerEl.appendChild(empty);
+      } else {
+        items.forEach(function (it) {
+          layerEl.appendChild(makeFocusButton((KIND_LABELS[it.kind] || it.kind) + ": " + it.name, it.id, it.id === obj.id));
+        });
+      }
+    }
+    document.querySelectorAll("[data-osmp-layer]").forEach(function (tab) {
+      tab.classList.toggle("is-active", tab.getAttribute("data-osmp-layer") === state.activeLayer);
+    });
+    if (chainEl) {
+      chainEl.textContent = "";
+      var matchedChain = null;
+      for (var i = 0; i < CHAINS.length; i++) {
+        var ch = CHAINS[i];
+        if (ch.root_id === obj.id) { matchedChain = ch; break; }
+        if (!matchedChain && Array.isArray(ch.hops)) {
+          for (var h = 0; h < ch.hops.length; h++) {
+            if (ch.hops[h].object_id === obj.id) { matchedChain = ch; break; }
+          }
+        }
+      }
+      if (!matchedChain && CHAINS.length) matchedChain = CHAINS[0];
+      if (matchedChain && Array.isArray(matchedChain.hops)) {
+        matchedChain.hops.forEach(function (hop, idx) {
+          if (idx > 0) {
+            var arrow = document.createElement("span");
+            arrow.textContent = " → ";
+            chainEl.appendChild(arrow);
+          }
+          if (OBJECTS[hop.object_id]) {
+            chainEl.appendChild(makeFocusButton(hop.label + " [" + hop.stage + "]", hop.object_id, hop.object_id === obj.id));
+          } else {
+            var sp = document.createElement("span");
+            sp.textContent = hop.label;
+            chainEl.appendChild(sp);
+          }
+        });
+      } else {
+        var noCh = document.createElement("span");
+        noCh.className = "osmp-wb-meta";
+        noCh.textContent = "当前模型暂无往返链路。";
+        chainEl.appendChild(noCh);
+      }
+    }
+
+    document.querySelectorAll("[data-osmp-quick-chip]").forEach(function (btn) {
+      btn.classList.toggle("is-active", btn.getAttribute("data-osmp-quick-chip") === obj.id);
+    });
+  }
+
+  function selectFocus(oid, opts) {
+    if (!oid || !OBJECTS[oid]) return;
+    opts = opts || {};
+    if (opts.pushHistory && state.focusId && state.focusId !== oid) {
+      state.history.push({ objectId: state.focusId, scrollY: window.scrollY || 0 });
+    }
+    state.focusId = oid;
+    renderInspector();
+    highlightDomForObject(OBJECTS[oid], !!opts.scroll);
+  }
+
+  function buildFeedbackPayload() {
+    var actionEl = document.getElementById("osmp-fb-action");
+    var contribEl = document.getElementById("osmp-fb-contributor");
+    var quoteEl = document.getElementById("osmp-fb-quote");
+    var oid = state.focusId || "";
+    var payload = {
+      action: actionEl ? String(actionEl.value || "annotate") : "annotate",
+      object_id: oid,
+      base_revision: String(DATA.model_revision || ""),
+      raw_quote: quoteEl ? String(quoteEl.value || "").trim() : "",
+      contributor: contribEl ? String(contribEl.value || "").trim() : "",
+      mode: String(DATA.mode || "project")
+    };
+    if (oid && OBJECT_HASHES[oid]) {
+      payload.expected_content_sha256 = String(OBJECT_HASHES[oid]);
+    }
+    return payload;
+  }
+
+  function buildOfflineFeedbackCommand() {
+    var p = buildFeedbackPayload();
+    var rootArg = DATA.root || "<project-root>";
+    var parts = [
+      "bash scripts/validate.sh osmp model-feedback",
+      "--root " + shSingleQuote(rootArg),
+      "--object-id " + shSingleQuote(p.object_id || "<object-id>"),
+      "--base-revision " + shSingleQuote(p.base_revision || "<revision>"),
+      "--action " + shSingleQuote(p.action || "annotate"),
+      "--contributor " + shSingleQuote(p.contributor || "<your-name>"),
+      "--raw-quote " + shSingleQuote(p.raw_quote || "<意见原话>")
+    ];
+    if (p.expected_content_sha256) {
+      parts.push("--expected-content-sha256 " + shSingleQuote(p.expected_content_sha256));
+    }
+    return parts.join(" ");
+  }
+
+  function renderFeedbackHistory() {
+    var box = document.getElementById("osmp-fb-history");
+    if (!box) return;
+    box.textContent = "";
+    if (!state.feedbackLog.length) return;
+    state.feedbackLog.slice(-6).reverse().forEach(function (item) {
+      var div = document.createElement("div");
+      div.className = "osmp-wb-meta";
+      div.textContent = "[" + (item.action || "-") + "] " + (item.object_id || "-") + " (" + (item.contributor || "-") + "): " + (item.raw_quote || "") + " → " + (item.status || "recorded");
+      box.appendChild(div);
+    });
+  }
+
+  function showFeedbackResult(msg, isError) {
+    var box = document.getElementById("osmp-fb-result");
+    if (!box) return;
+    box.hidden = false;
+    box.classList.toggle("is-error", !!isError);
+    box.classList.toggle("is-ok", !isError);
+    box.textContent = msg;
+  }
+
+  function submitModelFeedback() {
+    var p = buildFeedbackPayload();
+    var cmd = buildOfflineFeedbackCommand();
+    var previewEl = document.getElementById("osmp-fb-cmd-preview");
+    if (previewEl) previewEl.textContent = cmd;
+    if (!p.object_id) { showFeedbackResult("请先选择一个目标模型对象。", true); return; }
+    if (!p.contributor) { showFeedbackResult("请填写贡献者姓名或标识（contributor）。", true); return; }
+    if (!p.raw_quote) { showFeedbackResult("请填写原始意见或研究/替代说明（raw_quote）。", true); return; }
+
+    if (LIVE && LIVE.feedbackUrl) {
+      fetch(LIVE.feedbackUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-OSMP-Token": LIVE.token || ""
+        },
+        body: JSON.stringify(p)
+      }).then(function (resp) {
+        return resp.json().catch(function () { return {}; }).then(function (body) {
+          return { status: resp.status, body: body };
+        });
+      }).then(function (res) {
+        if (res.status === 409) {
+          var errMsg = (res.body && (res.body.error || res.body.message)) || "STALE_REVISION: 模型基线已变更，过期反馈被拒绝（禁止静默覆盖）";
+          showStaleBanner(errMsg);
+          showFeedbackResult(errMsg, true);
+          return;
+        }
+        if (res.status < 200 || res.status >= 300) {
+          var badMsg = (res.body && (res.body.error || res.body.message)) || ("反馈提交失败: HTTP " + res.status);
+          showFeedbackResult(badMsg, true);
+          return;
+        }
+        state.feedbackLog.push({ action: p.action, object_id: p.object_id, contributor: p.contributor, raw_quote: p.raw_quote, status: "已提交" });
+        saveLocal();
+        renderFeedbackHistory();
+        showFeedbackResult("反馈已提交并绑定修订 " + p.base_revision.slice(0, 12) + "。", false);
+      }).catch(function (err) {
+        showFeedbackResult("网络提交异常：" + err + "；已生成离线 CLI 命令。", true);
+        copyWithFallback(cmd);
+      });
+      return;
+    }
+
+    state.feedbackLog.push({ action: p.action, object_id: p.object_id, contributor: p.contributor, raw_quote: p.raw_quote, status: "离线待执行" });
+    saveLocal();
+    renderFeedbackHistory();
+    copyWithFallback(cmd);
+    showFeedbackResult("离线模式：已生成并尝试复制绑定基线修订的 CLI 反馈命令。", false);
+  }
+
+  function loadDeltaFrame() {
+    var frame = document.getElementById("osmp-delta-frame");
+    var src = document.getElementById("osmp-delta-gz");
+    if (!frame || !src || frame.getAttribute("data-loaded")) return;
+    frame.setAttribute("data-loaded", "1");
+    if (typeof DecompressionStream !== "function") {
+      frame.srcdoc = "<p style='font:14px sans-serif;padding:16px'>当前浏览器不支持 DecompressionStream，请直接打开旁路 architecture-delta.html 文件。</p>";
+      return;
+    }
+    var bin = atob(src.textContent.trim());
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text().then(function (html) {
+      frame.srcdoc = html;
+    });
+  }
+
+  document.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (!t) return;
+    if (t.id === "osmp-object-select") {
+      selectFocus(t.value, { pushHistory: true, scroll: true });
+      return;
+    }
+    if (t.id === "osmp-fb-action") {
+      var prev = document.getElementById("osmp-fb-cmd-preview");
+      if (prev) prev.textContent = buildOfflineFeedbackCommand();
+    }
+  });
+
+  document.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (t && (t.id === "osmp-fb-contributor" || t.id === "osmp-fb-quote")) {
+      var prev = document.getElementById("osmp-fb-cmd-preview");
+      if (prev) prev.textContent = buildOfflineFeedbackCommand();
+    }
+  });
+
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t) return;
+    var focusBtn = t.closest && t.closest("[data-osmp-focus]");
+    if (focusBtn) {
+      selectFocus(focusBtn.getAttribute("data-osmp-focus"), { pushHistory: true, scroll: true });
+      return;
+    }
+    var qBtn = t.closest && t.closest("[data-osmp-question-panel]");
+    if (qBtn) {
+      var pid = qBtn.getAttribute("data-osmp-question-panel");
+      var oid = qBtn.getAttribute("data-osmp-question-object");
+      if (oid && OBJECTS[oid]) selectFocus(oid, { pushHistory: true, scroll: false });
+      var pEl = pid ? document.getElementById(pid) : null;
+      if (pEl && pEl.scrollIntoView) {
+        document.querySelectorAll("section.panel.osmp-focused").forEach(function (el) { el.classList.remove("osmp-focused"); });
+        pEl.classList.add("osmp-focused");
+        pEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      return;
+    }
+    var layerBtn = t.closest && t.closest("[data-osmp-layer]");
+    if (layerBtn) {
+      state.activeLayer = layerBtn.getAttribute("data-osmp-layer") || "overview";
+      renderInspector();
+      return;
+    }
+    var scrollBtn = t.closest && t.closest("[data-osmp-scroll-id]");
+    if (scrollBtn) {
+      var target = document.getElementById(scrollBtn.getAttribute("data-osmp-scroll-id") || "");
+      if (target && target.scrollIntoView) target.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    if (t.id === "osmp-model-back-btn") {
+      if (!state.history.length) return;
+      var prev = state.history.pop();
+      state.focusId = prev.objectId;
+      renderInspector();
+      highlightDomForObject(OBJECTS[state.focusId] || null, false);
+      if (window.scrollTo) window.scrollTo({ top: prev.scrollY || 0, behavior: "smooth" });
+      return;
+    }
+    if (t.id === "osmp-fb-submit") { submitModelFeedback(); return; }
+    if (t.id === "osmp-open-delta") {
+      var dd = document.getElementById("osmp-delta-dialog");
+      if (dd && dd.showModal) dd.showModal();
+      loadDeltaFrame();
+      return;
+    }
+    if (t.id === "osmp-close-delta") {
+      var dd2 = document.getElementById("osmp-delta-dialog");
+      if (dd2 && dd2.close) dd2.close();
+      return;
+    }
+    if (t.id === "osmp-toggle-offline") {
+      var ot = document.getElementById("osmp-offline-tools");
+      if (ot) {
+        ot.open = !ot.open;
+        syncOfflineToolsAccessibility();
+        if (ot.open && ot.scrollIntoView) ot.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      return;
+    }
+    if (t.id === "osmp-copy-cmd") {
+      var pre = document.getElementById("osmp-sign-cmd-preview");
+      if (pre) copyWithFallback(pre.textContent || "");
+    }
+  });
+
+  var offlineEl = document.getElementById("osmp-offline-tools");
+  if (offlineEl) offlineEl.addEventListener("toggle", syncOfflineToolsAccessibility);
+  var fullDiffEl = document.getElementById("osmp-model-full-diff");
+  if (fullDiffEl) fullDiffEl.addEventListener("toggle", function () { syncDetailsAccessibility(fullDiffEl); });
+
+  syncOfflineToolsAccessibility();
+  syncDetailsAccessibility(fullDiffEl);
+  renderInspector();
+  renderFeedbackHistory();
+  if (state.focusId && OBJECTS[state.focusId]) {
+    highlightDomForObject(OBJECTS[state.focusId], false);
+  }
+})();
+</script>
+"""
+
+
+def validate_model_feedback_payload(
+    payload: dict,
+    *,
+    current_revision: str,
+    current_object_hashes: dict[str, str] | None = None,
+    valid_object_ids: set[str] | None = None,
+) -> tuple[bool, int, str, dict]:
+    """校验局部模型反馈载荷；过期基线修订或对象版本统一返回 409 拒绝。"""
+    if not isinstance(payload, dict):
+        return False, 400, "INVALID_PAYLOAD: 反馈载荷必须为 JSON 对象", {}
+
+    action = str(payload.get("action") or "").strip()
+    if action not in MODEL_FEEDBACK_ACTIONS:
+        return (
+            False,
+            400,
+            f"INVALID_ACTION: 不支持的动作 {action!r}，允许值为 {', '.join(MODEL_FEEDBACK_ACTIONS)}",
+            {},
+        )
+
+    object_id = str(payload.get("object_id") or "").strip()
+    if not object_id:
+        return False, 400, "MISSING_OBJECT_ID: 必须指定 object_id", {}
+    if valid_object_ids is not None and object_id not in valid_object_ids:
+        return False, 400, f"UNKNOWN_OBJECT_ID: 未找到模型对象 {object_id}", {}
+
+    raw_quote = str(payload.get("raw_quote") or "").strip()
+    if not raw_quote:
+        return False, 400, "MISSING_RAW_QUOTE: 必须填写原始意见 raw_quote", {}
+
+    contributor = str(payload.get("contributor") or "").strip()
+    if not contributor:
+        return False, 400, "MISSING_CONTRIBUTOR: 必须填写贡献者 contributor", {}
+
+    base_revision = str(payload.get("base_revision") or "").strip()
+    expected_rev = str(current_revision or "").strip()
+    if not base_revision:
+        return False, 400, "MISSING_BASE_REVISION: 必须提供 base_revision", {}
+    if expected_rev and base_revision != expected_rev:
+        return (
+            False,
+            409,
+            "STALE_REVISION: 模型基线已变更，过期反馈被拒绝",
+            {
+                "object_id": object_id,
+                "base_revision": base_revision,
+                "current_revision": expected_rev,
+            },
+        )
+
+    expected_obj_sha = str(payload.get("expected_content_sha256") or "").strip()
+    if expected_obj_sha and current_object_hashes is not None:
+        cur_sha = str(current_object_hashes.get(object_id) or "").strip()
+        if cur_sha and expected_obj_sha != cur_sha:
+            return (
+                False,
+                409,
+                "STALE_OBJECT_VERSION: 目标对象内容已变更，过期反馈被拒绝",
+                {
+                    "object_id": object_id,
+                    "expected_content_sha256": expected_obj_sha,
+                    "current_content_sha256": cur_sha,
+                },
+            )
+
+    normalized: dict = {
+        "action": action,
+        "object_id": object_id,
+        "raw_quote": raw_quote,
+        "contributor": contributor,
+        "base_revision": base_revision,
+    }
+    if expected_obj_sha:
+        normalized["expected_content_sha256"] = expected_obj_sha
+    for opt_key in ("note", "research_question", "alternative_summary", "decision_ref", "candidate_id", "target_field", "mode"):
+        if opt_key in payload and payload.get(opt_key) is not None:
+            val = payload.get(opt_key)
+            normalized[opt_key] = str(val).strip() if isinstance(val, str) else val
+    return True, 200, "OK", normalized
+
+
+def inject_model_live_session(
+    html_text: str,
+    *,
+    session_token: str,
+    model_revision: str,
+    endpoint: str = "/api/model-feedback",
+    mode: str = "project",
+) -> str:
+    """供 osmp review 在 HTTP 响应内存中注入实时回流会话配置（严禁落盘 token）。"""
+    cfg = {
+        "token": str(session_token),
+        "modelRevision": str(model_revision),
+        "model_revision": str(model_revision),
+        "feedbackUrl": str(endpoint),
+        "feedback_url": str(endpoint),
+        "mode": str(mode),
+    }
+    inject_tag = f'<script id="osmp-model-live-session">window.__OSMP_MODEL_REVIEW__ = {_safe_json_for_script(cfg)};</script>'
+    if "</head>" in html_text:
+        return html_text.replace("</head>", f"{inject_tag}\n</head>", 1)
+    if "</HEAD>" in html_text:
+        return html_text.replace("</HEAD>", f"{inject_tag}\n</HEAD>", 1)
+    return f"{inject_tag}\n{html_text}"
+
+
+def _compute_object_content_hashes(navigation: dict) -> dict[str, str]:
+    objects = navigation.get("objects") if isinstance(navigation.get("objects"), dict) else {}
+    hashes: dict[str, str] = {}
+    for oid, obj in sorted(objects.items()):
+        if not isinstance(obj, dict):
+            continue
+        prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
+        prov_sha = str(prov.get("content_sha256") or "").strip()
+        if prov_sha:
+            hashes[str(oid)] = prov_sha
+            continue
+        canonical = {
+            "id": str(obj.get("id") or oid),
+            "kind": str(obj.get("kind") or ""),
+            "name": str(obj.get("name") or ""),
+            "evidence_status": str(obj.get("evidence_status") or ""),
+            "diff_status": str(obj.get("diff_status") or ""),
+            "related_ids": list(obj.get("related_ids") or []),
+            "path": str(prov.get("path") or ""),
+        }
+        hashes[str(oid)] = _sha256_text(json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return hashes
+
+
+def _compact_navigation_for_embed(navigation: dict) -> dict:
+    raw_objects = navigation.get("objects") if isinstance(navigation.get("objects"), dict) else {}
+    compact_objects: dict[str, dict] = {}
+    for oid, obj in sorted(raw_objects.items()):
+        if not isinstance(obj, dict):
+            continue
+        trace = obj.get("trace") if isinstance(obj.get("trace"), dict) else {}
+        prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
+        compact_objects[str(oid)] = {
+            "id": str(obj.get("id") or oid),
+            "kind": str(obj.get("kind") or "unknown"),
+            "name": str(obj.get("name") or oid),
+            "panel_ids": list(obj.get("panel_ids") or []),
+            "arch_component_id": obj.get("arch_component_id"),
+            "source_id": obj.get("source_id"),
+            "evidence_status": str(obj.get("evidence_status") or "missing"),
+            "evidence_label": str(obj.get("evidence_label") or "缺证据"),
+            "diff_status": str(obj.get("diff_status") or "unchanged"),
+            "path": str(prov.get("path") or ""),
+            "related_ids": list(obj.get("related_ids") or []),
+            "breadcrumbs": list(obj.get("breadcrumbs") or []),
+            "trace": {
+                "scenarios": [str(x["id"]) for x in (trace.get("scenarios") or []) if isinstance(x, dict) and x.get("id")],
+                "mechanisms": [str(x["id"]) for x in (trace.get("mechanisms") or []) if isinstance(x, dict) and x.get("id")],
+                "components": [str(x["id"]) for x in (trace.get("components") or []) if isinstance(x, dict) and x.get("id")],
+                "contracts": [str(x["id"]) for x in (trace.get("contracts") or []) if isinstance(x, dict) and x.get("id")],
+                "decisions": [str(x["id"]) for x in (trace.get("decisions") or []) if isinstance(x, dict) and x.get("id")],
+                "evidence": [str(x["id"]) for x in (trace.get("evidence") or []) if isinstance(x, dict) and x.get("id")],
+            },
+        }
+    return {
+        "objects": compact_objects,
+        "questions": list(navigation.get("questions") or []),
+        "roundtrip_chains": list(navigation.get("roundtrip_chains") or []),
+    }
+
+
+def _extract_fork_highlights(explainer_doc: dict) -> list[dict]:
+    highlights: list[dict] = []
+    for panel in explainer_doc.get("panels") or []:
+        if not isinstance(panel, dict):
+            continue
+        pid = str(panel.get("id") or "")
+        if pid == "panel-scenarios":
+            cur_title = "代表场景"
+            for blk in panel.get("blocks") or []:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("type") == "prose":
+                    m = re.match(r"^\*\*([^*]+)\*\*", str(blk.get("text") or "").strip())
+                    if m:
+                        cur_title = m.group(1).strip()
+                elif blk.get("type") == "comparison":
+                    rows = []
+                    for r in blk.get("rows") or []:
+                        if not isinstance(r, dict):
+                            continue
+                        cells = r.get("cells") or []
+                        before = str((cells[0] if cells else {}).get("text") or "-") if isinstance(cells[0] if cells else None, dict) else str(cells[0] if cells else "-")
+                        after = str((cells[1] if len(cells) > 1 else {}).get("text") or "-") if isinstance(cells[1] if len(cells) > 1 else None, dict) else str(cells[1] if len(cells) > 1 else "-")
+                        rows.append({
+                            "label": str(r.get("label") or "-"),
+                            "before": before,
+                            "after": after,
+                        })
+                    if rows:
+                        highlights.append({"title": cur_title, "rows": rows})
+    return highlights
+
+
+def _extract_full_diff_rows(explainer_doc: dict) -> list[dict]:
+    rows: list[dict] = []
+    for panel in explainer_doc.get("panels") or []:
+        if not isinstance(panel, dict) or panel.get("id") != "panel-change-details":
+            continue
+        for blk in panel.get("blocks") or []:
+            if not isinstance(blk, dict) or blk.get("type") != "comparison":
+                continue
+            for r in blk.get("rows") or []:
+                if not isinstance(r, dict):
+                    continue
+                cells = r.get("cells") or []
+                act = str(cells[0].get("text") or "-") if cells and isinstance(cells[0], dict) else "-"
+                detail = str(cells[1].get("text") or "-") if len(cells) > 1 and isinstance(cells[1], dict) else "-"
+                rows.append({"label": str(r.get("label") or "-"), "action": act, "detail": detail})
+    return rows
+
+
+def _render_model_full_diff_html(
+    diff_summary: dict | None,
+    impact: dict | None,
+    detail_rows: list[dict],
+    delta_rel_name: str,
+) -> str:
+    has_diff = isinstance(diff_summary, dict)
+    summary_label = "全量差异（7 维完整变更与影响闭包）"
+    if has_diff:
+        total_chg = int(diff_summary.get("changed_count", 0))
+        summary_label = f"全量差异（7 维完整变更 · 共 {total_chg} 项）"
+
+    inner_parts: list[str] = []
+    if has_diff:
+        by_dim = diff_summary.get("by_dimension") if isinstance(diff_summary.get("by_dimension"), dict) else {}
+        dim_trs = []
+        for dim, counts in sorted(by_dim.items()):
+            if not isinstance(counts, dict):
+                continue
+            dim_trs.append(
+                f"<tr><td>{_esc(_DIMENSION_ZH.get(dim, dim))} ({_esc(dim)})</td>"
+                f"<td>{int(counts.get('added', 0))}</td>"
+                f"<td>{int(counts.get('modified', 0))}</td>"
+                f"<td>{int(counts.get('renamed', 0))}</td>"
+                f"<td>{int(counts.get('removed', 0))}</td>"
+                f"<td>{int(counts.get('unchanged', 0))}</td></tr>"
+            )
+        if dim_trs:
+            inner_parts.append(
+                '<div class="osmp-table-wrap"><table class="osmp-wb-table">'
+                '<thead><tr><th>维度</th><th>新增</th><th>修改</th><th>重命名</th><th>删除</th><th>未变</th></tr></thead>'
+                f'<tbody>{"".join(dim_trs)}</tbody></table></div>'
+            )
+        if isinstance(impact, dict):
+            seeds = ", ".join(str(x) for x in (impact.get("seed_ids") or [])) or "无"
+            direct = impact.get("direct_impacted_ids") or impact.get("direct_ids") or []
+            trans = impact.get("transitive_impacted_ids") or impact.get("transitive_ids") or []
+            stale = ", ".join(str(x) for x in (impact.get("stale_evidence_ids") or [])) or "无"
+            inner_parts.append(
+                f'<div class="osmp-wb-meta">影响种子：{_esc(seeds)} · 直接影响 {len(direct)} 项 · 传递影响 {len(trans)} 项 · 须复验证据：{_esc(stale)}</div>'
+            )
+        if detail_rows:
+            d_trs = "".join(
+                f"<tr><td>{_esc(r['label'])}</td><td>{_esc(r['action'])}</td><td>{_esc(r['detail'])}</td></tr>"
+                for r in detail_rows
+            )
+            inner_parts.append(
+                '<div class="osmp-table-wrap"><table class="osmp-wb-table">'
+                '<thead><tr><th>维度 / 对象</th><th>动作</th><th>变更前 -&gt; 变更后</th></tr></thead>'
+                f'<tbody>{d_trs}</tbody></table></div>'
+            )
+    else:
+        inner_parts.append('<div class="osmp-wb-meta">当前未提供目标模型或增量 delta，基线与目标之间无 7 维差异可展开。</div>')
+
+    if delta_rel_name:
+        inner_parts.append(
+            f'<div class="osmp-wb-meta">架构级离线差异文件：<a href="{_esc(delta_rel_name)}" tabindex="-1" aria-disabled="true" aria-hidden="true">{_esc(delta_rel_name)}</a></div>'
+        )
+
+    return (
+        f'<details id="osmp-model-full-diff" class="osmp-full-diff">'
+        f'<summary>{_esc(summary_label)}</summary>'
+        f'<div class="osmp-collapsible-body" hidden>{"".join(inner_parts)}</div>'
+        f'</details>'
+    )
+
+
+def _inject_model_workbench(
+    raw_explainer_html: str,
+    proj: dict,
+    *,
+    mode: str,
+    root_path: Path | None,
+    delta_html: str = "",
+    delta_rel_name: str = "",
+    focus_id: str | None = None,
+) -> str:
+    explainer_doc = proj.get("explainer_doc") if isinstance(proj.get("explainer_doc"), dict) else {}
+    navigation = proj.get("navigation") if isinstance(proj.get("navigation"), dict) else {}
+    compact_nav = _compact_navigation_for_embed(navigation)
+    objects = compact_nav["objects"]
+    object_hashes = _compute_object_content_hashes(navigation)
+    ev_summary = proj.get("evidence_summary") if isinstance(proj.get("evidence_summary"), dict) else {}
+    model_rev = str(proj.get("model_revision") or "")
+    target_rev = str(proj.get("target_revision") or "")
+    baseline_state = str(proj.get("baseline_state") or "unknown")
+    unknown_scopes = proj.get("unknown_scopes") if isinstance(proj.get("unknown_scopes"), list) else []
+    diff_summary = proj.get("diff_summary") if isinstance(proj.get("diff_summary"), dict) else None
+    impact = proj.get("impact") if isinstance(proj.get("impact"), dict) else None
+    mode_zh = MODEL_VIEW_MODE_LABELS.get(mode, mode)
+    root_str = str(root_path) if root_path is not None else ""
+
+    ordered_ids = sorted(
+        objects.keys(),
+        key=lambda oid: (_MODEL_WORKBENCH_KIND_PRIORITY.get(objects[oid]["kind"], 99), oid),
+    )
+    initial_focus = focus_id if (focus_id and focus_id in objects) else (ordered_ids[0] if ordered_ids else "")
+
+    ev_text = (
+        f"实测 {int(ev_summary.get('verified', 0))} · "
+        f"推演 {int(ev_summary.get('inferred', 0))} · "
+        f"缺证据 {int(ev_summary.get('missing', 0))} · "
+        f"过期 {int(ev_summary.get('stale', 0))}"
+    )
+    rev_text = f"rev: {model_rev[:12] or 'unknown'}" + (f" → {target_rev[:12]}" if target_rev and target_rev != model_rev else "")
+    unknown_badge = (
+        f'<span class="osmp-wb-badge osmp-wb-warn">未知范围 {len(unknown_scopes)} 项</span>'
+        if unknown_scopes
+        else ""
+    )
+    delta_btn = (
+        '<button type="button" id="osmp-open-delta" class="osmp-bar-btn">架构 Delta</button>'
+        if delta_html
+        else ""
+    )
+
+    top_bar = (
+        f'<div id="osmp-model-bar" role="region" aria-label="OSMP Model Workbench Bar">'
+        f'<span id="osmp-model-mode-badge" class="osmp-wb-badge osmp-wb-mode-{_esc(mode)}">{_esc(mode_zh)} ({_esc(mode)})</span>'
+        f'<span id="osmp-model-rev-pill" class="osmp-wb-badge">{_esc(rev_text)}</span>'
+        f'<span class="osmp-wb-badge">基线: {_esc(baseline_state)}</span>'
+        f'{unknown_badge}'
+        f'<span id="osmp-model-ev-summary" class="osmp-wb-ev">{_esc(ev_text)}</span>'
+        f'<div class="osmp-wb-actions">'
+        f'<button type="button" id="osmp-model-back-btn" class="osmp-bar-btn" disabled>返回原位</button>'
+        f'{delta_btn}'
+        f'<button type="button" id="osmp-toggle-offline" class="osmp-bar-btn">离线命令</button>'
+        f'</div>'
+        f'</div>'
+        f'<div id="osmp-stale-banner" hidden></div>'
+        f'<div id="osmp-cmd-receipt" hidden>命令回执：<code></code></div>'
+    )
+
+    q_chips = "".join(
+        f'<button type="button" class="osmp-wb-chip" data-osmp-question-panel="{_esc(q.get("panel_id", ""))}" '
+        f'data-osmp-question-object="{_esc((q.get("object_ids") or [""])[0])}">{_esc(q.get("question", q.get("id", "")))}</button>'
+        for q in (compact_nav.get("questions") or [])[:7]
+        if isinstance(q, dict)
+    )
+    quick_chips = "".join(
+        f'<button type="button" class="osmp-wb-chip" data-osmp-focus="{_esc(oid)}" data-osmp-quick-chip="{_esc(oid)}">'
+        f'{_esc(objects[oid]["name"])}</button>'
+        for oid in ordered_ids[:6]
+    )
+    select_opts = "".join(
+        f'<option value="{_esc(oid)}"{" selected" if oid == initial_focus else ""}>'
+        f'{_esc(objects[oid]["kind"])} · {_esc(objects[oid]["name"])} [{_esc(oid)}]</option>'
+        for oid in ordered_ids
+    )
+
+    fork_highlights = _extract_fork_highlights(explainer_doc)
+    if fork_highlights:
+        fork_parts = []
+        for fh in fork_highlights[:4]:
+            f_rows = "".join(
+                f"<tr><td>{_esc(r['label'])}</td><td>{_esc(r['before'])}</td><td>{_esc(r['after'])}</td></tr>"
+                for r in fh["rows"]
+            )
+            fork_parts.append(
+                f'<div class="osmp-fork-item"><strong>{_esc(fh["title"])}</strong>'
+                f'<div class="osmp-table-wrap"><table class="osmp-wb-table">'
+                f'<thead><tr><th>对比维度</th><th>旧路径 / 旧数据</th><th>新路径 / 新数据</th></tr></thead>'
+                f'<tbody>{f_rows}</tbody></table></div></div>'
+            )
+        fork_html = "".join(fork_parts)
+    else:
+        fork_html = '<div class="osmp-wb-meta">当前模型主线未声明显式分叉点；新增或变更分叉对照将在场景与全量差异中展示。</div>'
+
+    detail_rows = _extract_full_diff_rows(explainer_doc)
+    full_diff_html = _render_model_full_diff_html(diff_summary, impact, detail_rows, delta_rel_name)
+
+    action_opts = "".join(
+        f'<option value="{_esc(act)}">{_esc(MODEL_FEEDBACK_ACTION_LABELS[act])} ({_esc(act)})</option>'
+        for act in MODEL_FEEDBACK_ACTIONS
+    )
+    workbench_html = (
+        f'<section id="osmp-model-workbench" aria-label="模型探索与局部回流工作台">'
+        f'<h2>{_esc(mode_zh)}工作台 · 对象联动与局部回流</h2>'
+        f'<div class="osmp-wb-row" id="osmp-question-chips">{q_chips}</div>'
+        f'<div class="osmp-wb-row">'
+        f'<label class="osmp-wb-label" for="osmp-object-select" style="margin:0;">聚焦对象：</label>'
+        f'<select id="osmp-object-select" class="osmp-wb-select" style="max-width:420px;">{select_opts}</select>'
+        f'</div>'
+        f'<div class="osmp-wb-row" id="osmp-quick-chips">{quick_chips}</div>'
+        f'<div class="osmp-wb-grid">'
+        f'<div id="osmp-focus-inspector" class="osmp-wb-card">'
+        f'<h3 id="osmp-focus-title">对象联动详情</h3>'
+        f'<div id="osmp-focus-meta" class="osmp-wb-meta"></div>'
+        f'<div id="osmp-focus-breadcrumbs" class="osmp-breadcrumb"></div>'
+        f'<div id="osmp-hierarchy-expand">'
+        f'<div class="osmp-layer-tabs">'
+        f'<button type="button" class="osmp-wb-btn is-active" data-osmp-layer="overview">1. 概览</button>'
+        f'<button type="button" class="osmp-wb-btn" data-osmp-layer="scenario">2. 场景/机制</button>'
+        f'<button type="button" class="osmp-wb-btn" data-osmp-layer="component">3. 组件源码</button>'
+        f'<button type="button" class="osmp-wb-btn" data-osmp-layer="evidence">4. 契约/证据</button>'
+        f'</div>'
+        f'<div id="osmp-hierarchy-items" class="osmp-layer-list"></div>'
+        f'</div>'
+        f'<div class="osmp-wb-meta" style="margin-top:8px;"><strong>往返定位链：</strong></div>'
+        f'<div id="osmp-roundtrip-chain" class="osmp-layer-list"></div>'
+        f'</div>'
+        f'<div id="osmp-feedback-panel" class="osmp-wb-card">'
+        f'<h3>局部修订与确认回流</h3>'
+        f'<div id="osmp-fb-target" class="osmp-wb-meta"></div>'
+        f'<label class="osmp-wb-label" for="osmp-fb-action">回流动作</label>'
+        f'<select id="osmp-fb-action" class="osmp-wb-select">{action_opts}</select>'
+        f'<label class="osmp-wb-label" for="osmp-fb-contributor">贡献者</label>'
+        f'<input id="osmp-fb-contributor" class="osmp-wb-input" type="text" placeholder="输入姓名或标识">'
+        f'<label class="osmp-wb-label" for="osmp-fb-quote">意见 / 研究问题 / 替代说明</label>'
+        f'<textarea id="osmp-fb-quote" class="osmp-wb-textarea" rows="3" placeholder="绑定当前对象与基线修订；过期提交将被服务端 409 拒绝"></textarea>'
+        f'<div class="osmp-wb-row" style="margin-top:8px;margin-bottom:0;">'
+        f'<button type="button" id="osmp-fb-submit" class="osmp-wb-primary">提交反馈 / 生成离线命令</button>'
+        f'</div>'
+        f'<div id="osmp-fb-result" class="osmp-wb-result" hidden></div>'
+        f'<code id="osmp-fb-cmd-preview" class="osmp-wb-code"></code>'
+        f'<div id="osmp-fb-history"></div>'
+        f'</div>'
+        f'</div>'
+        f'<div id="osmp-fork-highlights" class="osmp-wb-card" style="margin-top:12px;">'
+        f'<h3>主线分叉点新旧对照</h3>'
+        f'{fork_html}'
+        f'</div>'
+        f'</section>'
+    )
+
+    offline_cmd = (
+        f"bash scripts/validate.sh osmp model-render --root {shlex.quote(root_str or '<project-root>')} "
+        f"--mode {shlex.quote(mode)}"
+    )
+    offline_tools = (
+        f'<details id="osmp-offline-tools" class="osmp-legend-bar">'
+        f'<summary>离线可读说明与 CLI 复现命令（展开后可使用复制按钮）</summary>'
+        f'<div class="osmp-legend-inner" hidden>'
+        f'<div class="osmp-legend-bar-row">'
+        f'<span>模式：{_esc(mode_zh)}</span>'
+        f'<span>基线修订：{_esc(model_rev[:12] or "unknown")}</span>'
+        f'<button type="button" id="osmp-copy-cmd" class="osmp-bar-btn" disabled tabindex="-1" aria-hidden="true">复制签字命令</button>'
+        f'</div>'
+        f'<code id="osmp-sign-cmd-preview">{_esc(offline_cmd)}</code>'
+        f'</div>'
+        f'</details>'
+    )
+
+    embed_data = {
+        "mode": mode,
+        "model_revision": model_rev,
+        "target_revision": target_rev,
+        "baseline_state": baseline_state,
+        "root": root_str,
+        "initial_focus_id": initial_focus,
+        "evidence_summary": ev_summary,
+        "diff_summary": diff_summary,
+        "object_hashes": object_hashes,
+        "navigation": compact_nav,
+    }
+
+    delta_dialog = ""
+    if delta_html:
+        gz_b64 = base64.b64encode(gzip.compress(delta_html.encode("utf-8"), 9, mtime=0)).decode("ascii")
+        delta_dialog = (
+            '<dialog id="osmp-delta-dialog" aria-label="Architecture Delta">'
+            '<header><span>架构差异视图 Architecture Delta</span>'
+            '<button type="button" id="osmp-close-delta" class="osmp-bar-btn">关闭</button></header>'
+            '<iframe id="osmp-delta-frame" title="Architecture Delta"></iframe>'
+            f'<script type="application/octet-stream" id="osmp-delta-gz">{gz_b64}</script>'
+            '</dialog>'
+        )
+
+    out_html = raw_explainer_html
+    if "</head>" in out_html:
+        out_html = out_html.replace("</head>", f"{_MODEL_WORKBENCH_CSS}\n</head>", 1)
+    elif "</HEAD>" in out_html:
+        out_html = out_html.replace("</HEAD>", f"{_MODEL_WORKBENCH_CSS}\n</HEAD>", 1)
+    else:
+        out_html = _MODEL_WORKBENCH_CSS + "\n" + out_html
+
+    body_match = re.search(r"<body\b[^>]*>", out_html, re.IGNORECASE)
+    if body_match:
+        ins = body_match.end()
+        out_html = out_html[:ins] + "\n" + top_bar + "\n" + out_html[ins:]
+    else:
+        out_html = top_bar + "\n" + out_html
+
+    # 将工作台放在 <main id="board"> 正上方（脱离 .board 12 列网格，避免挤压遮挡）
+    main_open = re.search(r"<main\b[^>]*>", out_html, re.IGNORECASE)
+    if main_open:
+        ins_wb = main_open.start()
+        out_html = out_html[:ins_wb] + workbench_html + "\n" + out_html[ins_wb:]
+    elif "</main>" in out_html:
+        out_html = out_html.replace("</main>", f"{workbench_html}\n</main>", 1)
+    else:
+        out_html = out_html + "\n" + workbench_html
+
+    # 将全量差异与离线命令折叠区放在 </main> 之后（与 render_html 布局一致）
+    tail_panels = f"{full_diff_html}\n{offline_tools}"
+    if "</main>" in out_html:
+        out_html = out_html.replace("</main>", f"</main>\n{tail_panels}", 1)
+    else:
+        out_html = out_html + "\n" + tail_panels
+
+    scripts = (
+        f'<script type="application/json" id="osmp-model-projection-data">{_safe_json_for_script(embed_data)}</script>\n'
+        f"{delta_dialog}\n{_MODEL_WORKBENCH_JS}"
+    )
+    if "</body>" in out_html:
+        out_html = out_html.replace("</body>", f"\n{scripts}\n</body>", 1)
+    elif "</BODY>" in out_html:
+        out_html = out_html.replace("</BODY>", f"\n{scripts}\n</BODY>", 1)
+    else:
+        out_html = out_html + "\n" + scripts
+    return out_html
+
+
+def render_model_html(
+    model_or_root,
+    output_path=None,
+    *,
+    mode: str = "project",
+    target_model: dict | None = None,
+    delta: dict | None = None,
+    collab_state: dict | None = None,
+    candidates: dict | None = None,
+    drift_report: dict | None = None,
+    focus_id: str | None = None,
+    root: Path | str | None = None,
+    cache_dir: Path | str | None = None,
+    live_config: dict | None = None,
+) -> tuple[int, list[str], str]:
+    """复用 Archify CLI 渲染 project / co_creation / change_review 三种持久化模型视图。
+
+    注意：绝不将 live_config 中的 token 写入磁盘；需实时回流时由服务端在内存调用 inject_model_live_session。
+    """
+    lines: list[str] = []
+    if mode not in model_projection.VIEW_MODES:
+        rc = fail(
+            lines,
+            f"view:不支持的模型视图模式 {mode!r}，允许值为 {model_projection.VIEW_MODES}",
+            "view:archify编译失败",
+        )
+        return rc, lines, ""
+
+    effective_root: Path | None
+    if root is not None:
+        effective_root = Path(root).resolve()
+    elif isinstance(model_or_root, (Path, str)):
+        effective_root = Path(model_or_root).resolve()
+    else:
+        effective_root = None
+
+    if output_path is not None:
+        out_file = Path(output_path).resolve()
+    elif effective_root is not None:
+        out_file = effective_root / "openspec" / "model" / "views" / f"{mode}.html"
+    else:
+        out_file = Path(tempfile.gettempdir()) / f"osmp-model-view-{mode}.html"
+
+    cli_cmd, cli_err = resolve_archify_cli()
+    if not cli_cmd:
+        rc = fail(
+            lines,
+            f"view:archify依赖缺失 {cli_err}（请安装 tt-a1i/archify v3.4+ 或设置 OSMP_ARCHIFY_BIN）",
+            "view:archify依赖缺失",
+        )
+        return rc, lines, ""
+
+    if os.environ.get("OSMP_ARCHIFY_FORCE_FAIL", "").strip() == "1":
+        rc = fail(lines, "view:archify编译失败 OSMP_ARCHIFY_FORCE_FAIL=1", "view:archify编译失败")
+        return rc, lines, ""
+
+    try:
+        proj = model_projection.project_views(
+            model_or_root,
+            mode=mode,
+            target_model=target_model,
+            delta=delta,
+            collab_state=collab_state,
+            candidates=candidates,
+            drift_report=drift_report,
+            focus_id=focus_id,
+            root=effective_root,
+            output_name=out_file.name,
+        )
+    except Exception as exc:
+        rc = fail(lines, f"view:模型投影失败 {exc}", "view:archify编译失败")
+        return rc, lines, ""
+
+    explainer_doc = proj["explainer_doc"]
+    if isinstance(explainer_doc, dict) and isinstance(explainer_doc.get("meta"), dict):
+        explainer_doc["meta"]["feedback_links"] = False
+    base_spec = _sanitize_arch_spec_details(proj["base_architecture_spec"], "architecture-base.html")
+    head_spec = _sanitize_arch_spec_details(proj["head_architecture_spec"], "architecture-head.html")
+    merged_spec = _sanitize_arch_spec_details(proj["merged_architecture_spec"], "architecture-merged.html")
+
+    version_salt = _archify_version_salt(cli_cmd)
+    cache_override = Path(cache_dir).resolve() if cache_dir is not None else None
+    delta_html = ""
+    delta_rel_name = ""
+
+    with tempfile.TemporaryDirectory(prefix="osmp-model-archify-") as stage_tmp:
+        stage = Path(stage_tmp)
+        exp_json = stage / f"{mode}.explainer.json"
+        exp_html = stage / f"{mode}.explainer.html"
+        exp_text = json.dumps(explainer_doc, ensure_ascii=False, indent=2)
+        exp_json.write_text(exp_text, encoding="utf-8")
+
+        exp_ok, exp_err = _run_archify_cached(
+            cli_cmd=cli_cmd,
+            version_salt=version_salt,
+            kind=f"model-explainer-{mode}",
+            canonical_key_text=exp_text,
+            sub_args=[
+                "finalize",
+                "explainer",
+                str(exp_json),
+                str(exp_html),
+                "--no-update-notice",
+                "--writing",
+                "off",
+                "--json",
+            ],
+            out_file=exp_html,
+            cache_dir_override=cache_override,
+        )
+        if not exp_ok:
+            rc = fail(lines, f"view:archify编译失败 model-explainer({mode}): {exp_err}", "view:archify编译失败")
+            return rc, lines, ""
+
+        has_arch_components = bool((base_spec.get("components") or []) or (head_spec.get("components") or []))
+        if mode == "change_review" and isinstance(proj.get("diff_summary"), dict) and has_arch_components:
+            base_json = stage / "base.architecture.json"
+            head_json = stage / "head.architecture.json"
+            merged_json = stage / "merged.architecture.json"
+            raw_delta_path = stage / "architecture-delta.html"
+            base_text = json.dumps(base_spec, ensure_ascii=False, indent=2)
+            head_text = json.dumps(head_spec, ensure_ascii=False, indent=2)
+            merged_text = json.dumps(merged_spec, ensure_ascii=False, indent=2)
+            base_json.write_text(base_text, encoding="utf-8")
+            head_json.write_text(head_text, encoding="utf-8")
+            merged_json.write_text(merged_text, encoding="utf-8")
+
+            delta_ok, delta_err = _run_archify_cached(
+                cli_cmd=cli_cmd,
+                version_salt=version_salt,
+                kind="model-arch-delta",
+                canonical_key_text=f"{base_text}\n---\n{head_text}",
+                sub_args=[
+                    "compare",
+                    "architecture",
+                    str(base_json),
+                    str(head_json),
+                    str(raw_delta_path),
+                    "--json",
+                ],
+                out_file=raw_delta_path,
+                cache_dir_override=cache_override,
+            )
+            if not delta_ok and ("no-shared-component-id" in delta_err or not (base_spec.get("components") and head_spec.get("components"))):
+                delta_ok, delta_err = _run_archify_cached(
+                    cli_cmd=cli_cmd,
+                    version_salt=version_salt,
+                    kind="model-arch-merged-fallback",
+                    canonical_key_text=merged_text,
+                    sub_args=[
+                        "finalize",
+                        "architecture",
+                        str(merged_json),
+                        str(raw_delta_path),
+                        "--no-update-notice",
+                        "--json",
+                    ],
+                    out_file=raw_delta_path,
+                    cache_dir_override=cache_override,
+                )
+            if not delta_ok:
+                rc = fail(lines, f"view:archify编译失败 model-arch-delta: {delta_err}", "view:archify编译失败")
+                return rc, lines, ""
+            delta_html = raw_delta_path.read_text(encoding="utf-8")
+            delta_rel_name = f"{out_file.stem}.architecture-delta.html"
+
+        raw_explainer_html = exp_html.read_text(encoding="utf-8")
+
+    final_html = _inject_model_workbench(
+        raw_explainer_html,
+        proj,
+        mode=mode,
+        root_path=effective_root,
+        delta_html=delta_html,
+        delta_rel_name=delta_rel_name,
+        focus_id=focus_id,
+    )
+    if isinstance(live_config, dict) and live_config.get("endpoint"):
+        # 仅记录非敏感端点配置（token 绝不落盘，由服务端内存 inject_model_live_session 注入）
+        safe_endpoint = str(live_config["endpoint"]).strip()
+        if safe_endpoint:
+            final_html = final_html.replace(
+                "</head>",
+                f'<script id="osmp-model-endpoint-hint">window.__OSMP_MODEL_ENDPOINT__ = {_safe_json_for_script(safe_endpoint)};</script>\n</head>',
+                1,
+            )
+
+    if delta_html and delta_rel_name:
+        _atomic_write_text(out_file.with_name(delta_rel_name), delta_html)
+    _atomic_write_text(out_file, final_html)
+    ok(lines, f"view:已生成模型审阅视图 {out_file.name} ({mode})", "view:渲染成功")
+    return 0, lines, str(out_file)
 
 
 def check_view_drift(change_dir) -> tuple[int, list[str]]:

@@ -35,7 +35,7 @@
         }
       ],
       "role": "反模式处方注册表覆盖校验与核心套件规则四要素诊断富化器",
-      "symbol_count": 14
+      "symbol_count": 15
     },
     {
       "id": "claims",
@@ -73,7 +73,27 @@
         }
       ],
       "role": "约束性注释见证登记门",
-      "symbol_count": 10
+      "symbol_count": 11
+    },
+    {
+      "id": "discovery_engine",
+      "path_prefix": "scripts/discovery_engine.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "02-collaboration#02.1"
+          ],
+          "name": "discovery_engine_api",
+          "op": "add",
+          "signature": "derive_actions(...)",
+          "symbols": [
+            "derive_actions"
+          ]
+        }
+      ],
+      "role": "区分事实、推测、偏好、提问与确认，保留原话和贡献人；研究登记、预算、反证、回收、合入与终止分开；只追问阻塞取舍",
+      "symbol_count": 44
     },
     {
       "id": "ephemeral_engine",
@@ -82,30 +102,18 @@
         {
           "breaking": false,
           "leaves": [
-            "02-verdict#02.1"
+            "04-evolution#04.2"
           ],
-          "name": "cmd_synth",
+          "name": "ephemeral_engine_api",
           "op": "modify",
-          "signature": "cmd_synth(change_dir, repo_root=None, ...) -> tuple",
-          "symbols": [
-            "cmd_synth"
-          ]
-        },
-        {
-          "breaking": false,
-          "leaves": [
-            "02-verdict#02.1"
-          ],
-          "name": "cmd_fold",
-          "op": "modify",
-          "signature": "cmd_fold(change_dir, repo_root=None) -> tuple",
+          "signature": "cmd_fold(...)",
           "symbols": [
             "cmd_fold"
           ]
         }
       ],
-      "role": "变异判定与折叠",
-      "symbol_count": 168
+      "role": "复用现有折叠验证，对照签核目标与实现后统一发布，校验回读才清理；无模型旧变更保持现有行为",
+      "symbol_count": 199
     },
     {
       "id": "leaf",
@@ -132,27 +140,78 @@
         {
           "breaking": false,
           "leaves": [
-            "02-engine-and-view#02.3"
+            "03-review#03.2"
           ],
-          "name": "archify_console_compiler_api",
+          "name": "logical_view_api",
           "op": "modify",
-          "signature": "resolve_archify_cli() -> tuple / render_html(change_dir, output_path=None) -> tuple / check_view_drift(change_dir) -> tuple / build_cli_commands(change_dir, sha, ack_token) -> dict",
+          "signature": "render_html(...)",
           "symbols": [
-            "resolve_archify_cli",
-            "render_html",
-            "check_view_drift",
-            "compute_work_orders",
-            "ready_work_orders",
-            "batch_by_wave_concurrency",
-            "lock_status_of",
-            "build_cli_commands",
-            "normalize_touch",
-            "group_touch_components"
+            "render_html"
           ]
         }
       ],
-      "role": "四幕高层与核心算法审阅台、首幕核心守护态势与折叠契约附录编译器",
-      "symbol_count": 98
+      "role": "复用 Archify 渲染三种视图，聚焦对象联动、层级展开与返回定位，主线按分叉点对照新旧数据，细节保留全量差异；局部批注、研究、替代与确认回流",
+      "symbol_count": 101
+    },
+    {
+      "id": "model_delta",
+      "path_prefix": "scripts/model_delta.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "01-model#01.2"
+          ],
+          "name": "model_delta_api",
+          "op": "add",
+          "signature": "apply_delta(...)",
+          "symbols": [
+            "apply_delta"
+          ]
+        }
+      ],
+      "role": "生成独立候选，按稳定标识对照能力、结构、数据、机制、行为、约束和实现，计算反向影响闭包，识别外部代码漂移",
+      "symbol_count": 62
+    },
+    {
+      "id": "model_fold",
+      "path_prefix": "scripts/model_fold.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "04-evolution#04.1"
+          ],
+          "name": "model_fold_api",
+          "op": "add",
+          "signature": "publish_model(...)",
+          "symbols": [
+            "publish_model"
+          ]
+        }
+      ],
+      "role": "同锁检查基线，暂存模型、规格、拓扑及入口种子，校验引用和可重建性，记录发布阶段供恢复；仅保留当前知识",
+      "symbol_count": 43
+    },
+    {
+      "id": "model_projection",
+      "path_prefix": "scripts/model_projection.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "03-review#03.1"
+          ],
+          "name": "model_projection_api",
+          "op": "add",
+          "signature": "project_views(...)",
+          "symbols": [
+            "project_views"
+          ]
+        }
+      ],
+      "role": "生成 Archify 原生讲解与架构输入，按问题组织概览、概念、代表场景、具体输入输出、异常路径、来源与验收；区别实测和推演",
+      "symbol_count": 61
     },
     {
       "id": "osmp",
@@ -160,24 +219,19 @@
       "ports": [
         {
           "breaking": false,
-          "leaves": [],
-          "name": "osmp_cas_review_and_feedback_api",
-          "op": "keep",
-          "signature": "cmd_step(change_dir, ...) / cmd_doctor(repo_root=None) -> tuple / cmd_sign(change_dir, ...) / cmd_feedback(change_dir, feedback_input, ...) / create_review_http_server(change_dir, ...)",
+          "leaves": [
+            "04-evolution#04.3"
+          ],
+          "name": "osmp_api",
+          "op": "modify",
+          "signature": "cmd_step(...)",
           "symbols": [
-            "cmd_step",
-            "cmd_doctor",
-            "cmd_sign",
-            "cmd_feedback",
-            "cmd_done",
-            "cmd_review_server",
-            "create_review_http_server",
-            "active_feedback_of"
+            "cmd_step"
           ]
         }
       ],
-      "role": "无状态步进门面、只读基线盲审工作根路由与运行时依赖自检入口",
-      "symbol_count": 72
+      "role": "接入模型初始化、检查、查询、漂移、渲染、候选预览、比较、贡献与研究，按缺口调度并保持熔断优先；审阅服务按对象和版本接收反馈",
+      "symbol_count": 95
     },
     {
       "id": "plan_compile",
@@ -196,7 +250,7 @@
         }
       ],
       "role": "物理层 OpenSpec 四件套与防漂移清单编译器",
-      "symbol_count": 29
+      "symbol_count": 28
     },
     {
       "id": "plan_ir",
@@ -205,42 +259,38 @@
         {
           "breaking": false,
           "leaves": [
-            "01-policy#01.1"
+            "02-collaboration#02.2"
           ],
-          "name": "resolve_effective_core_suite",
+          "name": "plan_ir_api",
           "op": "modify",
-          "signature": "resolve_effective_core_suite(plan, repo_root=None) -> dict | None",
+          "signature": "build_canonical_review_projection(...)",
           "symbols": [
-            "resolve_effective_core_suite"
-          ]
-        },
-        {
-          "breaking": false,
-          "leaves": [
-            "01-policy#01.1"
-          ],
-          "name": "verify_core_suite_ci_wiring",
-          "op": "modify",
-          "signature": "verify_core_suite_ci_wiring(core_suite, repo_root) -> tuple[bool, str]",
-          "symbols": [
-            "verify_core_suite_ci_wiring"
-          ]
-        },
-        {
-          "breaking": false,
-          "leaves": [
-            "01-policy#01.1"
-          ],
-          "name": "semantic_hash",
-          "op": "modify",
-          "signature": "semantic_hash(plan: dict) -> str",
-          "symbols": [
-            "semantic_hash"
+            "build_canonical_review_projection"
           ]
         }
       ],
-      "role": "签字与长期预算",
-      "symbol_count": 113
+      "role": "编译选定目标为现有任务及验收契约，签核覆盖基线、增量和高层决策；旧计划保持原语义摘要",
+      "symbol_count": 135
+    },
+    {
+      "id": "project_model",
+      "path_prefix": "scripts/project_model.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "01-model#01.1"
+          ],
+          "name": "project_model_api",
+          "op": "add",
+          "signature": "load_model(...)",
+          "symbols": [
+            "load_model"
+          ]
+        }
+      ],
+      "role": "加载版本清单与分域对象，稳定标识关联概念、场景、机制、决策、证据、规格和拓扑；空基线与未知范围分开，路径限制在项目内",
+      "symbol_count": 48
     },
     {
       "id": "verdict",
@@ -277,7 +327,7 @@
         }
       ],
       "role": "承诺见证三分类校验门",
-      "symbol_count": 2
+      "symbol_count": 3
     }
   ],
   "schema_version": 3,
@@ -320,6 +370,16 @@
       "kind": "authority",
       "op": "modify",
       "owner_module": "plan_ir",
+      "rebuilt_by": "-"
+    },
+    {
+      "carrier": "openspec/model/manifest.json",
+      "derived_from": "-",
+      "id": "project_knowledge",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "op": "add",
+      "owner_module": "project_model",
       "rebuilt_by": "-"
     },
     {
