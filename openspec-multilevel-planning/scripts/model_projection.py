@@ -28,8 +28,8 @@ from model_delta import (  # noqa: E402
     diff_models,
     index_model,
     load_model,
-    trace_object,
 )
+from project_model import trace_indexed_object
 
 PROJECTION_SCHEMA_VERSION = 1
 VIEW_MODES = ("project", "co_creation", "change_review")
@@ -498,6 +498,9 @@ def _iter_scenarios(model: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _edge_id_key(edge: dict[str, Any]) -> str:
+    explicit = str(edge.get("id") or "").strip()
+    if explicit:
+        return explicit
     src = str(edge.get("from") or "")
     dst = str(edge.get("to") or "")
     contract = str(edge.get("contract") or "")
@@ -667,6 +670,7 @@ def build_architecture_spec(
     diff: dict[str, Any] | None = None,
     side: str = "current",
     focus_id: str | None = None,
+    drift_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """生成严格符合 Archify architecture.schema.json 的原生架构输入。"""
     if side not in _VALID_SIDES:
@@ -676,6 +680,7 @@ def build_architecture_spec(
     project_name = _strip_bad_chars(manifest.get("project") or "") or "项目架构"
     arch = model.get("architecture") if isinstance(model.get("architecture"), dict) else {}
     ev_map = _build_evidence_map(model)
+    drift_stale = _drift_stale_set(drift_report)
     diff_status, diff_snapshots = _collect_diff_status_map(diff)
 
     state_owners = {
@@ -732,7 +737,7 @@ def build_architecture_spec(
 
         arch_id = comp_id_map[cid]
         included_raw_ids.add(cid)
-        ev_status, missing_evs, stale_evs = _classify_object_evidence(comp, ev_map, set())
+        ev_status, missing_evs, stale_evs = _classify_object_evidence(comp, ev_map, drift_stale)
         ev_label = EVIDENCE_LABELS[ev_status]
         domain_id = _strip_bad_chars(comp.get("domain") or "") or "未分域"
         label = _clip(_object_display_name(comp, cid), _LABEL_LIMIT)
@@ -2020,12 +2025,12 @@ def _build_collaboration_panels(
         contributions = collab_state.get("contributions") or collab_state.get("statements") or []
         if isinstance(contributions, list) and contributions:
             rows = []
-            for i, item in enumerate(contributions[:100], 1):
+            for i, item in enumerate(contributions, 1):
                 if not isinstance(item, dict):
                     continue
                 raw_kind = str(item.get("kind") or item.get("category") or "fact").lower()
                 kind_label = _CONTRIBUTION_KIND_LABELS.get(raw_kind, raw_kind)
-                quote = _strip_bad_chars(item.get("quote") or item.get("text") or item.get("content") or "")
+                quote = _strip_bad_chars(item.get("raw_quote") or item.get("quote") or item.get("text") or item.get("content") or "")
                 who = _strip_bad_chars(item.get("contributor") or item.get("author") or "未署名")
                 status = _strip_bad_chars(item.get("status") or "")
                 rows.append({
@@ -2048,14 +2053,24 @@ def _build_collaboration_panels(
         studies = collab_state.get("research") or collab_state.get("studies") or []
         if isinstance(studies, list) and studies:
             study_items = []
-            for s in studies[:50]:
+            for s in studies:
                 if isinstance(s, dict):
-                    sid = _strip_bad_chars(s.get("id") or "")
-                    topic = _strip_bad_chars(s.get("topic") or s.get("question") or s.get("title") or "")
-                    st = _strip_bad_chars(s.get("status") or "registered")
-                    counter = _strip_bad_chars(s.get("counter_evidence") or s.get("disproof") or "")
-                    line = f"{sid} {topic}（状态：{st}）" + (f" · 反证：{counter}" if counter else "")
-                    study_items.append(_escape_inline(line))
+                    sid = s.get("research_id") or s.get("id") or ""
+                    topic = s.get("topic") or s.get("title") or ""
+                    status = s.get("status") or "registered"
+                    parts = [f"{sid} {topic}（{status}）", s.get("question")]
+                    if s.get("counter_hypothesis"):
+                        parts.append(f"反向假设：{s['counter_hypothesis']}")
+                    for entry in s.get("counter_evidence") or []:
+                        if isinstance(entry, dict):
+                            parts.append(f"反证：{entry.get('claim', '')} · {entry.get('evidence', '')}")
+                    if s.get("conclusion"):
+                        parts.append(f"结论：{s['conclusion']}")
+                    if s.get("pending_merge"):
+                        parts.append("迟到结果，待合入" if s.get("late_arrival") else "待合入")
+                    if s.get("merge_record"):
+                        parts.append(f"合入决定：{s['merge_record']['resolution']}")
+                    study_items.extend(_escape_inline(_strip_bad_chars(p)) for p in parts if p)
             if study_items:
                 c_blocks.append({
                     "id": target_reg.allocate("blk:collab:studies", "blk-collab-studies", prefix="blk"),
@@ -2064,7 +2079,8 @@ def _build_collaboration_panels(
                 })
 
         blockers = (
-            collab_state.get("blocking_decisions")
+            [t for t in collab_state.get("tradeoffs", []) if t.get("blocking") and t.get("status") == "open"]
+            or collab_state.get("blocking_decisions")
             or collab_state.get("blockers")
             or collab_state.get("open_questions")
             or []
@@ -2342,6 +2358,10 @@ def build_explainer_doc(
             target_model=target_model,
         )
 
+    base_model = model
+    if target_model is not None:
+        model = target_model
+        overview = model.get("overview") or {}
     ev_map = _build_evidence_map(model)
     drift_stale = _drift_stale_set(drift_report)
     ev_summary = _summarize_evidence(model, drift_report)
@@ -2369,7 +2389,7 @@ def build_explainer_doc(
     if _architecture_spec is not None:
         arch_spec = _architecture_spec
     else:
-        arch_model = _merge_models_for_arch(model, target_model, effective_diff) if effective_diff is not None else model
+        arch_model = _merge_models_for_arch(base_model, target_model, effective_diff) if effective_diff is not None else model
         arch_side = "merged" if (mode == "change_review" and effective_diff is not None) else "current"
         arch_spec = build_architecture_spec(
             arch_model,
@@ -2378,13 +2398,14 @@ def build_explainer_doc(
             diff=effective_diff,
             side=arch_side,
             focus_id=focus_id,
+            drift_report=drift_report,
         )
     comp_id_map = _build_arch_id_map(model, effective_diff)
     spec_node_ids = {str(n["id"]) for n in (arch_spec.get("components") or []) if isinstance(n, dict) and n.get("id")}
 
     panels: list[dict[str, Any]] = []
     if mode == "co_creation":
-        panels.extend(_build_collaboration_panels(model, collab_state=collab_state, candidates=candidates, root=root, target_reg=target_reg))
+        panels.extend(_build_collaboration_panels(base_model, collab_state=collab_state, candidates=candidates, root=root, target_reg=target_reg))
     elif mode == "change_review":
         panels.extend(_build_change_review_panels(diff=effective_diff, impact=effective_impact, delta_validation_warning=_delta_warning, target_reg=target_reg))
 
@@ -2585,8 +2606,12 @@ def build_object_navigation(
     architecture_spec: dict[str, Any],
     root: Path | str | None = None,
     diff: dict[str, Any] | None = None,
+    drift_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构建对象级双向联动索引、读者问题目录与端到端往返追溯链。"""
+    from discovery_engine import compute_content_sha256
+
+    stale_ids = _drift_stale_set(drift_report)
     idx = index_model(model)
     by_id: dict[str, dict[str, Any]] = idx["by_id"]
     ev_map = _build_evidence_map(model)
@@ -2609,7 +2634,7 @@ def build_object_navigation(
         obj = by_id[oid]
         kind = str(obj.get("kind") or "unknown")
         name = _object_display_name(obj, oid)
-        st, _, _ = _classify_object_evidence(obj, ev_map, set())
+        st, _, _ = _classify_object_evidence(obj, ev_map, stale_ids)
         panel_ids = _default_panel_ids_for_kind(kind, present_panels)
         arch_comp_id = comp_id_map.get(oid) if kind == "component" and comp_id_map.get(oid) in arch_node_ids else None
         source_id = source_id_map.get(oid)
@@ -2628,7 +2653,7 @@ def build_object_navigation(
         related_ids = sorted(related_set)
 
         try:
-            trace = trace_object(model, oid, root=root)
+            trace = trace_indexed_object(idx, oid, root=root)
         except Exception:
             trace = {"root_id": oid, "scenarios": [], "mechanisms": [], "components": [], "source_files": [], "contracts": [], "decisions": [], "evidence": [], "missing_evidence": []}
 
@@ -2647,6 +2672,9 @@ def build_object_navigation(
             "evidence_status": st,
             "evidence_label": EVIDENCE_LABELS[st],
             "provenance": copy.deepcopy(obj.get("provenance") or {}),
+            "object_digest": compute_content_sha256(obj),
+            "path": obj.get("path") or obj.get("path_prefix") or "",
+            "detail": obj.get("command") or obj.get("summary") or obj.get("description") or obj.get("note") or "",
             "related_ids": related_ids,
             "trace": trace,
             "breadcrumbs": breadcrumbs,
@@ -2796,9 +2824,10 @@ def project_views(
 
     delta_warning = ""
     effective_target = target_model
+    rename_map: dict[str, str] | None = None
     if effective_target is None and delta is not None:
         try:
-            effective_target = apply_delta(
+            effective_target, rename_map, _fresh = model_delta._apply_delta_internal(
                 model,
                 delta,
                 root=effective_root,
@@ -2807,7 +2836,7 @@ def project_views(
             )
         except ModelValidationError as exc:
             delta_warning = f"增量候选未通过完整模型校验，已按草稿态生成差异审阅：{exc}"
-            effective_target = apply_delta(
+            effective_target, rename_map, _fresh = model_delta._apply_delta_internal(
                 model,
                 delta,
                 root=effective_root,
@@ -2821,7 +2850,7 @@ def project_views(
     impact: dict[str, Any] | None = None
     diff_summary: dict[str, Any] | None = None
     if isinstance(effective_target, dict):
-        diff = diff_models(model, effective_target)
+        diff = diff_models(model, effective_target, rename_map=rename_map)
         impact = compute_impact_closure(model, diff.get("changed_ids") or [], target_model=effective_target)
         diff_summary = copy.deepcopy(diff.get("summary") or {})
 
@@ -2833,12 +2862,13 @@ def project_views(
     merged_arch_model = _merge_models_for_arch(model, effective_target, diff) if diff is not None else model
     current_side = "merged" if (mode == "change_review" and diff is not None) else "current"
     architecture_spec = build_architecture_spec(
-        merged_arch_model if current_side == "merged" else model,
+        merged_arch_model if current_side == "merged" else (effective_target or model),
         title=f"{project_name} · 架构视图",
         output_name="architecture.html",
         diff=diff,
         side=current_side,
         focus_id=focus_id,
+        drift_report=drift_report,
     )
     base_architecture_spec = build_architecture_spec(
         model,
@@ -2847,6 +2877,7 @@ def project_views(
         diff=diff,
         side="base",
         focus_id=focus_id,
+        drift_report=drift_report,
     )
     head_architecture_spec = build_architecture_spec(
         effective_target if isinstance(effective_target, dict) else model,
@@ -2855,6 +2886,7 @@ def project_views(
         diff=diff,
         side="head",
         focus_id=focus_id,
+        drift_report=drift_report,
     )
     merged_architecture_spec = build_architecture_spec(
         merged_arch_model,
@@ -2863,6 +2895,7 @@ def project_views(
         diff=diff,
         side="merged",
         focus_id=focus_id,
+        drift_report=drift_report,
     )
 
     explainer_doc = build_explainer_doc(
@@ -2882,14 +2915,16 @@ def project_views(
         _delta_warning=delta_warning,
     )
 
+    inspected_model = effective_target if effective_target is not None else model
     navigation = build_object_navigation(
-        model,
+        inspected_model,
         explainer_doc=explainer_doc,
         architecture_spec=architecture_spec,
         root=effective_root,
         diff=diff,
+        drift_report=drift_report,
     )
-    evidence_summary = _summarize_evidence(model, drift_report)
+    evidence_summary = _summarize_evidence(inspected_model, drift_report)
 
     return {
         "schema_version": PROJECTION_SCHEMA_VERSION,

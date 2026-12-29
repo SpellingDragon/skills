@@ -145,6 +145,85 @@ class TestPlanIR(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan_ir.load_plan(root)
 
+    def test_yaml_subset_rejects_trailing_and_supports_nested(self):
+        saved_yaml = sys.modules.get("yaml")
+        sys.modules["yaml"] = None
+        try:
+            nested_doc = (
+                "---\n"
+                "change: demo-nested\n"
+                "domains:\n"
+                "- id: 01-core\n"
+                "  leaves:\n"
+                "    - id: \"01.1\"\n"
+                "      meta:\n"
+                "        tags: [alpha, beta]\n"
+                "        flow_map: {k1: v1, k2: [1, 2]}\n"
+                "      desc: |\n"
+                "        first line\n"
+                "        ---\n"
+                "        ...\n"
+                "        last line\n"
+                "    - id: \"01.2\"\n"
+                "      items:\n"
+                "      - x\n"
+                "      - y\n"
+                "      done: true\n"
+                "matrix:\n"
+                "  -\n"
+                "    - 1\n"
+                "    - 2\n"
+                "  -\n"
+                "    a: 3\n"
+                "    b: 4\n"
+                "... # end of doc\n"
+                "# trailing comment\n"
+            )
+            parsed = plan_ir.safe_load_yaml(nested_doc)
+            self.assertEqual(parsed["change"], "demo-nested")
+            self.assertEqual(parsed["domains"][0]["leaves"][0]["meta"], {"tags": ["alpha", "beta"], "flow_map": {"k1": "v1", "k2": [1, 2]}})
+            self.assertEqual(parsed["domains"][0]["leaves"][0]["desc"], "first line\n---\n...\nlast line\n")
+            self.assertEqual(parsed["domains"][0]["leaves"][1]["items"], ["x", "y"])
+            self.assertIs(parsed["domains"][0]["leaves"][1]["done"], True)
+            self.assertEqual(parsed["matrix"], [[1, 2], {"a": 3, "b": 4}])
+
+            self.assertIsNone(plan_ir.safe_load_yaml(""))
+            self.assertIsNone(plan_ir.safe_load_yaml("---\n...\n"))
+            self.assertEqual(plan_ir.safe_load_yaml("  a: 1\n  b:\n    - x\n"), {"a": 1, "b": ["x"]})
+            self.assertEqual(plan_ir.safe_load_yaml("a: 1\nb: 2\n"), {"a": 1, "b": 2})
+
+            invalid_cases = {
+                "mapping_followed_by_seq": "a: 1\n- b\n",
+                "nested_mapping_followed_by_top_seq": "a:\n  b: 1\n- c\n",
+                "seq_followed_by_mapping": "- a\n- b\nextra: 1\n",
+                "scalar_followed_by_line": "scalar\ntrailing\n",
+                "scalar_followed_by_mapping": "scalar\nkey: val\n",
+                "indented_root_then_dedent": "  a: 1\nb: 2\n",
+                "multi_doc_without_end": "a: 1\n---\nb: 2\n",
+                "multi_doc_with_end": "a: 1\n...\n---\nb: 2\n",
+                "trailing_doc_start": "a: 1\n---\n",
+                "content_after_doc_end": "a: 1\n...\nextra: 2\n",
+                "empty_doc_end_with_tail": "---\n...\nextra\n",
+                "double_doc_end": "---\n...\n...\n",
+                "nested_mapping_with_seq": "a:\n  b: 1\n  - c\n",
+                "nested_seq_with_mapping": "items:\n  - a: 1\n  bad: 2\n",
+                "bare_dash_multiline_scalar": "-\n  foo\n  bar\n",
+                "flow_mapping_tail": "{a: 1}\nb: 2\n",
+                "flow_seq_tail": "[1, 2]\n[3, 4]\n",
+                "indented_doc_end": "  a: 1\n  ...\n  b: 2\n",
+                "missing_colon": "a: 1\nno_colon\n",
+                "tab_indent": "a:\n\tb: 1\n",
+            }
+            for name, bad_yaml in invalid_cases.items():
+                with self.subTest(case=name):
+                    with self.assertRaises(ValueError, msg=f"应拒绝非法 YAML: {name}"):
+                        plan_ir.safe_load_yaml(bad_yaml)
+        finally:
+            if saved_yaml is not None:
+                sys.modules["yaml"] = saved_yaml
+            else:
+                sys.modules.pop("yaml", None)
+
     def test_leaf_graph_and_cli(self):
         plan = _valid_plan()
         plan["domains"][1]["depends_on"] = ["01-core#01.1"]

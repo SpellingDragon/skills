@@ -723,6 +723,65 @@ class TestOsmpDirect(unittest.TestCase):
             self.assertTrue((self_change / "plan.json").is_file(), "本变更缺少自举 plan.json")
             self.assertTrue((self_change / "LOGICAL_PLAN.html").is_file(), "本变更缺少自举 LOGICAL_PLAN.html")
 
+    def test_model_cli_quote_help_not_swallowed(self):
+        script = str(SCRIPTS / "osmp.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            cdir = repo / "openspec" / "changes" / "demo-help-quote"
+            cdir.mkdir(parents=True)
+
+            # --quote "--help" 与 "-h" 不得误触发帮助而返回假成功 usage
+            for val in ("--help", "-h"):
+                proc = subprocess.run(
+                    [
+                        sys.executable, script, "model", "contribute", str(cdir),
+                        "--kind", "fact", "--quote", val, "--contributor", "alice",
+                        "--repo", str(repo), "--json",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse(proc.stdout.startswith("usage:"), proc.stdout)
+                payload = json.loads(proc.stdout)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["command"], "contribute")
+                self.assertEqual(payload["result"]["raw_quote"], val)
+
+            # 缺必填参数时，--quote "--help" 必须报 rc=2 而非假成功 0
+            missing = subprocess.run(
+                [
+                    sys.executable, script, "model", "contribute", str(cdir),
+                    "--kind", "fact", "--quote", "--help", "--repo", str(repo),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+            self.assertFalse(missing.stdout.startswith("usage:"), missing.stdout)
+
+            # 其他带值选项（如 research register --topic "--help"）亦不得误吞
+            reg = subprocess.run(
+                [
+                    sys.executable, script, "model", "research", str(cdir), "register",
+                    "--topic", "--help", "--question", "check arg parsing",
+                    "--repo", str(repo), "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(reg.returncode, 0, reg.stdout + reg.stderr)
+            reg_payload = json.loads(reg.stdout)
+            self.assertTrue(reg_payload["ok"])
+            self.assertEqual(reg_payload["task"]["topic"], "--help")
+
+            # 独立 --help / -h 仍应正常输出 usage 并返回 0
+            for args in (
+                ["model", "--help"],
+                ["model", "contribute", "--help"],
+                ["model", "contribute", str(cdir), "--kind", "fact", "--quote", "--help", "--contributor", "alice", "--help"],
+            ):
+                hlp = subprocess.run([sys.executable, script, *args], capture_output=True, text=True)
+                self.assertEqual(hlp.returncode, 0, hlp.stdout + hlp.stderr)
+                self.assertIn("usage: osmp.py model", hlp.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

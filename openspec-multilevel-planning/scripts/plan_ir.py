@@ -904,10 +904,13 @@ def _parse_yaml_subset(text: str):
         if "\t" in line[:leading]:
             raise ValueError(f"YAML 缩进不允许制表符 (line {lineno})")
 
+    def _is_doc_marker(pos: int, marker: str) -> bool:
+        return _yaml_strip_inline_comment(raw_lines[pos]) == marker
+
     def _next_meaningful(pos: int) -> int:
         while pos < n:
             stripped = raw_lines[pos].strip()
-            if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+            if not stripped or stripped.startswith("#"):
                 pos += 1
                 continue
             return pos
@@ -1072,6 +1075,8 @@ def _parse_yaml_subset(text: str):
             if indent > map_indent:
                 raise ValueError(f"YAML 映射缩进不一致 (line {pos + 1})")
             stripped = line[indent:]
+            if indent == 0 and (_is_doc_marker(pos, "---") or _is_doc_marker(pos, "...")):
+                break
             if stripped == "-" or stripped.startswith("- "):
                 break
             clean = _yaml_strip_inline_comment(stripped)
@@ -1099,7 +1104,18 @@ def _parse_yaml_subset(text: str):
                     mapping[key] = None
         return mapping, pos
 
-    val, _ = _parse_block(0, 0)
+    start = _next_meaningful(0)
+    if start < n and _is_doc_marker(start, "---"):
+        start = _next_meaningful(start + 1)
+    if start >= n or _is_doc_marker(start, "..."):
+        val, pos = None, start
+    else:
+        val, pos = _parse_block(start, 0)
+    tail = _next_meaningful(pos)
+    if tail < n and _is_doc_marker(tail, "..."):
+        tail = _next_meaningful(tail + 1)
+    if tail < n:
+        raise ValueError(f"YAML 存在未消费尾部 (line {tail + 1}): {raw_lines[tail]!r}")
     return val
 
 

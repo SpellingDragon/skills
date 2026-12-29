@@ -256,6 +256,18 @@ def _cleanup_old_temp_siblings(openspec_dir: Path, publish_id: str) -> None:
                 pass
 
 
+def _verify_dir_within_root(directory: Path, root_bound: Path) -> None:
+    if not directory.is_dir():
+        return
+    ensure_within_root(directory, root_bound)
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        cur = Path(dirpath)
+        for name in dirnames + filenames:
+            entry = cur / name
+            if entry.is_symlink():
+                ensure_within_root(entry, root_bound)
+
+
 def _cleanup_publish_temps(
     root_path: Path,
     *,
@@ -264,12 +276,19 @@ def _cleanup_publish_temps(
     publish_id: str = "",
 ) -> None:
     openspec_dir = root_path / "openspec"
+    openspec_real = openspec_dir.resolve(strict=False)
     for target in (stage_dir, backup_dir):
         if target is None:
             continue
         try:
             resolved = ensure_within_root(target, openspec_dir)
         except PathEscapeError:
+            continue
+        if (
+            resolved == openspec_real
+            or resolved.parent != openspec_real
+            or not resolved.name.startswith((".model-stage-", ".model-backup-"))
+        ):
             continue
         if resolved.exists() or resolved.is_symlink():
             try:
@@ -279,13 +298,17 @@ def _cleanup_publish_temps(
     _cleanup_old_temp_siblings(openspec_dir, publish_id)
 
 
-def _copy_artifact(src: Path, dst: Path, kind: str) -> None:
+def _copy_artifact(src: Path, dst: Path, kind: str, *, root_bound: Path | None = None) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() or dst.is_symlink():
         _remove_path(dst)
     if kind == "dir":
+        if root_bound is not None:
+            _verify_dir_within_root(src, root_bound)
         shutil.copytree(src, dst)
     else:
+        if root_bound is not None:
+            ensure_within_root(src, root_bound)
         shutil.copy2(src, dst)
 
 
@@ -330,6 +353,16 @@ def _restore_from_backup(
     publish_id: str,
     journal_path: Path,
 ) -> None:
+    managed_names = {name for name, _kind, _rel, _item in _MANAGED_ARTIFACTS}
+    if not isinstance(previous_presence, dict) or not managed_names.issubset(previous_presence.keys()) or not all(
+        isinstance(previous_presence[name], bool) for name in managed_names
+    ):
+        raise PublishError(
+            "previous_presence missing or incomplete; refusing to delete live artifacts during rollback",
+            stage="ROLLED_BACK",
+            journal_path=str(journal_path),
+            details={"previous_presence": previous_presence if isinstance(previous_presence, dict) else None},
+        )
     if not backup_dir.is_dir():
         missing_expected = [name for name, existed in previous_presence.items() if existed]
         if missing_expected:
@@ -362,7 +395,7 @@ def _restore_from_backup(
             f"openspec/.model-restore-{publish_id}-{item_name}",
             root_path,
         )
-        _copy_artifact(backup_item, restore_tmp, kind)
+        _copy_artifact(backup_item, restore_tmp, kind, root_bound=root_path)
         try:
             _replace_live_artifact(
                 root_path,
@@ -417,15 +450,27 @@ def _acquire_publish_lock(
         os.close(fd)
 
 
-def _read_ledger(root_path: Path) -> list[dict[str, Any]]:
+def _read_ledger(root_path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     ledger_path = ensure_within_root(PUBLISH_LEDGER_REL, root_path)
     if not ledger_path.is_file():
         return []
     data, err = _read_json_safe(ledger_path)
     if err is not None or not isinstance(data, dict):
+        if strict:
+            raise PublishConflictError(
+                f"corrupt publish ledger cannot be read safely: {err or 'not a JSON object'}",
+                stage="LOCKED",
+                details={"ledger_path": str(ledger_path)},
+            )
         return []
     entries = data.get("entries")
     if not isinstance(entries, list):
+        if strict:
+            raise PublishConflictError(
+                "corrupt publish ledger: entries must be a list",
+                stage="LOCKED",
+                details={"ledger_path": str(ledger_path)},
+            )
         return []
     return [e for e in entries if isinstance(e, dict) and e.get("idempotency_key")]
 
@@ -547,6 +592,31 @@ def _collect_change_specs(change_specs_dir: Path | str, journal_path: Path) -> d
             )
         collected[cap] = resolved.read_text(encoding="utf-8")
     return collected
+
+
+def _compute_request_digest(
+    *,
+    change: str,
+    expected_base_revision: str,
+    target_model: dict[str, Any] | None,
+    delta: dict[str, Any] | None,
+    specs_merged_updates: dict[str, str],
+    topology_snapshot: dict[str, Any] | None,
+    entry_seeds: dict[str, Any] | list[Any] | None,
+) -> str:
+    payload = {
+        "change": change,
+        "expected_base_revision": expected_base_revision,
+        "target_model": _strip_for_idempotency_hash(target_model) if target_model is not None else None,
+        "delta": _strip_for_idempotency_hash(delta) if delta is not None else None,
+        "specs_updates": {
+            k: _sha256_bytes(v.encode("utf-8"))
+            for k, v in sorted(specs_merged_updates.items())
+        },
+        "topology_snapshot": _strip_for_idempotency_hash(topology_snapshot) if topology_snapshot is not None else None,
+        "entry_seeds": entry_seeds,
+    }
+    return _sha256_bytes(_canonical_json(payload).encode("utf-8"))
 
 
 def _compute_default_idempotency_key(
@@ -675,7 +745,7 @@ def _stage_all_artifacts(
     live_specs = root_path / SPECS_DIR_REL
     stage_specs = stage_dir / SPECS_DIR_REL
     if live_specs.is_dir():
-        ensure_within_root(SPECS_DIR_REL, root_path)
+        _verify_dir_within_root(live_specs, root_path)
         shutil.copytree(live_specs, stage_specs)
     for cap_name, content in sorted(specs_updates.items()):
         target_spec = ensure_within_root(f"{SPECS_DIR_REL}/{cap_name}/spec.md", stage_dir)
@@ -816,6 +886,23 @@ def recover_publish(root: Path | str, *, lock_timeout_sec: float = 5.0) -> dict[
         backup_dir = _resolve_internal_path(root_path, journal.get("backup_dir"))
 
         if state == "COMMITTED":
+            commit_key = str(journal.get("idempotency_key") or "")
+            commit_target_rev = str(journal.get("target_revision") or "")
+            if commit_key and commit_target_rev:
+                existing_entries = _read_ledger(root_path, strict=False)
+                if _find_ledger_entry(existing_entries, commit_key) is None:
+                    entry_rec: dict[str, Any] = {
+                        "idempotency_key": commit_key,
+                        "publish_id": publish_id,
+                        "change": str(journal.get("change") or ""),
+                        "previous_revision": str(journal.get("expected_base_revision") or ""),
+                        "target_revision": commit_target_rev,
+                        "committed_at": str(journal.get("committed_at") or _utc_now()),
+                        "artifacts_updated": list(journal.get("artifacts_updated") or []),
+                    }
+                    if journal.get("request_digest"):
+                        entry_rec["request_digest"] = str(journal["request_digest"])
+                    _record_ledger_entry(root_path, entry_rec)
             _cleanup_publish_temps(root_path, stage_dir=stage_dir, backup_dir=backup_dir, publish_id=publish_id)
             current = load_model(root_path, allow_empty=True, validate=False)
             return {
@@ -836,15 +923,14 @@ def recover_publish(root: Path | str, *, lock_timeout_sec: float = 5.0) -> dict[
             }
 
         expected_base_rev = str(journal.get("expected_base_revision") or "")
-        previous_presence = journal.get("previous_presence")
-        if not isinstance(previous_presence, dict):
-            previous_presence = {}
+        raw_presence = journal.get("previous_presence")
+        previous_presence = raw_presence if isinstance(raw_presence, dict) else {}
 
         if backup_dir is not None and backup_dir.exists():
             _restore_from_backup(
                 root_path,
                 backup_dir,
-                {k: bool(v) for k, v in previous_presence.items()},
+                raw_presence,  # type: ignore[arg-type]
                 publish_id=publish_id or "recover",
                 journal_path=journal_path,
             )
@@ -870,7 +956,6 @@ def recover_publish(root: Path | str, *, lock_timeout_sec: float = 5.0) -> dict[
                 },
             )
 
-        _cleanup_publish_temps(root_path, stage_dir=stage_dir, backup_dir=backup_dir, publish_id=publish_id)
         _write_journal(
             journal_path,
             journal,
@@ -878,6 +963,7 @@ def recover_publish(root: Path | str, *, lock_timeout_sec: float = 5.0) -> dict[
             note=f"recovered from {state}",
             extra={"recovered_at": _utc_now(), "restored_revision": restored_rev},
         )
+        _cleanup_publish_temps(root_path, stage_dir=stage_dir, backup_dir=backup_dir, publish_id=publish_id)
         return {
             "status": "rolled_back",
             "recovered": True,
@@ -988,6 +1074,15 @@ def publish_model(
 
         # 幂等键计算与台账核查（早于基线冲突判定，允许已提交同键幂等重放）
         key_base_ref = effective_expected or actual_base_revision
+        request_digest = _compute_request_digest(
+            change=change,
+            expected_base_revision=effective_expected,
+            target_model=clean_input_model,
+            delta=delta,
+            specs_merged_updates=merged_spec_updates,
+            topology_snapshot=topology_snapshot,
+            entry_seeds=entry_seeds,
+        )
         effective_key = (
             str(idempotency_key).strip()
             if idempotency_key is not None and str(idempotency_key).strip()
@@ -1001,9 +1096,21 @@ def publish_model(
                 entry_seeds=entry_seeds,
             )
         )
-        ledger_entries = _read_ledger(root_path)
+        ledger_entries = _read_ledger(root_path, strict=True)
         hit = _find_ledger_entry(ledger_entries, effective_key)
         if hit is not None:
+            recorded_digest = str(hit.get("request_digest") or "")
+            if recorded_digest and recorded_digest != request_digest:
+                raise PublishConflictError(
+                    f"idempotency_key {effective_key!r} already committed with a different request payload",
+                    stage="LOCKED",
+                    journal_path=str(journal_path),
+                    details={
+                        "idempotency_key": effective_key,
+                        "recorded_request_digest": recorded_digest,
+                        "request_digest": request_digest,
+                    },
+                )
             return _already_published_receipt(hit, actual_base_revision)
 
         # 同锁检查基线修订
@@ -1055,6 +1162,7 @@ def publish_model(
             "publish_id": publish_id,
             "change": change,
             "idempotency_key": effective_key,
+            "request_digest": request_digest,
             "expected_base_revision": actual_base_revision,
             "target_revision": "",
             "stage_dir": stage_dir.relative_to(root_path).as_posix(),
@@ -1206,7 +1314,7 @@ def publish_model(
                 previous_presence[name] = existed
                 if existed:
                     resolved_live = ensure_within_root(live, root_path)
-                    _copy_artifact(resolved_live, backup_dir / item_name, kind)
+                    _copy_artifact(resolved_live, backup_dir / item_name, kind, root_bound=root_path)
             _write_journal(
                 journal_path,
                 journal,
@@ -1274,8 +1382,8 @@ def publish_model(
                     publish_id=publish_id,
                     journal_path=journal_path,
                 )
-                _cleanup_publish_temps(root_path, stage_dir=stage_dir, backup_dir=backup_dir, publish_id=publish_id)
                 _write_journal(journal_path, journal, "ROLLED_BACK", error=str(exc), note="auto rolled back after swap error")
+                _cleanup_publish_temps(root_path, stage_dir=stage_dir, backup_dir=backup_dir, publish_id=publish_id)
             except Exception as rb_exc:
                 _write_journal(journal_path, journal, "SWAPPING", error=f"{exc}; rollback_failed={rb_exc}")
                 raise PublishError(
@@ -1323,8 +1431,9 @@ def publish_model(
                     details={"errors": proj_rb.get("errors") or []},
                 )
             seeds_live = root_path / ENTRY_SEEDS_REL
-            if seeds_live.exists():
-                seeds_obj, seeds_err = _read_json_safe(seeds_live)
+            if seeds_live.exists() or seeds_live.is_symlink():
+                seeds_resolved = ensure_within_root(seeds_live, root_path)
+                seeds_obj, seeds_err = _read_json_safe(seeds_resolved)
                 if seeds_err is not None or not isinstance(seeds_obj, (dict, list)):
                     raise PublishReadbackError(
                         f"readback entry-seeds invalid: {seeds_err or type(seeds_obj).__name__}",
@@ -1341,8 +1450,8 @@ def publish_model(
                     publish_id=publish_id,
                     journal_path=journal_path,
                 )
-                _cleanup_publish_temps(root_path, stage_dir=stage_dir, backup_dir=backup_dir, publish_id=publish_id)
                 _write_journal(journal_path, journal, "ROLLED_BACK", error=str(exc), note="auto rolled back after readback failure")
+                _cleanup_publish_temps(root_path, stage_dir=stage_dir, backup_dir=backup_dir, publish_id=publish_id)
             except Exception as rb_exc:
                 _write_journal(journal_path, journal, "SWAPPING", error=f"{exc}; rollback_failed={rb_exc}")
                 raise PublishError(
@@ -1358,12 +1467,20 @@ def publish_model(
                 journal_path=str(journal_path),
             ) from exc
 
-        # 阶段 7: COMMITTED（更新定长幂等台账、标记提交并清理暂存/备份）
+        # 阶段 7: COMMITTED（先落盘 COMMITTED 提交点，再更新幂等台账并清理暂存/备份）
         committed_at = _utc_now()
+        _write_journal(
+            journal_path,
+            journal,
+            "COMMITTED",
+            note="publish committed",
+            extra={"committed_at": committed_at, "artifacts_updated": list(updated_names)},
+        )
         _record_ledger_entry(
             root_path,
             {
                 "idempotency_key": effective_key,
+                "request_digest": request_digest,
                 "publish_id": publish_id,
                 "change": change,
                 "previous_revision": actual_base_revision,
@@ -1371,13 +1488,6 @@ def publish_model(
                 "committed_at": committed_at,
                 "artifacts_updated": list(updated_names),
             },
-        )
-        _write_journal(
-            journal_path,
-            journal,
-            "COMMITTED",
-            note="publish committed",
-            extra={"committed_at": committed_at, "artifacts_updated": list(updated_names)},
         )
         _cleanup_publish_temps(root_path, stage_dir=stage_dir, backup_dir=backup_dir, publish_id=publish_id)
 

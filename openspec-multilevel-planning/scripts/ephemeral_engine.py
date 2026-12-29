@@ -50,6 +50,7 @@ DEFAULT_MAX_MUTANTS_PER_BRANCH = 2
 DEFAULT_SYNTH_DENSITY_CAP_THRESHOLD = 64
 SYNTH_CHECKPOINT_SCHEMA_VERSION = 2
 SYNTH_VERDICT_TAXONOMY_VERSION = 2
+SYNTH_VERIFY_SCHEDULER_VERSION = 1
 _MTIME_LOCK = threading.Lock()
 _LAST_MUTANT_MTIME_NS = 0
 _VALID_MUTANT_VERDICTS = frozenset({
@@ -3974,28 +3975,467 @@ def _check_mutated_bytes_syntax(raw_bytes: bytes, rel_file: str) -> tuple[bool, 
     return True, ""
 
 
+_PURE_LOG_CALL_RE = re.compile(
+    r"^\s*(?:"
+    r"fmt\.(?:Print|Println|Printf|Fprint|Fprintln|Fprintf)"
+    r"|log\.(?:Print|Println|Printf)"
+    r"|(?:slog|zap|logrus|klog|logger|log)\.(?:Debug|Info|Warn|Warning|Trace|Debugf|Infof|Warnf|Warningf|Tracef|DebugContext|InfoContext|WarnContext|Debugw|Infow|Warnw)"
+    r"|logging\.(?:debug|info|warning|warn|trace)"
+    r"|logger\.(?:debug|info|warning|warn)"
+    r"|warnings\.warn"
+    r"|print"
+    r"|t\.Logf?"
+    r"|console\.(?:log|debug|info|warn)"
+    r"|println!|eprintln!|(?:tracing|log)::(?:trace|debug|info|warn)!?"
+    r")\s*\("
+)
+_HELP_ATTR_LINE_RE = re.compile(
+    r"^(?:#\[\s*(?:arg|command|clap)\s*\(.*\b(?:help|about|long_about|long_help|value_name)\s*=|"
+    r"(?:help|about|long_about|long_help|value_name)\s*[:=])"
+)
 _LOW_SIGNAL_HELP_LOG_RE = re.compile(
     r"(?:\b(?:help|about|long_about|long_help|arg_enum|value_name)\s*=|"
-    r"\b(?:println!|eprintln!|tracing::(?:trace|debug|info|warn)|log::(?:trace|debug|info|warn)|console\.(?:log|debug|info))\b)"
+    r"\b(?:println!|eprintln!|tracing::(?:trace|debug|info|warn)|log::(?:trace|debug|info|warn)|console\.(?:log|debug|info|warn))\b)"
 )
-_HIGH_SIGNAL_OP_RE = re.compile(
-    r"(?:\b(?:return|raise|throw|break|continue|if|elif|else|match|switch|True|False|true|false|None|null|nil|Ok|Err|Some)\b"
-    r"|==|!=|<=|>=|&&|\|\||\b(?:and|or|not|in|is)\b)"
+_ERR_MSG_CALL_RE = re.compile(
+    r"(?:\berrors\.New\s*\(|\bfmt\.Errorf\s*\(|\b(?:anyhow|bail|ensure)!\s*\("
+    r"|\b(?:Err|ValueError|RuntimeError|TypeError|KeyError|Error)\s*\()"
 )
+_FATAL_OR_ERR_LOG_RE = re.compile(
+    r"\b(?:Fatal|Fatalln|Fatalf|Panic|Panicln|Panicf|Error|Errorf|Critical|Exception)\b"
+    r"|\b(?:tracing|log)::error\b|\bconsole\.error\b|\blogging\.(?:error|critical|exception)\b|\blogger\.(?:error|critical|exception)\b"
+)
+_CONTROL_FLOW_KW_RE = re.compile(
+    r"\b(?:return|raise|throw|panic|break|continue|if|elif|else|match|switch|case|for|while|defer|go|await|yield)\b"
+)
+_RETURN_ERR_KW_RE = re.compile(r"\b(?:return|raise|throw|panic)\b")
+_BOOL_LOGIC_TOKEN_RE = re.compile(
+    r"^(?:&&|\|\||!|and|or|not|in|is|True|False|true|false|None|null|nil|Ok|Err|Some)$"
+)
+_CMP_OP_TOKENS = frozenset({"==", "!=", "<=", ">=", "<", ">"})
+_ARITH_OP_TOKENS = frozenset({"+", "-", "*", "/", "%", "+=", "-=", "*=", "/=", "%=", "++", "--", "&", "|", "^", "<<", ">>"})
+_CONST_OR_SENTINEL_LINE_RE = re.compile(
+    r"^\s*(?:const\b|var\s+Err[A-Z]\w*\s*=|Err[A-Z]\w*\s*[:=]|[A-Z][A-Z0-9_]{2,}\s*[:=])"
+)
+_C_STYLE_EXTS_FOR_SIGNAL = frozenset({
+    ".go", ".rs", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx",
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".java", ".kt", ".kts", ".swift", ".cs", ".scala", ".php", ".dart", ".zig",
+})
+_STR_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`')
+_FORMAT_VERB_RE = re.compile(r"%[-+#0 ]*\d*(?:\.\d+)?[a-zA-Z%]|\{[A-Za-z0-9_.:!-]*\}")
+_SIGNAL_TOKEN_RE = re.compile(
+    r"==|!=|<=|>=|&&|\|\||\+=|-=|\*=|/=|%=|\+\+|--|<<|>>|:=|->|=>|"
+    r"[A-Za-z_]\w*|\d+(?:\.\d+)?|[<>+\-*/%&|^!=]"
+)
+_EQUIV_RISK_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3}
 
 
-def _mutant_signal_priority(patch_text: str) -> int:
-    changed = [
-        ln[1:].strip()
-        for ln in patch_text.splitlines()
-        if (ln.startswith("+") or ln.startswith("-")) and not ln.startswith(("+++", "---"))
-    ]
-    joined = "\n".join(changed)
-    if _LOW_SIGNAL_HELP_LOG_RE.search(joined):
-        return 2
-    if _HIGH_SIGNAL_OP_RE.search(joined):
-        return 0
-    return 1
+def _strip_comments_and_mask_strings(line: str, is_c_style: bool) -> tuple[str, str, list[str]]:
+    """剥离单行注释并返回 (去注释文本, 字符串替换为<STR>的骨架文本, 原始字符串字面量列表)。"""
+    cleaned = (_strip_c_style_comments(line) if is_c_style else _strip_hash_comments(line)).strip()
+    if not cleaned:
+        return "", "", []
+    lits: list[str] = []
+
+    def _repl(match: re.Match[str]) -> str:
+        lits.append(match.group(0))
+        return '"<STR>"'
+
+    masked = _STR_LITERAL_RE.sub(_repl, cleaned)
+    return cleaned, masked, lits
+
+
+def _extract_format_verbs(lits: list[str]) -> list[str]:
+    verbs: list[str] = []
+    for lit in lits:
+        inner = lit[1:-1] if len(lit) >= 2 else lit
+        verbs.extend(_FORMAT_VERB_RE.findall(inner))
+    return verbs
+
+
+def _extract_delta_tokens(rem_masked: str, add_masked: str) -> list[str]:
+    rt = _SIGNAL_TOKEN_RE.findall(rem_masked)
+    at = _SIGNAL_TOKEN_RE.findall(add_masked)
+    sm = difflib.SequenceMatcher(None, rt, at)
+    delta: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "equal":
+            delta.extend(rt[i1:i2])
+            delta.extend(at[j1:j2])
+    return delta
+
+
+_NON_OPERAND_KEYWORDS = frozenset({
+    "return", "yield", "case", "in", "is", "and", "or", "not", "throw", "raise", "else", "await", "if", "elif", "for", "while", "var", "const", "let",
+})
+
+
+def _strip_identity_operand(text: str, op_pat: str) -> str:
+    """移除操作数后合法的恒等元后缀（如 x + 0 / (a) * 1），避免将 return -0 误判为恒等元消除。"""
+    def _repl(m: re.Match[str]) -> str:
+        lhs = m.group(1)
+        if lhs in _NON_OPERAND_KEYWORDS:
+            return m.group(0)
+        return lhs
+
+    return re.sub(op_pat, _repl, text)
+
+
+def _detect_pair_equivalence_risk(rem_masked: str, add_masked: str) -> tuple[str, str, str] | None:
+    """识别单对代码差异行中基于语言语义/代数恒等的疑似等价变换，返回 (category, risk, reason)。"""
+    rn = re.sub(r"\s+", " ", rem_masked).strip()
+    an = re.sub(r"\s+", " ", add_masked).strip()
+    if not rn or not an or rn == an:
+        return None
+
+    # 1. 代数恒等元变换：+0 <-> -0, +=0 <-> -=0, *1 <-> /1, *=1 <-> /=1, expr + 0 <-> expr, expr * 1 <-> expr
+    for grp_pat, cat_msg in (
+        (r"(?<![A-Za-z0-9_])([A-Za-z_]\w*|\d+|\)|\])\s*[+-]\s*0(?![.\w])", "疑似代数恒等变换（+0 与 -0 互换），整数域通常等价（需确认无浮点 -0.0 差异）"),
+        (r"(?<![A-Za-z0-9_])([A-Za-z_]\w*|\d+|\)|\])\s*[+-]=\s*0(?![.\w])", "疑似代数恒等变换（+=0 与 -=0 互换），整数域通常等价（需确认无浮点 -0.0 差异）"),
+        (r"(?<![A-Za-z0-9_])([A-Za-z_]\w*|\d+|\)|\])\s*[*/]\s*1(?![.\w])", "疑似代数恒等变换（*1 与 /1 互换），需确认无整除/类型重载差异"),
+        (r"(?<![A-Za-z0-9_])([A-Za-z_]\w*|\d+|\)|\])\s*[*/]=\s*1(?![.\w])", "疑似代数恒等变换（*=1 与 /=1 互换），需确认无整除/类型重载差异"),
+    ):
+        mr_g = re.search(grp_pat, rn)
+        ma_g = re.search(grp_pat, an)
+        if mr_g and ma_g and mr_g.group(1) not in _NON_OPERAND_KEYWORDS and ma_g.group(1) not in _NON_OPERAND_KEYWORDS:
+            if re.sub(grp_pat, r"\1<ID_OP>", rn) == re.sub(grp_pat, r"\1<ID_OP>", an):
+                return ("arithmetic_identity", "high", cat_msg)
+    for op_pat in (
+        r"(?<![A-Za-z0-9_])([A-Za-z_]\w*|\d+|\)|\])\s*[+-]\s*0(?![.\w])",
+        r"(?<![A-Za-z0-9_])([A-Za-z_]\w*|\d+|\)|\])\s*[*/]\s*1(?![.\w])",
+    ):
+        if _strip_identity_operand(rn, op_pat) == an or _strip_identity_operand(an, op_pat) == rn:
+            return ("arithmetic_identity", "high", "疑似代数恒等元增删（±0 或 ×1/÷1），需确认无类型转换或浮点 -0.0 语义差异")
+
+    # 2. 相等比较交换律：a == b <-> b == a, a != b <-> b != a
+    comm_re = re.compile(r"([A-Za-z_][\w.]*|\d+)\s*(==|!=)\s*([A-Za-z_][\w.]*|\d+)")
+    mr = comm_re.search(rn)
+    ma = comm_re.search(an)
+    if mr and ma and mr.group(2) == ma.group(2):
+        if mr.group(1) == ma.group(3) and mr.group(3) == ma.group(1) and mr.group(1) != mr.group(3):
+            if rn[:mr.start()] == an[:ma.start()] and rn[mr.end():] == an[ma.end():]:
+                return ("comparison_commute", "high", "相等/不等比较操作数左右交换，通常语义等价（除非存在求值副作用或运算符重载）")
+
+    # 3. 显式布尔字面量恒等：expr == true <-> expr, expr == false <-> !expr
+    bool_eq_true = re.compile(r"\b([A-Za-z_][\w.]*)\s*(?:==\s*(?:true|True)|!=\s*(?:false|False))\b")
+    bool_eq_false = re.compile(r"\b([A-Za-z_][\w.]*)\s*(?:==\s*(?:false|False)|!=\s*(?:true|True))\b")
+    if bool_eq_true.sub(r"\1", rn) == bool_eq_true.sub(r"\1", an) and (bool_eq_true.search(rn) or bool_eq_true.search(an)):
+        return ("boolean_identity", "high", "布尔字面量冗余比较等价变换（expr == true / != false 与 expr）")
+    if bool_eq_false.sub(r"!\1", rn) == bool_eq_false.sub(r"!\1", an) and (bool_eq_false.search(rn) or bool_eq_false.search(an)):
+        return ("boolean_identity", "high", "布尔字面量冗余比较等价变换（expr == false / != true 与 !expr）")
+    idemp_re = re.compile(r"\b([A-Za-z_][\w.]*)\s*(&&|\|\||\band\b|\bor\b)\s*\1\b")
+    if idemp_re.sub(r"\1", rn) == an or idemp_re.sub(r"\1", an) == rn:
+        return ("boolean_identity", "high", "疑似逻辑幂等冗余变换（a && a 或 a || a 与 a）")
+
+    # 4. 非负容器长度零值比较：len(x) == 0 <-> len(x) <= 0 等
+    len_cmp_re = re.compile(
+        r"((?:len\s*\([^()]*\)|[A-Za-z_][\w.]*\.(?:len\(\)|length|size\(\))))\s*(==|!=|<=|>=|<|>)\s*(-?\d+)(?![.\w])"
+    )
+    lr = len_cmp_re.search(rn)
+    la = len_cmp_re.search(an)
+    if lr and la and lr.group(1) == la.group(1):
+        if rn[:lr.start()] == an[:la.start()] and rn[lr.end():] == an[la.end():]:
+            pair = frozenset({(lr.group(2), int(lr.group(3))), (la.group(2), int(la.group(3)))})
+            if pair in (
+                frozenset({("==", 0), ("<=", 0)}),
+                frozenset({("!=", 0), (">", 0)}),
+                frozenset({(">", 0), (">=", 1)}),
+                frozenset({("<", 1), ("==", 0)}),
+                frozenset({(">=", 0), (">", -1)}),
+            ):
+                return ("condition_boundary", "medium", "长度返回值通常非负，该零值边界变换疑似等价（除非自定义类型可返回负数）")
+
+    # 5. 整数域单步边界平移：> N <-> >= N+1, < N <-> <= N-1
+    int_cmp_re = re.compile(r"(==|!=|<=|>=|<|>)\s*(-?\d+)(?![.\w])")
+    mr_list = list(int_cmp_re.finditer(rn))
+    ma_list = list(int_cmp_re.finditer(an))
+    if len(mr_list) == len(ma_list) == 1:
+        ir, ia = mr_list[0], ma_list[0]
+        if rn[:ir.start()] == an[:ia.start()] and rn[ir.end():] == an[ia.end():]:
+            op_r, val_r = ir.group(1), int(ir.group(2))
+            op_a, val_a = ia.group(1), int(ia.group(2))
+            shifted = (
+                (op_r == ">" and op_a == ">=" and val_a == val_r + 1)
+                or (op_r == ">=" and op_a == ">" and val_r == val_a + 1)
+                or (op_r == "<" and op_a == "<=" and val_a == val_r - 1)
+                or (op_r == "<=" and op_a == "<" and val_r == val_a - 1)
+            )
+            if shifted:
+                return ("condition_boundary", "medium", f"整数域边界平移疑似等价（{op_r} {val_r} ↔ {op_a} {val_a}）；若允许浮点/小数输入则不等价")
+    return None
+
+
+def _assess_mutant_signal_and_equivalence(patch_text: str, rel_file: str = "") -> dict:
+    """分析变异补丁的行为信号优先级、变异类别与等价风险（仅做排序与提示，绝不豁免任何变异体）。"""
+    ext = Path(rel_file).suffix.lower() if rel_file else ""
+    is_c_style = (ext in _C_STYLE_EXTS_FOR_SIGNAL) if ext else ("::" in patch_text or "fmt." in patch_text or "log." in patch_text or "console." in patch_text or "=>" in patch_text or "&&" in patch_text or "||" in patch_text or "#[arg(" in patch_text)
+    rem_raw: list[str] = []
+    add_raw: list[str] = []
+    for ln in patch_text.splitlines():
+        if ln.startswith("---") or ln.startswith("+++"):
+            continue
+        if ln.startswith("-"):
+            rem_raw.append(ln[1:])
+        elif ln.startswith("+"):
+            add_raw.append(ln[1:])
+
+    rem_info = [_strip_comments_and_mask_strings(x, is_c_style) for x in rem_raw]
+    add_info = [_strip_comments_and_mask_strings(x, is_c_style) for x in add_raw]
+    rem_info = [it for it in rem_info if it[0]]
+    add_info = [it for it in add_info if it[0]]
+
+    rem_clean = [it[0] for it in rem_info]
+    add_clean = [it[0] for it in add_info]
+    rem_masked = [it[1] for it in rem_info]
+    add_masked = [it[1] for it in add_info]
+    rem_lits = [lit for it in rem_info for lit in it[2]]
+    add_lits = [lit for it in add_info for lit in it[2]]
+    joined_masked = "\n".join(rem_masked + add_masked)
+
+    # 纯调试日志或 CLI 帮助文案判定（绝不吞掉同行的控制流或错误路径变化）
+    all_lines_clean = rem_clean + add_clean
+    all_log_or_help = bool(all_lines_clean) and all(
+        (_PURE_LOG_CALL_RE.search(ln) or _HELP_ATTR_LINE_RE.search(ln))
+        and not _FATAL_OR_ERR_LOG_RE.search(ln)
+        for ln in all_lines_clean
+    )
+    if all_log_or_help:
+        norm_rem = [re.sub(r"\s+", " ", s).strip() for s in rem_masked]
+        norm_add = [re.sub(r"\s+", " ", s).strip() for s in add_masked]
+        if norm_rem == norm_add and _extract_format_verbs(rem_lits) == _extract_format_verbs(add_lits):
+            return {
+                "signal_priority": 2,
+                "signal_tier": "low",
+                "mutant_category": "debug_log_or_help",
+                "equivalence_risk": "high",
+                "equivalence_reasons": ["仅调试日志或 CLI 帮助文案字符串改动，结构与格式化占位符未变"],
+            }
+        delta_toks = _extract_delta_tokens("\n".join(rem_masked), "\n".join(add_masked))
+        if not any(t in _CMP_OP_TOKENS or _BOOL_LOGIC_TOKEN_RE.match(t) or _CONTROL_FLOW_KW_RE.match(t) for t in delta_toks):
+            return {
+                "signal_priority": 2,
+                "signal_tier": "low",
+                "mutant_category": "debug_log_or_help",
+                "equivalence_risk": "low",
+                "equivalence_reasons": ["仅调试日志输出级别或参数变化，未改变业务控制流与返回路径"],
+            }
+
+    # 仅错误构造文案变化（格式占位符须完全一致，防 %w -> %v 误判；绝不豁免哨兵/错误）
+    if (
+        len(rem_info) == len(add_info) >= 1
+        and all(_ERR_MSG_CALL_RE.search(rc) and _ERR_MSG_CALL_RE.search(ac) for rc, ac in zip(rem_clean, add_clean))
+    ):
+        norm_rem = [re.sub(r"\s+", " ", s).strip() for s in rem_masked]
+        norm_add = [re.sub(r"\s+", " ", s).strip() for s in add_masked]
+        if norm_rem == norm_add and rem_lits != add_lits:
+            if _extract_format_verbs(rem_lits) == _extract_format_verbs(add_lits):
+                return {
+                    "signal_priority": 1,
+                    "signal_tier": "medium",
+                    "mutant_category": "error_message",
+                    "equivalence_risk": "medium",
+                    "equivalence_reasons": ["仅错误构造文案变化且占位符未变；若调用方仅用类型或 errors.Is 判定身份，则可能等价"],
+                }
+            return {
+                "signal_priority": 0,
+                "signal_tier": "high",
+                "mutant_category": "return_or_error_path",
+                "equivalence_risk": "none",
+                "equivalence_reasons": [],
+            }
+
+    # 单行对单行的语义等价模式检测（代数恒等、交换律、布尔恒等、整数平移、长度零值比较）
+    if len(rem_masked) == len(add_masked) >= 1:
+        eq_hits: list[tuple[str, str, str]] = []
+        all_eq = True
+        for rm, am in zip(rem_masked, add_masked):
+            if re.sub(r"\s+", " ", rm).strip() == re.sub(r"\s+", " ", am).strip():
+                continue
+            hit = _detect_pair_equivalence_risk(rm, am)
+            if hit is None:
+                all_eq = False
+                break
+            eq_hits.append(hit)
+        if all_eq and eq_hits:
+            worst = max(eq_hits, key=lambda h: _EQUIV_RISK_RANK[h[1]])
+            prio = 2 if worst[1] == "high" else 1
+            tier = "low" if prio == 2 else "medium"
+            return {
+                "signal_priority": prio,
+                "signal_tier": tier,
+                "mutant_category": worst[0],
+                "equivalence_risk": worst[1],
+                "equivalence_reasons": sorted({h[2] for h in eq_hits}),
+            }
+
+    # 常量/哨兵值修改：保留在 medium(1)、equivalence_risk=none，绝不豁免或降级为 low
+    is_const_or_sentinel = bool(rem_clean or add_clean) and all(
+        _CONST_OR_SENTINEL_LINE_RE.search(ln) for ln in (rem_clean + add_clean)
+    )
+    if is_const_or_sentinel:
+        return {
+            "signal_priority": 1,
+            "signal_tier": "medium",
+            "mutant_category": "constant_or_sentinel",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+
+    # 依据真实差异 token 判定高信号行为变异（控制流/边界/逻辑/算术/返回错误路径）
+    delta_toks = _extract_delta_tokens("\n".join(rem_masked), "\n".join(add_masked))
+    if any(t in _CMP_OP_TOKENS for t in delta_toks):
+        return {
+            "signal_priority": 0,
+            "signal_tier": "high",
+            "mutant_category": "condition_boundary",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+    if any(_RETURN_ERR_KW_RE.match(t) for t in delta_toks):
+        return {
+            "signal_priority": 0,
+            "signal_tier": "high",
+            "mutant_category": "return_or_error_path",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+    if any(_BOOL_LOGIC_TOKEN_RE.match(t) for t in delta_toks):
+        return {
+            "signal_priority": 0,
+            "signal_tier": "high",
+            "mutant_category": "boolean_logic",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+    if any(_CONTROL_FLOW_KW_RE.match(t) for t in delta_toks):
+        return {
+            "signal_priority": 0,
+            "signal_tier": "high",
+            "mutant_category": "control_flow",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+    if any(t in _ARITH_OP_TOKENS for t in delta_toks):
+        return {
+            "signal_priority": 0,
+            "signal_tier": "high",
+            "mutant_category": "arithmetic_operator",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+    if _RETURN_ERR_KW_RE.search(joined_masked) and rem_lits == add_lits and delta_toks:
+        return {
+            "signal_priority": 0,
+            "signal_tier": "high",
+            "mutant_category": "return_or_error_path",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+    if len(rem_clean) != len(add_clean) and not all_log_or_help:
+        return {
+            "signal_priority": 0,
+            "signal_tier": "high",
+            "mutant_category": "control_flow",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+    if _LOW_SIGNAL_HELP_LOG_RE.search(joined_masked) and not _CONTROL_FLOW_KW_RE.search(joined_masked):
+        return {
+            "signal_priority": 2,
+            "signal_tier": "low",
+            "mutant_category": "debug_log_or_help",
+            "equivalence_risk": "low",
+            "equivalence_reasons": ["仅日志或帮助属性相关改动"],
+        }
+    if rem_lits != add_lits:
+        return {
+            "signal_priority": 1,
+            "signal_tier": "medium",
+            "mutant_category": "literal_value",
+            "equivalence_risk": "none",
+            "equivalence_reasons": [],
+        }
+    return {
+        "signal_priority": 1,
+        "signal_tier": "medium",
+        "mutant_category": "call_or_behavior",
+        "equivalence_risk": "none",
+        "equivalence_reasons": [],
+    }
+
+
+def _mutant_signal_priority(patch_text: str, rel_file: str = "") -> int:
+    return int(_assess_mutant_signal_and_equivalence(patch_text, rel_file=rel_file)["signal_priority"])
+
+
+def _build_surviving_mutant_advice(
+    mut: dict,
+    *,
+    is_orphan: bool = False,
+    fallback_cmd_desc: str = "",
+) -> dict:
+    """为存活变异体生成信号等级、等价风险说明与可执行补测建议。"""
+    mfile = str(mut.get("file") or "")
+    mline = int(mut.get("line") or 1)
+    info = dict(_assess_mutant_signal_and_equivalence(str(mut.get("patch_text") or ""), rel_file=mfile))
+    reasons = list(info["equivalence_reasons"])
+    cat = info["mutant_category"]
+    eq_risk = info["equivalence_risk"]
+    loc = f"{mfile}:{mline}"
+
+    if is_orphan:
+        if _EQUIV_RISK_RANK[eq_risk] < _EQUIV_RISK_RANK["medium"]:
+            eq_risk = "medium"
+        orphan_reason = "变异位于静态不可达孤岛符号内，现有入口测试无法触发"
+        if orphan_reason not in reasons:
+            reasons.insert(0, orphan_reason)
+        suggestion = f"在 {loc} 所在孤岛符号处确认是否应接入主调用链并补充入口测试；若为遗留死代码则应清理"
+        waive_reason = "不可达孤岛符号内的变异体幸存，已附等价/可达性说明并归入工程覆盖附录账本"
+    elif cat == "debug_log_or_help":
+        suggestion = f"低价值日志/帮助文案变异（{loc}）：若该文本属对外 CLI/日志契约，请补输出断言；否则优先补齐高价值控制流与边界变异测试"
+        waive_reason = "低价值日志或帮助文案变异幸存，建议优先关注高价值行为变异并已归入工程覆盖附录账本"
+    elif cat in ("arithmetic_identity", "boolean_identity", "comparison_commute"):
+        suggestion = f"强疑似等价变换（{loc}）：{reasons[0] if reasons else '核实类型重载/副作用差异'}；核实无语义差异后可记录，若存在边界差异请补断言"
+        waive_reason = f"强疑似等价变换幸存（{reasons[0] if reasons else cat}），已归入工程覆盖附录账本"
+    elif cat == "error_message":
+        suggestion = f"仅错误消息文案变化（{loc}）：若文案属对外契约，请补错误文本断言（如 err.Error()）；若仅用 errors.Is/类型匹配哨兵身份，请核实后记录（不豁免哨兵）"
+        waive_reason = "错误消息文案变异幸存（占位符未变，可能等价于仅判错误身份的调用），已归入工程覆盖附录账本"
+    elif cat == "condition_boundary" and eq_risk == "medium":
+        suggestion = f"边界条件疑似等价平移（{loc}）：{reasons[0] if reasons else '核实数值域'}；若输入允许浮点/小数或负长度，请补临界值之间的输入断言差异"
+        waive_reason = f"边界条件疑似等价平移幸存（{reasons[0] if reasons else cat}），已归入工程覆盖附录账本"
+    elif cat == "condition_boundary":
+        suggestion = f"在 {loc} 附近补充边界值测试：分别构造使条件取临界值与邻近值的输入，断言分支行为差异"
+        waive_reason = "未锁死的细粒度分支边界变异幸存，已附补测建议并归入工程覆盖附录账本"
+    elif cat == "return_or_error_path":
+        suggestion = f"构造触发 {loc} 返回/错误路径的用例，精确断言返回值或错误状态（区分成功与失败分支）"
+        waive_reason = "局部快验未覆盖的返回/错误路径变异幸存，已附补测建议并归入工程覆盖附录账本"
+    elif cat == "boolean_logic":
+        suggestion = f"在 {loc} 处补充真值表/短路组合用例，分别覆盖使各子条件独立为真/假的输入并断言结果"
+        waive_reason = "局部快验未锁死的布尔逻辑组合变异幸存，已附补测建议并归入工程覆盖附录账本"
+    elif cat == "arithmetic_operator":
+        suggestion = f"在 {loc} 处补充非恒等元输入用例（避开 0 和 1），精确断言计算结果以击杀运算符号变异"
+        waive_reason = "局部快验未锁死的算术运算变异幸存，已附补测建议并归入工程覆盖附录账本"
+    elif cat == "constant_or_sentinel":
+        suggestion = f"在 {loc} 处补充直接触发该常量阈值或哨兵身份（如 errors.Is / 精确阈值边界）的用例；不得因常量/哨兵而豁免"
+        waive_reason = "局部快验未锁死的常量或哨兵变异幸存（未豁免），已附补测建议并归入工程覆盖附录账本"
+    elif cat == "control_flow":
+        suggestion = f"构造进入并跳过 {loc} 所在控制流分支的用例，断言可观察输出或状态差异"
+        waive_reason = "局部快验未锁死的细粒度控制流变异幸存，已附补测建议并归入工程覆盖附录账本"
+    elif cat == "literal_value":
+        suggestion = f"在 {loc} 处补充断言精确输出/阈值/协议字段值的用例，区分变更前后的字面量差异"
+        waive_reason = "局部快验未锁死的字面量变异幸存，已附补测建议并归入工程覆盖附录账本"
+    else:
+        suggestion = f"在 {loc} 处补充端到端行为断言，确保变异前后可观察输出或状态出现差异"
+        waive_reason = "局部快验未锁死的行为变异幸存，已附补测建议并归入工程覆盖附录账本"
+
+    if fallback_cmd_desc:
+        suggestion += f"；可用回退验证命令：`{fallback_cmd_desc}`"
+
+    info["equivalence_risk"] = eq_risk
+    info["equivalence_reasons"] = reasons
+    info["test_suggestion"] = suggestion
+    info["waive_reason"] = waive_reason
+    return info
 
 
 def _resolve_max_mutants_per_branch(total_validated: int) -> int:
@@ -4020,7 +4460,7 @@ def _prune_redundant_branch_mutants(
     cand_syms_by_file: dict[str, list[dict]],
     max_per_unit: int,
 ) -> tuple[list[dict], int]:
-    """在保证 100% 生产决策分支、100% 可变异 Hunk 与 100% critical_ports 覆盖的前提下，按行为信号优先级收敛同分支冗余变异体。"""
+    """在保证 100% 生产决策分支、100% 可变异 Hunk 与 100% critical_ports 覆盖的前提下，按行为信号优先级与等价风险收敛同分支冗余变异体。"""
     if max_per_unit <= 0 or len(validated_mutants) <= max_per_unit:
         return validated_mutants, 0
 
@@ -4031,7 +4471,7 @@ def _prune_redundant_branch_mutants(
     for h_idx, h in enumerate(mutatable_hunks):
         hunks_by_file.setdefault(h["file"], []).append((h_idx, h))
 
-    annotated: list[tuple[int, int, dict, list[str], list[int], bool]] = []
+    annotated: list[tuple[int, int, int, dict, list[str], list[int], bool]] = []
     for orig_idx, m in enumerate(validated_mutants):
         mfile = m["file"]
         t_lines = m.get("touched_lines") or [m["line"]]
@@ -4046,15 +4486,17 @@ def _prune_redundant_branch_mutants(
             if any(int(h["cand_start"]) <= ln <= int(h["cand_end"]) for ln in t_lines)
         ]
         is_crit = bool(_match_critical_port_for_mutant(m, critical_ports, plan, cand_syms_by_file))
-        prio = _mutant_signal_priority(m.get("patch_text", ""))
-        annotated.append((prio, orig_idx, m, cov_br, cov_hk, is_crit))
+        sig_info = _assess_mutant_signal_and_equivalence(m.get("patch_text", ""), rel_file=mfile)
+        prio = int(sig_info["signal_priority"])
+        eq_rank = _EQUIV_RISK_RANK.get(sig_info["equivalence_risk"], 0)
+        annotated.append((prio, eq_rank, orig_idx, m, cov_br, cov_hk, is_crit))
 
-    annotated.sort(key=lambda item: (0 if item[5] else 1, item[0], item[2]["file"], item[2]["line"], item[2]["id"]))
+    annotated.sort(key=lambda item: (0 if item[6] else 1, item[0], item[1], item[3]["file"], item[3]["line"], item[3]["id"]))
     br_counts: dict[str, int] = {}
     hk_counts: dict[int, int] = {}
     kept_indices: set[int] = set()
 
-    for _prio, orig_idx, _m, cov_br, cov_hk, is_crit in annotated:
+    for _prio, _eq_rank, orig_idx, _m, cov_br, cov_hk, is_crit in annotated:
         need_keep = is_crit
         if not need_keep and any(hk_counts.get(hid, 0) == 0 for hid in cov_hk):
             need_keep = True
@@ -4458,6 +4900,7 @@ def _normalized_code_sha256(raw_bytes: bytes, rel_file: str) -> str:
     """剥离注释（及 Python docstring/类型注解）并归一化后的源码语义哈希，用于识破空变异与伪变异。"""
     ext = Path(rel_file).suffix.lower()
     text = raw_bytes.decode("utf-8", errors="replace")
+    is_c_style = False
     if ext == ".py":
         try:
             tree = ast.parse(text)
@@ -4478,11 +4921,40 @@ def _normalized_code_sha256(raw_bytes: bytes, rel_file: str) -> str:
         except (tokenize.TokenError, IndentationError):
             stripped = _strip_hash_comments(text)
     elif ext in (".go", ".rs", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx", ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".kt", ".swift", ".cs", ".scala", ".php"):
+        is_c_style = True
         stripped = _strip_c_style_comments(text)
     else:
         stripped = _strip_hash_comments(text)
-    collapsed = re.sub(r"\s+", " ", stripped).strip()
-    return _sha256_bytes(collapsed.encode("utf-8"))
+    # 仅折叠字符串字面量外的连续空白，引号与反斜杠规则与对应剥注释函数对齐
+    quotes = ('"', "'", "`") if is_c_style else ('"', "'")
+    out: list[str] = []
+    i, n = 0, len(stripped)
+    in_str = ""
+    pending_ws = False
+    while i < n:
+        ch = stripped[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and in_str != "`" and i + 1 < n:
+                out.append(stripped[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = ""
+            i += 1
+            continue
+        if ch.isspace():
+            pending_ws = True
+            i += 1
+            continue
+        if pending_ws and out:
+            out.append(" ")
+        pending_ws = False
+        if ch in quotes:
+            in_str = ch
+        out.append(ch)
+        i += 1
+    return _sha256_bytes("".join(out).encode("utf-8"))
 
 
 def _hash_and_check_mutated_bytes(raw_bytes: bytes, rel_file: str) -> tuple[str, bool, str]:
@@ -4936,7 +5408,320 @@ def _find_missing_proven_verify_orders(
     return missing
 
 
-def _discover_fallback_pkg_test_for_file(repo: Path, rel_file: str) -> tuple[str, list[str], str] | None:
+_MAX_GO_FALLBACK_CONSUMER_PKGS = 8
+_GO_RUNNABLE_TEST_RE = re.compile(r"^func\s+(?:Test(?!Main\b)|Fuzz|Example)(?![a-z])\w*\s*\(", re.MULTILINE)
+
+
+def _go_file_is_build_ignored(text: str) -> bool:
+    """检查 Go 文件头部（package 声明前）是否带有 ignore 构建约束。"""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("//go:build"):
+            expr = s[len("//go:build"):].strip()
+            if expr == "ignore" or ("||" not in expr and "ignore" in [t.strip() for t in expr.split("&&")]):
+                return True
+            continue
+        if s.startswith("// +build") or s.startswith("//+build"):
+            body = re.sub(r"^//\s*\+build\s*", "", s)
+            if "ignore" in body.split():
+                return True
+            continue
+        if s.startswith("//") or s.startswith("/*"):
+            continue
+        if re.match(r"^package\b", s):
+            break
+    return False
+
+
+def _go_file_has_runnable_test(text: str) -> bool:
+    """判定 Go *_test.go 是否含至少一个顶层 Test/Fuzz/Example 可运行测试函数（排除 TestMain 与接收器方法）。"""
+    in_block = False
+    in_raw = False
+    cleaned_lines: list[str] = []
+    for raw in text.splitlines():
+        code, in_block, in_raw = _go_strip_line_comments_and_strings(raw, in_block, in_raw)
+        cleaned_lines.append(code)
+    return bool(_GO_RUNNABLE_TEST_RE.search("\n".join(cleaned_lines)))
+
+
+def _extract_go_imports(text: str) -> list[str]:
+    """按 Go 词法规则仅从 package 声明后的 import 声明块提取导入路径（忽略注释与普通代码字符串）。"""
+    n = len(text)
+    i = 0
+
+    def _skip_ws_comments(pos: int) -> int:
+        while pos < n:
+            ch = text[pos]
+            if ch.isspace() or ch == ";":
+                pos += 1
+                continue
+            if ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+                pos += 2
+                while pos < n and text[pos] != "\n":
+                    pos += 1
+                continue
+            if ch == "/" and pos + 1 < n and text[pos + 1] == "*":
+                end = text.find("*/", pos + 2)
+                pos = n if end == -1 else end + 2
+                continue
+            break
+        return pos
+
+    def _read_quoted(pos: int) -> tuple[str | None, int]:
+        ch = text[pos]
+        if ch == "`":
+            end = text.find("`", pos + 1)
+            if end == -1:
+                return None, n
+            return text[pos + 1:end], end + 1
+        if ch == '"':
+            j = pos + 1
+            buf: list[str] = []
+            while j < n:
+                c = text[j]
+                if c == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                    continue
+                if c == '"':
+                    return "".join(buf), j + 1
+                buf.append(c)
+                j += 1
+            return None, n
+        return None, pos
+
+    def _read_ident(pos: int) -> tuple[str, int]:
+        j = pos
+        while j < n and (text[j].isalnum() or text[j] in ("_", ".")):
+            j += 1
+        return text[pos:j], j
+
+    i = _skip_ws_comments(i)
+    tok, j = _read_ident(i)
+    if tok != "package":
+        return []
+    i = _skip_ws_comments(j)
+    _pkg_name, i = _read_ident(i)
+
+    imports: list[str] = []
+    seen: set[str] = set()
+    while True:
+        i = _skip_ws_comments(i)
+        if i >= n:
+            break
+        kw, j = _read_ident(i)
+        if kw != "import":
+            break
+        i = _skip_ws_comments(j)
+        if i >= n:
+            break
+        if text[i] == "(":
+            i += 1
+            while True:
+                i = _skip_ws_comments(i)
+                if i >= n:
+                    break
+                if text[i] == ")":
+                    i += 1
+                    break
+                if text[i] in ('"', "`"):
+                    imp_path, i = _read_quoted(i)
+                else:
+                    alias, j2 = _read_ident(i)
+                    if not alias:
+                        i += 1
+                        continue
+                    i = _skip_ws_comments(j2)
+                    if i < n and text[i] in ('"', "`"):
+                        imp_path, i = _read_quoted(i)
+                    else:
+                        continue
+                if imp_path and imp_path not in seen:
+                    seen.add(imp_path)
+                    imports.append(imp_path)
+        else:
+            if text[i] in ('"', "`"):
+                imp_path, i = _read_quoted(i)
+            else:
+                alias, j2 = _read_ident(i)
+                if not alias:
+                    break
+                i = _skip_ws_comments(j2)
+                if i < n and text[i] in ('"', "`"):
+                    imp_path, i = _read_quoted(i)
+                else:
+                    break
+            if imp_path and imp_path not in seen:
+                seen.add(imp_path)
+                imports.append(imp_path)
+    return imports
+
+
+def _parse_go_module_path(go_mod_path: Path) -> str:
+    try:
+        gm_txt = go_mod_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for raw in gm_txt.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        mm = re.match(r"^module\s+(\S+)", line)
+        if mm:
+            return mm.group(1).strip().strip('"').strip("`")
+    return ""
+
+
+def _is_go_no_test_files_only(argv: list[str], stdout: str) -> bool:
+    """判定 go test 输出是否全为 [no test files]（零真实执行用例）。"""
+    if len(argv) < 2 or argv[0] != "go" or argv[1] != "test":
+        return False
+    out = stdout or ""
+    if "[no test files]" not in out:
+        return False
+    for ln in out.splitlines():
+        s = ln.strip()
+        if s.startswith("ok\t") or s.startswith("ok ") or s == "PASS" or s.startswith("--- PASS:"):
+            return False
+    return True
+
+
+def _build_go_module_import_graph(mod_dir: Path, mod_path: str) -> dict:
+    """扫描单个 Go 模块内全部包（不按目录名如 durabletest 排除），构建导入图与可运行测试包集合。"""
+    mod_res = mod_dir.resolve()
+    pkg_has_runnable_tests: dict[str, bool] = {}
+    direct_test_importers: dict[str, set[str]] = {}
+    direct_prod_importers: dict[str, set[str]] = {}
+
+    for root, dirs, files in os.walk(mod_res):
+        cur_res = Path(root).resolve()
+        if cur_res != mod_res and "go.mod" in files:
+            dirs[:] = []
+            continue
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith("."))
+        go_files = sorted(f for f in files if f.endswith(".go"))
+        if not go_files:
+            continue
+        rel_pkg = "." if cur_res == mod_res else cur_res.relative_to(mod_res).as_posix()
+        cur_imp = mod_path if rel_pkg == "." else f"{mod_path}/{rel_pkg}"
+        has_test = False
+        for gf in go_files:
+            try:
+                txt = (cur_res / gf).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if _go_file_is_build_ignored(txt):
+                continue
+            is_t = gf.endswith("_test.go")
+            if is_t and not has_test and _go_file_has_runnable_test(txt):
+                has_test = True
+            for imp in _extract_go_imports(txt):
+                if imp == mod_path or imp.startswith(mod_path + "/"):
+                    if imp == cur_imp:
+                        continue
+                    target_map = direct_test_importers if is_t else direct_prod_importers
+                    target_map.setdefault(imp, set()).add(rel_pkg)
+        if has_test:
+            pkg_has_runnable_tests[rel_pkg] = True
+    return {
+        "pkg_has_runnable_tests": pkg_has_runnable_tests,
+        "direct_test_importers": direct_test_importers,
+        "direct_prod_importers": direct_prod_importers,
+    }
+
+
+def _discover_go_fallback_pkg_test(
+    repo: Path,
+    fpath: Path,
+    _go_mod_cache: dict[Path, dict] | None = None,
+) -> tuple[str, list[str], str] | None:
+    """推导 Go 文件的只读 fallback 测试命令：优先同包可运行测试；若无（如 durabletest），查找实际消费测试包（不按名称排除）。"""
+    pkg_dir = fpath.parent
+    mod_dir = pkg_dir
+    repo_res = repo.resolve()
+    while True:
+        if (mod_dir / "go.mod").is_file():
+            break
+        if mod_dir.resolve() == repo_res or mod_dir.parent == mod_dir:
+            return None
+        mod_dir = mod_dir.parent
+    mod_res = mod_dir.resolve()
+    pkg_res = pkg_dir.resolve()
+    rel_mod = "." if mod_res == repo_res else mod_res.relative_to(repo_res).as_posix()
+    rel_pkg = "." if pkg_res == mod_res else pkg_res.relative_to(mod_res).as_posix()
+    pkg_arg = "." if rel_pkg == "." else f"./{rel_pkg}"
+
+    same_pkg_test_files = sorted(pkg_dir.glob("*_test.go"))
+    has_non_ignored_same_pkg_test = False
+    for tf in same_pkg_test_files:
+        try:
+            ttxt = tf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if _go_file_is_build_ignored(ttxt):
+            continue
+        has_non_ignored_same_pkg_test = True
+        if _go_file_has_runnable_test(ttxt):
+            tag = f"fallback_pkg:go:{rel_mod}:{pkg_arg}"
+            return tag, ["go", "test", "-count=1", pkg_arg], rel_mod
+
+    mod_path = _parse_go_module_path(mod_res / "go.mod")
+    if mod_path:
+        graph = _go_mod_cache.get(mod_res) if _go_mod_cache is not None else None
+        if graph is None:
+            graph = _build_go_module_import_graph(mod_res, mod_path)
+            if _go_mod_cache is not None:
+                _go_mod_cache[mod_res] = graph
+        pkg_has_tests = graph["pkg_has_runnable_tests"]
+        test_imps = graph["direct_test_importers"]
+        prod_imps = graph["direct_prod_importers"]
+
+        target_imp = mod_path if rel_pkg == "." else f"{mod_path}/{rel_pkg}"
+        dq: deque[tuple[str, int]] = deque([(target_imp, 0)])
+        visited_imps: set[str] = {target_imp}
+        best_dist: int | None = None
+        tier0_pkgs: set[str] = set()
+        tier1_pkgs: set[str] = set()
+
+        while dq:
+            cur_imp, dist = dq.popleft()
+            if best_dist is not None and dist > best_dist:
+                break
+            hit_t = {p for p in test_imps.get(cur_imp, ()) if p != rel_pkg and pkg_has_tests.get(p)}
+            hit_p = {p for p in prod_imps.get(cur_imp, ()) if p != rel_pkg and p not in hit_t and pkg_has_tests.get(p)}
+            if hit_t or hit_p:
+                best_dist = dist
+                tier0_pkgs.update(hit_t)
+                tier1_pkgs.update(hit_p)
+                continue
+            for nxt_pkg in sorted(prod_imps.get(cur_imp, ())):
+                nxt_imp = mod_path if nxt_pkg == "." else f"{mod_path}/{nxt_pkg}"
+                if nxt_imp not in visited_imps:
+                    visited_imps.add(nxt_imp)
+                    dq.append((nxt_imp, dist + 1))
+
+        def _fmt_pkg(rp: str) -> str:
+            return "." if rp == "." else f"./{rp}"
+
+        ordered_consumers = (
+            sorted(_fmt_pkg(p) for p in tier0_pkgs)
+            + sorted(_fmt_pkg(p) for p in (tier1_pkgs - tier0_pkgs))
+        )[:_MAX_GO_FALLBACK_CONSUMER_PKGS]
+        if ordered_consumers:
+            tag = f"fallback_pkg:go:{rel_mod}:{','.join(ordered_consumers)}"
+            return tag, ["go", "test", "-count=1", *ordered_consumers], rel_mod
+
+    if has_non_ignored_same_pkg_test:
+        tag = f"fallback_pkg:go:{rel_mod}:{pkg_arg}"
+        return tag, ["go", "test", "-count=1", pkg_arg], rel_mod
+    return None
+
+
+def _discover_fallback_pkg_test_for_file(
+    repo: Path,
+    rel_file: str,
+    _go_mod_cache: dict[Path, dict] | None = None,
+) -> tuple[str, list[str], str] | None:
     """为缺失仓外 wo_*_verify 的已证文件推导只读包级原生测试命令（不向候选树写入任何测试文件）。"""
     rel = _norm_rel(rel_file)
     if not rel:
@@ -4946,22 +5731,7 @@ def _discover_fallback_pkg_test_for_file(repo: Path, rel_file: str) -> tuple[str
         return None
     ext = fpath.suffix.lower()
     if ext == ".go":
-        pkg_dir = fpath.parent
-        if not any(pkg_dir.glob("*_test.go")):
-            return None
-        mod_dir = pkg_dir
-        repo_res = repo.resolve()
-        while True:
-            if (mod_dir / "go.mod").is_file():
-                break
-            if mod_dir.resolve() == repo_res or mod_dir.parent == mod_dir:
-                return None
-            mod_dir = mod_dir.parent
-        rel_mod = "." if mod_dir.resolve() == repo_res else mod_dir.resolve().relative_to(repo_res).as_posix()
-        rel_pkg = "." if pkg_dir.resolve() == mod_dir.resolve() else pkg_dir.resolve().relative_to(mod_dir.resolve()).as_posix()
-        pkg_arg = "." if rel_pkg == "." else f"./{rel_pkg}"
-        tag = f"fallback_pkg:go:{rel_mod}:{pkg_arg}"
-        return tag, ["go", "test", "-count=1", pkg_arg], rel_mod
+        return _discover_go_fallback_pkg_test(repo, fpath, _go_mod_cache=_go_mod_cache)
     if ext == ".py":
         stem = fpath.stem
         for cand_rel in (f"tests/test_{stem}.py", str((fpath.parent / f"test_{stem}.py").relative_to(repo).as_posix())):
@@ -5601,14 +6371,1246 @@ def _build_reverse_file_impact_map(
     return impact_map
 
 
+_GO_BUILD_ENV_KEYS = frozenset({
+    "GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS", "GOEXPERIMENT", "GOWORK",
+    "GOARM", "GOAMD64", "GOMIPS", "GOMIPS64", "GO111MODULE", "GOTOOLCHAIN",
+})
+_GO_MOD_META_NAMES = frozenset({"go.mod", "go.sum", "go.work", "go.work.sum"})
+_GO_PKG_FILE_FIELDS = (
+    "GoFiles", "CgoFiles", "TestGoFiles", "XTestGoFiles",
+    "SFiles", "CFiles", "CXXFiles", "MFiles", "HFiles", "FFiles",
+    "SysoFiles", "SwigFiles", "SwigCXXFiles",
+    "EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles",
+)
+_GO_LIST_BOOL_FLAGS = frozenset({"-race", "-msan", "-asan", "-trimpath"})
+_GO_LIST_VALUE_FLAGS = frozenset({
+    "-tags", "-mod", "-modfile", "-buildvcs", "-compiler", "-gccgoflags",
+    "-gcflags", "-installsuffix", "-ldflags", "-asmflags", "-buildmode",
+    "-pkgdir", "-p", "-covermode",
+})
+_GO_TEST_RUN_ONLY_BOOL_FLAGS = frozenset({
+    "-v", "-json", "-short", "-failfast", "-fullpath", "-benchmem", "-cover",
+})
+_GO_TEST_RUN_ONLY_VALUE_FLAGS = frozenset({
+    "-count", "-run", "-skip", "-list", "-timeout", "-parallel", "-cpu",
+    "-shuffle", "-fuzz", "-fuzztime", "-fuzzminimizetime", "-bench", "-benchtime", "-vet",
+})
+_GO_TEST_REJECT_FLAGS = frozenset({
+    "-args", "-exec", "-toolexec", "-overlay", "-coverpkg", "-coverprofile",
+    "-cpuprofile", "-memprofile", "-blockprofile", "-mutexprofile", "-trace",
+    "-outputdir", "-o", "-c", "-i",
+})
+_GO_VERSION_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
+
+
+def _collect_effective_go_env(eph_root: Path | None = None) -> dict[str, str]:
+    """提取影响 Go 依赖闭包的宿主机环境变量（排除纯缓存路径）。"""
+    _ = eph_root
+    return {
+        k: os.environ[k]
+        for k in sorted(_GO_BUILD_ENV_KEYS)
+        if k in os.environ and os.environ[k] != ""
+    }
+
+
+def _get_go_toolchain_version(eph_root: Path) -> str:
+    go_bin = shutil.which("go") or ""
+    if not go_bin:
+        return ""
+    go_env = _collect_effective_go_env(eph_root)
+    cache_key = (go_bin, tuple(sorted(go_env.items())))
+    if cache_key in _GO_VERSION_CACHE:
+        return _GO_VERSION_CACHE[cache_key]
+    ver = ""
+    try:
+        proc = subprocess.run(
+            [go_bin, "version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=sandbox_env(eph_root, extra=go_env),
+        )
+        if proc.returncode == 0:
+            ver = proc.stdout.strip()
+    except (subprocess.TimeoutExpired, OSError):
+        ver = ""
+    _GO_VERSION_CACHE[cache_key] = ver
+    return ver
+
+
+def _has_shell_expansion(raw_token: str) -> bool:
+    """判断原始 shell 词是否包含非单引号包裹的 $ 或反引号展开。"""
+    in_sq = False
+    in_dq = False
+    i, n = 0, len(raw_token)
+    while i < n:
+        ch = raw_token[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            elif ch in ("$", "`"):
+                return True
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch in ("$", "`"):
+            return True
+        i += 1
+    return False
+
+
+def _split_shell_words_with_raw(text: str) -> list[tuple[str, str]] | None:
+    """拆分 shell 词并保留原始引号形态，供区分字面量与变量展开。"""
+    words: list[tuple[str, str]] = []
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        raw_buf: list[str] = []
+        val_buf: list[str] = []
+        in_sq = False
+        in_dq = False
+        while i < n:
+            ch = text[i]
+            if in_sq:
+                raw_buf.append(ch)
+                if ch == "'":
+                    in_sq = False
+                else:
+                    val_buf.append(ch)
+                i += 1
+                continue
+            if in_dq:
+                raw_buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    raw_buf.append(nxt)
+                    if nxt in ('"', "\\", "$", "`", "\n"):
+                        if nxt != "\n":
+                            val_buf.append(nxt)
+                    else:
+                        val_buf.append("\\")
+                        val_buf.append(nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_dq = False
+                else:
+                    val_buf.append(ch)
+                i += 1
+                continue
+            if ch.isspace():
+                break
+            if ch == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                raw_buf.append(ch)
+                raw_buf.append(nxt)
+                if nxt != "\n":
+                    val_buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = True
+                raw_buf.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                raw_buf.append(ch)
+                i += 1
+                continue
+            raw_buf.append(ch)
+            val_buf.append(ch)
+            i += 1
+        if in_sq or in_dq:
+            return None
+        words.append(("".join(raw_buf), "".join(val_buf)))
+    return words
+
+
+def _split_shell_semicolons(line: str) -> list[str] | None:
+    """在引号与命令替换深度为 0 处按分号拆分语句。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    paren_depth = 0
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "(":
+                buf.append("(")
+                paren_depth += 1
+                i += 2
+                continue
+            if ch == "(" and paren_depth > 0:
+                paren_depth += 1
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                i += 1
+                continue
+            if ch == '"' and paren_depth == 0:
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "(":
+            buf.append("$(")
+            paren_depth += 1
+            i += 2
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";" and paren_depth == 0:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_sq or in_dq or paren_depth != 0:
+        return None
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_top_level_and_or(stmt: str) -> tuple[list[str], list[str]] | None:
+    """在引号与括号深度 0 处按 && / || 拆分简单语句，拒绝管道/后台/其它重定向。"""
+    parts: list[str] = []
+    ops: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    paren_depth = 0
+    i, n = 0, len(stmt)
+    while i < n:
+        ch = stmt[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(stmt[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and stmt[i + 1] == "(":
+                buf.append("(")
+                paren_depth += 1
+                i += 2
+                continue
+            if ch == "(" and paren_depth > 0:
+                paren_depth += 1
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                i += 1
+                continue
+            if ch == '"' and paren_depth == 0:
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(stmt[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and stmt[i + 1] == "(":
+            buf.append("$(")
+            paren_depth += 1
+            i += 2
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0 and i + 1 < n and stmt[i : i + 2] in ("&&", "||"):
+            parts.append("".join(buf).strip())
+            ops.append(stmt[i : i + 2])
+            buf = []
+            i += 2
+            continue
+        if paren_depth == 0 and ch in ("|", "&"):
+            return None
+        buf.append(ch)
+        i += 1
+    if in_sq or in_dq or paren_depth != 0:
+        return None
+    parts.append("".join(buf).strip())
+    return parts, ops
+
+
+def _has_unsafe_shell_redir(text: str) -> bool:
+    """剔除引号内文本与单纯的 2>&1 后，若仍存在重定向/反引号/进程替换则返回 True。"""
+    in_sq = False
+    in_dq = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            elif ch == "`":
+                return True
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "`":
+            return True
+        if ch == "2" and text[i : i + 4] == "2>&1":
+            prev_ok = (i == 0 or text[i - 1].isspace())
+            next_ok = (i + 4 == n or text[i + 4].isspace())
+            if prev_ok and next_ok:
+                i += 4
+                continue
+        if ch in ("<", ">", "|", "&"):
+            return True
+        i += 1
+    return False
+
+
+def _strip_trailing_2to1(text: str) -> str:
+    s = text.strip()
+    if s == "2>&1":
+        return ""
+    if s.endswith("2>&1") and len(s) > 4 and s[-5].isspace():
+        return s[:-4].strip()
+    return s
+
+
+def _norm_safe_rel_subpath(raw_sub: str) -> str | None:
+    """校验并归一化不含 .. 越界与绝对前缀的相对子路径。"""
+    import posixpath
+
+    s = str(raw_sub or "").replace("\\", "/").strip()
+    if not s or s.startswith("/") or any(ch in s for ch in ("$", "`", "*", "?", "[", "~", "\n", "\r", "\x00")):
+        return None
+    raw_parts = [p for p in s.split("/") if p]
+    if any(p == ".." for p in raw_parts):
+        return None
+    norm = posixpath.normpath(s)
+    if norm in ("", "."):
+        return "."
+    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        return None
+    return norm
+
+
+def _resolve_simple_cd_target(raw_target: str, repo_var: str, cur_cwd_rel: str) -> str | None:
+    import posixpath
+
+    words = _split_shell_words_with_raw(raw_target.strip())
+    if not words or len(words) != 1:
+        return None
+    raw_w, val_w = words[0]
+    if not val_w or any(ch in raw_w for ch in ("`", "*", "?", "[", "~", "\n", "\r")):
+        return None
+    if val_w == "." and not _has_shell_expansion(raw_w):
+        return cur_cwd_rel
+    if repo_var:
+        exact_refs = (f"${repo_var}", f"${{{repo_var}}}")
+        if val_w in exact_refs:
+            return "."
+        for pref in (f"${repo_var}/", f"${{{repo_var}}}/"):
+            if val_w.startswith(pref):
+                sub = _norm_safe_rel_subpath(val_w[len(pref) :])
+                return sub
+    if _has_shell_expansion(raw_w):
+        return None
+    sub = _norm_safe_rel_subpath(val_w)
+    if sub is None:
+        return None
+    if cur_cwd_rel in ("", ".") or sub == ".":
+        return cur_cwd_rel if sub == "." else sub
+    merged = posixpath.normpath(f"{cur_cwd_rel}/{sub}")
+    if merged == ".." or merged.startswith("../") or merged.startswith("/"):
+        return None
+    return merged
+
+
+def _is_repo_arg_if_cond(cond_text: str) -> bool:
+    """仅接受纯粹的 `$1 == --repo`（及可选 `-n $2` 或 `$# -ge 2`）条件。"""
+    c = cond_text.strip()
+    if not c or "||" in c or "!" in c:
+        return False
+    m_pair = re.fullmatch(
+        r"""(?:\[\[\s*(.+?)\s*\]\]|\[\s*(.+?)\s*\])(?:\s*(?:&&|-a)\s*(?:\[\[\s*(.+?)\s*\]\]|\[\s*(.+?)\s*\]))?""",
+        c,
+    )
+    if not m_pair:
+        return False
+    first = (m_pair.group(1) or m_pair.group(2) or "").strip()
+    second = (m_pair.group(3) or m_pair.group(4) or "").strip()
+    if not second and m_pair.group(1) and "&&" in first:
+        sub = [s.strip() for s in first.split("&&")]
+        if len(sub) != 2:
+            return False
+        first, second = sub[0], sub[1]
+    arg1_eq = re.fullmatch(
+        r"""(?:"(?:\$1|\$\{1(?::-)?\})"|'(?:\$1|\$\{1(?::-)?\})'|\$1|\$\{1(?::-)?\})\s*(?:=|==)\s*(?:"--repo"|'--repo'|--repo)""",
+        first,
+    )
+    if not arg1_eq:
+        return False
+    if not second:
+        return True
+    arg2_ok = re.fullmatch(
+        r"""-n\s+(?:"(?:\$2|\$\{2(?::-)?\})"|\$2|\$\{2(?::-)?\})|\$#\s+-ge\s+2""",
+        second,
+    )
+    return bool(arg2_ok)
+
+
+def _validate_goflags_str(goflags_val: str) -> tuple[bool, str]:
+    try:
+        toks = shlex.split(goflags_val, posix=True)
+    except ValueError:
+        return False, "unsupported_goflags"
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if not tok.startswith("-") or tok in ("-", "--"):
+            return False, "unsupported_goflags"
+        norm_tok = tok[1:] if tok.startswith("--") else tok
+        if "=" in norm_tok:
+            flag, _val = norm_tok.split("=", 1)
+            if flag in _GO_TEST_REJECT_FLAGS or (flag not in _GO_LIST_BOOL_FLAGS and flag not in _GO_LIST_VALUE_FLAGS and flag not in _GO_TEST_RUN_ONLY_BOOL_FLAGS and flag not in _GO_TEST_RUN_ONLY_VALUE_FLAGS):
+                return False, f"unsupported_goflags:{flag}"
+            i += 1
+            continue
+        if norm_tok in _GO_TEST_REJECT_FLAGS:
+            return False, f"unsupported_goflags:{norm_tok}"
+        if norm_tok in _GO_LIST_BOOL_FLAGS or norm_tok in _GO_TEST_RUN_ONLY_BOOL_FLAGS:
+            i += 1
+            continue
+        if norm_tok in _GO_LIST_VALUE_FLAGS or norm_tok in _GO_TEST_RUN_ONLY_VALUE_FLAGS:
+            if i + 1 >= len(toks):
+                return False, "unsupported_goflags"
+            i += 2
+            continue
+        return False, f"unsupported_goflags:{norm_tok}"
+    return True, ""
+
+
+def _parse_go_test_stmt(cmd_str: str, repo_var: str, cur_cwd_rel: str) -> tuple[dict | None, str]:
+    """将单条固定 `go test` 语句解析为 (spec, reason)；遇复杂或未知形态返回 (None, reason)。"""
+    import posixpath
+
+    cleaned = _strip_trailing_2to1(cmd_str)
+    if not cleaned or _has_unsafe_shell_redir(cleaned):
+        return None, "unsafe_go_test_redir"
+    if "$(" in cleaned or "`" in cleaned:
+        return None, "dynamic_go_test_cmd"
+    words = _split_shell_words_with_raw(cleaned)
+    if not words:
+        return None, "empty_go_test_cmd"
+    idx = 0
+    if words[idx][1] == "exec" and not _has_shell_expansion(words[idx][0]):
+        idx += 1
+    build_env: dict[str, str] = {}
+    while idx < len(words):
+        raw_w, val_w = words[idx]
+        m_env = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", val_w)
+        if not m_env:
+            break
+        ek, ev = m_env.group(1), m_env.group(2)
+        if ek not in _GO_BUILD_ENV_KEYS or _has_shell_expansion(raw_w):
+            return None, f"unsupported_go_test_env:{ek}"
+        if ek == "GOFLAGS":
+            ok_gf, gf_reason = _validate_goflags_str(ev)
+            if not ok_gf:
+                return None, gf_reason
+        build_env[ek] = ev
+        idx += 1
+
+    if idx + 1 >= len(words):
+        return None, "not_go_test_command"
+    if _has_shell_expansion(words[idx][0]) or _has_shell_expansion(words[idx + 1][0]):
+        return None, "dynamic_go_test_cmd"
+    if words[idx][1] != "go" or words[idx + 1][1] != "test":
+        return None, "not_go_test_command"
+    idx += 2
+
+    cwd_rel = cur_cwd_rel
+    modfile_rel = ""
+    build_flags: list[str] = []
+    pkg_patterns: list[str] = []
+    seen_c_flag = False
+    parsing_flags = True
+    arg_pos = 0
+    while idx < len(words):
+        raw_tok, tok = words[idx]
+        idx += 1
+        if parsing_flags and tok == "--":
+            return None, "unsupported_go_test_flag:--"
+        if parsing_flags and tok.startswith("-") and tok != "-":
+            norm_tok = tok[1:] if tok.startswith("--") else tok
+            has_eq = "=" in norm_tok
+            if has_eq:
+                flag, val = norm_tok.split("=", 1)
+                raw_val = raw_tok.split("=", 1)[1] if "=" in raw_tok else val
+            else:
+                flag, val, raw_val = norm_tok, None, ""
+            if flag in _GO_TEST_REJECT_FLAGS:
+                return None, f"unsupported_go_test_flag:{flag}"
+            if flag == "-C":
+                if arg_pos != 0 or seen_c_flag:
+                    return None, "unsupported_go_test_flag:-C"
+                if not has_eq:
+                    if idx >= len(words):
+                        return None, "dynamic_or_missing_flag_value"
+                    raw_val, val = words[idx]
+                    idx += 1
+                next_cwd = _resolve_simple_cd_target(raw_val, repo_var, cwd_rel)
+                if next_cwd is None:
+                    return None, "unsupported_go_test_flag:-C"
+                cwd_rel = next_cwd
+                seen_c_flag = True
+                arg_pos += 1
+                continue
+            if flag in _GO_LIST_BOOL_FLAGS:
+                if has_eq:
+                    if val not in ("true", "false"):
+                        return None, f"unsupported_go_test_flag:{flag}"
+                    build_flags.append(f"{flag}={val}")
+                else:
+                    build_flags.append(flag)
+                arg_pos += 1
+                continue
+            if flag in _GO_LIST_VALUE_FLAGS:
+                if not has_eq:
+                    if idx >= len(words):
+                        return None, "dynamic_or_missing_flag_value"
+                    raw_val, val = words[idx]
+                    idx += 1
+                if val is None or _has_shell_expansion(raw_val):
+                    return None, "dynamic_or_missing_flag_value"
+                if flag == "-modfile":
+                    sub_mf = _norm_safe_rel_subpath(val)
+                    if sub_mf is None or sub_mf == ".":
+                        return None, "unsupported_go_test_flag:-modfile"
+                    modfile_rel = sub_mf if cwd_rel in ("", ".") else posixpath.normpath(f"{cwd_rel}/{sub_mf}")
+                build_flags.extend([flag, val])
+                arg_pos += 1
+                continue
+            if flag in _GO_TEST_RUN_ONLY_BOOL_FLAGS:
+                if has_eq and val not in ("true", "false"):
+                    return None, f"unsupported_go_test_flag:{flag}"
+                arg_pos += 1
+                continue
+            if flag in _GO_TEST_RUN_ONLY_VALUE_FLAGS:
+                if not has_eq:
+                    if idx >= len(words):
+                        return None, "dynamic_or_missing_flag_value"
+                    raw_val, val = words[idx]
+                    idx += 1
+                if val is None or _has_shell_expansion(raw_val):
+                    return None, "dynamic_or_missing_flag_value"
+                arg_pos += 1
+                continue
+            return None, f"unsupported_go_test_flag:{flag}"
+
+        parsing_flags = False
+        if tok.startswith("-"):
+            return None, "unexpected_flag_after_pkg"
+        if _has_shell_expansion(raw_tok):
+            return None, "dynamic_go_pkg_pattern"
+        if (
+            not tok
+            or tok in ("std", "all", "cmd")
+            or tok.startswith("/")
+            or tok.endswith(".go")
+            or any(ch in tok for ch in ("*", "?", "[", "\n", "\r", "\x00"))
+            or any(seg == ".." for seg in tok.replace("\\", "/").split("/"))
+        ):
+            return None, "unsupported_go_pkg_pattern"
+        pkg_patterns.append(tok)
+
+    if not pkg_patterns:
+        pkg_patterns = ["."]
+    return {
+        "cwd_rel": cwd_rel or ".",
+        "modfile_rel": modfile_rel,
+        "build_flags": build_flags,
+        "build_env": build_env,
+        "pkg_patterns": pkg_patterns,
+    }, ""
+
+
+def _parse_go_test_capture_assign(stmt: str) -> tuple[str, str, str] | None:
+    """精确识别 `<out_var>="$(<inner>)" [|| <rc_var>=$?]` 捕获语句，返回 (out_var, inner_cmd, rc_var)。"""
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=\"\$\(", stmt)
+    if not m:
+        return None
+    out_var = m.group(1)
+    start = m.end()
+    depth = 1
+    in_sq = False
+    in_dq = False
+    i, n = start, len(stmt)
+    close_idx = -1
+    while i < n:
+        ch = stmt[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+        i += 1
+    if close_idx < 0 or close_idx + 1 >= n or stmt[close_idx + 1] != '"':
+        return None
+    inner = stmt[start:close_idx].strip()
+    tail = stmt[close_idx + 2 :].strip()
+    if not tail:
+        return out_var, inner, ""
+    m_rc = re.fullmatch(r"\|\|\s*([A-Za-z_][A-Za-z0-9_]*)=\$\?", tail)
+    if not m_rc:
+        return None
+    return out_var, inner, m_rc.group(1)
+
+
+def _parse_simple_shell_set_errexit(stmt: str, cur_errexit: bool) -> bool | None:
+    """识别纯安全 `set` 选项（含 `-e`/`+e`/`-euo pipefail` 等）并更新 errexit；其它返回 None。"""
+    toks = stmt.split()
+    if len(toks) < 2 or toks[0] != "set":
+        return None
+    nxt_errexit = cur_errexit
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if re.fullmatch(r"[-+][efux]+", t):
+            if "e" in t:
+                nxt_errexit = t.startswith("-")
+            i += 1
+            continue
+        if re.fullmatch(r"[-+][efux]*o", t):
+            if i + 1 >= len(toks) or toks[i + 1] not in ("errexit", "nounset", "pipefail"):
+                return None
+            if "e" in t or toks[i + 1] == "errexit":
+                nxt_errexit = t.startswith("-")
+            i += 2
+            continue
+        return None
+    return nxt_errexit
+
+
+def _is_simple_var_print(stmt: str, out_var: str) -> bool:
+    v_pat = rf'(?:"\${re.escape(out_var)}"|"\$\{{{re.escape(out_var)}\}}")'
+    return bool(re.fullmatch(rf"(?:printf\s+(?:'%s(?:\\n)?'|\"%s(?:\\n)?\")\s+{v_pat}|echo\s+{v_pat})", stmt))
+
+
+def _is_simple_var_exit(stmt: str, rc_var: str) -> bool:
+    v_pat = rf'(?:"\${re.escape(rc_var)}"|\${re.escape(rc_var)}|"\$\{{{re.escape(rc_var)}\}}"|\$\{{{re.escape(rc_var)}\}})'
+    return bool(re.fullmatch(rf"exit\s+{v_pat}", stmt))
+
+
+def _parse_simple_go_test_shell_script(script_path: Path) -> tuple[dict | None, str]:
+    """仅识别固定单一 `go test` 包命令的简单 shell 验证脚本；其余保守返回 (None, reason)。"""
+    try:
+        raw = script_path.read_bytes()
+    except OSError:
+        return None, "script_unreadable"
+    if b"\x00" in raw[:8192]:
+        return None, "binary_or_unreadable"
+    text = raw.decode("utf-8", errors="replace")
+    raw_lines = text.splitlines()
+    shebang = raw_lines[0].strip() if raw_lines and raw_lines[0].startswith("#!") else ""
+    ext = script_path.suffix.lower()
+    is_python = ("python" in shebang.lower()) or ext == ".py"
+    is_shell = (
+        not is_python
+        and (
+            any(tok in shebang.lower() for tok in ("/sh", " sh", "bash", "zsh", "dash", "ksh"))
+            or ext == ".sh"
+        )
+    )
+    if not is_shell:
+        return None, "non_shell_script"
+    if re.search(r"(?:^|\s)-[A-Za-z]*c(?:\s|$)", shebang):
+        return None, "unsupported_shell_shebang"
+
+    errexit = bool(re.search(r"(?:^|\s)-[A-Za-z]*e[A-Za-z]*(?:\s|$)", shebang))
+    if "<<" in text:
+        return None, "complex_shell_control_flow"
+
+    # 展平引号外分号为顺序子语句
+    stmts: list[str] = []
+    for line_idx, raw_ln in enumerate(raw_lines):
+        if line_idx == 0 and raw_ln.startswith("#!"):
+            continue
+        code = _strip_shell_comment(raw_ln).strip()
+        if not code:
+            continue
+        if code.endswith("\\"):
+            return None, "complex_shell_continuation"
+        parts = _split_shell_semicolons(code)
+        if parts is None:
+            return None, "complex_shell_syntax"
+        stmts.extend(parts)
+
+    if not stmts:
+        return None, "empty_script"
+
+    state = "normal"  # normal | expect_then | in_repo_if | expect_rc | after_capture | done
+    repo_var = ""
+    repo_if_assigned = False
+    repo_if_shifted = False
+    cwd_rel = "."
+    go_spec: dict | None = None
+    init_rc_var = ""
+    cap_out_var = ""
+    cap_rc_var = ""
+    printed_out = False
+
+    for stmt in stmts:
+        if state == "expect_then":
+            if stmt == "then":
+                state = "in_repo_if"
+                continue
+            if stmt.startswith("then ") or stmt.startswith("then\t"):
+                state = "in_repo_if"
+                stmt = stmt[4:].strip()
+            else:
+                return None, "complex_shell_control_flow"
+        if state == "in_repo_if":
+            if stmt == "fi":
+                if not repo_if_assigned:
+                    return None, "complex_shell_control_flow"
+                state = "normal"
+                continue
+            m_bind = re.fullmatch(r"""([A-Za-z_][A-Za-z0-9_]*)=(?:"(?:\$2|\$\{2(?::-)?\})"|\$2|\$\{2(?::-)?\})""", stmt)
+            if m_bind and not repo_if_assigned:
+                vname = m_bind.group(1)
+                if repo_var and vname != repo_var:
+                    return None, "complex_shell_control_flow"
+                repo_var = vname
+                repo_if_assigned = True
+                continue
+            if re.fullmatch(r"shift(?:\s+2)?", stmt) and not repo_if_shifted:
+                repo_if_shifted = True
+                continue
+            return None, "complex_shell_control_flow"
+
+        if state == "done":
+            return None, "extra_statements_after_go_test"
+
+        if state == "expect_rc":
+            m_rc_set = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=\$\?", stmt)
+            if not m_rc_set:
+                return None, "unprotected_go_test_capture"
+            cap_rc_var = m_rc_set.group(1)
+            state = "after_capture"
+            continue
+
+        if state == "after_capture":
+            nxt_e = _parse_simple_shell_set_errexit(stmt, errexit)
+            if nxt_e is not None:
+                errexit = nxt_e
+                continue
+            if not printed_out and _is_simple_var_print(stmt, cap_out_var):
+                printed_out = True
+                continue
+            if _is_simple_var_exit(stmt, cap_rc_var):
+                state = "done"
+                continue
+            return None, "extra_statements_after_go_test"
+
+        # state == "normal"
+        nxt_e = _parse_simple_shell_set_errexit(stmt, errexit)
+        if nxt_e is not None:
+            errexit = nxt_e
+            continue
+
+        if stmt.startswith("if ") or stmt.startswith("if\t"):
+            if repo_if_assigned:
+                return None, "complex_shell_control_flow"
+            if not _is_repo_arg_if_cond(stmt[2:].strip()):
+                return None, "complex_shell_control_flow"
+            state = "expect_then"
+            continue
+
+        m_repo_init = re.fullmatch(r"""([A-Za-z_][A-Za-z0-9_]*)=(?:"\."|'\.'|\.|"\$PWD"|"\$\{PWD\}"|\$PWD|\$\{PWD\})""", stmt)
+        if m_repo_init:
+            vname = m_repo_init.group(1)
+            if repo_var and vname != repo_var:
+                return None, "complex_shell_variable"
+            repo_var = vname
+            continue
+
+        m_rc_init = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=0", stmt)
+        if m_rc_init and not init_rc_var and go_spec is None:
+            init_rc_var = m_rc_init.group(1)
+            continue
+
+        if re.match(r"^(?:(?:for|while|until|select|case|function|else|elif|trap|eval|source)\b|\.\s+)", stmt):
+            return None, "complex_shell_control_flow"
+
+        cap = _parse_go_test_capture_assign(stmt)
+        if cap is not None:
+            if go_spec is not None:
+                return None, "multiple_commands"
+            out_var, inner_cmd, rc_var = cap
+            inner_spec, inner_reason = _parse_go_test_stmt(inner_cmd, repo_var, cwd_rel)
+            if inner_spec is None:
+                return None, inner_reason
+            if rc_var:
+                if init_rc_var and init_rc_var != rc_var:
+                    return None, "complex_shell_variable"
+                if not init_rc_var:
+                    return None, "uninitialized_rc_var"
+                cap_out_var, cap_rc_var = out_var, rc_var
+                go_spec = inner_spec
+                state = "after_capture"
+                continue
+            if errexit:
+                return None, "unprotected_go_test_capture"
+            cap_out_var = out_var
+            go_spec = inner_spec
+            state = "expect_rc"
+            continue
+
+        ao = _split_top_level_and_or(stmt)
+        if ao is None:
+            return None, "complex_shell_pipeline_or_bg"
+        parts, ops = ao
+        if len(ops) == 1 and ops[0] == "&&" and re.match(r"^cd\s+", parts[0]):
+            cd_arg = re.sub(r"^cd\s+(?:--\s+)?", "", parts[0]).strip()
+            next_cwd = _resolve_simple_cd_target(cd_arg, repo_var, cwd_rel)
+            if next_cwd is None:
+                return None, "unknown_cd_target"
+            cwd_rel = next_cwd
+            if go_spec is not None:
+                return None, "multiple_commands"
+            spec, reason = _parse_go_test_stmt(parts[1], repo_var, cwd_rel)
+            if spec is None:
+                return None, reason
+            go_spec = spec
+            state = "done"
+            continue
+        if ops:
+            return None, "complex_shell_control_flow"
+
+        if re.match(r"^cd\s+", stmt):
+            cd_arg = re.sub(r"^cd\s+(?:--\s+)?", "", stmt).strip()
+            next_cwd = _resolve_simple_cd_target(cd_arg, repo_var, cwd_rel)
+            if next_cwd is None:
+                return None, "unknown_cd_target"
+            cwd_rel = next_cwd
+            continue
+
+        if go_spec is not None:
+            return None, "multiple_commands"
+        spec, reason = _parse_go_test_stmt(stmt, repo_var, cwd_rel)
+        if spec is None:
+            return None, reason
+        go_spec = spec
+        state = "done"
+
+    if state != "done" or go_spec is None:
+        if state in ("expect_then", "in_repo_if"):
+            return None, "complex_shell_control_flow"
+        if state == "expect_rc":
+            return None, "unprotected_go_test_capture"
+        if state == "after_capture":
+            return None, "missing_capture_exit"
+        return None, "no_go_test_command"
+    return go_spec, ""
+
+
+def _resolve_go_test_closure(repo: Path, eph_root: Path, spec: dict) -> tuple[dict | None, str]:
+    """在候选树上运行 `go list -deps -test -json` 求取可证明的真实依赖文件闭包。"""
+    repo_res = Path(repo).resolve()
+    cwd_rel = str(spec.get("cwd_rel") or ".")
+    run_cwd = repo_res if cwd_rel in ("", ".") else (repo_res / cwd_rel).resolve()
+    try:
+        run_cwd.relative_to(repo_res)
+    except ValueError:
+        return None, "unsafe_cd_target"
+    if not run_cwd.is_dir():
+        return None, "go_list_cwd_missing"
+
+    build_env = dict(spec.get("build_env") or {})
+    host_goflags = os.environ.get("GOFLAGS", "")
+    if host_goflags and "GOFLAGS" not in build_env:
+        ok_gf, gf_reason = _validate_goflags_str(host_goflags)
+        if not ok_gf:
+            return None, gf_reason
+
+    go_bin = shutil.which("go")
+    if not go_bin:
+        return None, "go_list_unavailable"
+
+    argv = [
+        go_bin, "list", "-deps", "-test", "-json",
+        *(spec.get("build_flags") or []),
+        *(spec.get("pkg_patterns") or []),
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(run_cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=sandbox_env(eph_root, extra=build_env),
+        )
+    except subprocess.TimeoutExpired:
+        return None, "go_list_timeout"
+    except OSError:
+        return None, "go_list_unavailable"
+
+    if proc.returncode != 0:
+        return None, "go_list_failed"
+
+    raw_out = proc.stdout or ""
+    decoder = json.JSONDecoder()
+    pos = 0
+    pkgs: list[dict] = []
+    out_len = len(raw_out)
+    while pos < out_len:
+        while pos < out_len and raw_out[pos].isspace():
+            pos += 1
+        if pos >= out_len:
+            break
+        try:
+            obj, next_pos = decoder.raw_decode(raw_out, pos)
+        except ValueError:
+            return None, "go_list_parse_error"
+        if not isinstance(obj, dict):
+            return None, "go_list_parse_error"
+        pkgs.append(obj)
+        pos = next_pos
+
+    if not pkgs:
+        return None, "go_list_empty"
+
+    _non_test_fields = (
+        "GoFiles", "CgoFiles", "SFiles", "CFiles", "CXXFiles", "MFiles",
+        "HFiles", "FFiles", "SysoFiles", "SwigFiles", "SwigCXXFiles", "EmbedFiles",
+    )
+    closure_files: set[str] = set()
+    saw_repo_root_pkg = False
+    for obj in pkgs:
+        if obj.get("Error") or obj.get("Incomplete") or obj.get("DepsErrors"):
+            return None, "go_list_incomplete"
+        imp_path = str(obj.get("ImportPath") or "")
+        is_std = bool(obj.get("Standard") or obj.get("Goroot"))
+        is_dep_only = bool(obj.get("DepOnly"))
+        imports = [str(x) for x in (obj.get("Imports") or [])]
+        deps = [str(x) for x in (obj.get("Deps") or [])]
+        if imp_path == "plugin" or (not is_std and ("plugin" in imports or "plugin" in deps)):
+            return None, "go_uses_plugin"
+
+        pkg_dir_raw = str(obj.get("Dir") or "").strip()
+        if not pkg_dir_raw:
+            continue
+        pkg_dir_res = Path(pkg_dir_raw).resolve()
+        try:
+            pkg_dir_res.relative_to(repo_res)
+            is_in_repo = True
+        except ValueError:
+            is_in_repo = False
+        if not is_in_repo:
+            continue
+
+        # 仅目标测试包（非 DepOnly）会编译运行 TestGoFiles/XTestGoFiles，依赖包与标准库的 TestImports 不参与本次测试
+        if not is_dep_only:
+            saw_repo_root_pkg = True
+            test_imports = [str(x) for x in (obj.get("TestImports") or [])]
+            xtest_imports = [str(x) for x in (obj.get("XTestImports") or [])]
+            if "plugin" in test_imports or "plugin" in xtest_imports:
+                return None, "go_uses_plugin"
+            if "os/exec" in test_imports or "os/exec" in xtest_imports:
+                return None, "go_test_imports_os_exec"
+
+        if obj.get("CgoFiles"):
+            for cf_key in ("CgoCFLAGS", "CgoCPPFLAGS", "CgoCXXFLAGS", "CgoFFLAGS", "CgoLDFLAGS"):
+                for cf_val in (obj.get(cf_key) or []):
+                    s_val = str(cf_val or "")
+                    if ".." in s_val:
+                        return None, "go_cgo_external_include"
+                    if s_val.startswith("-I") and s_val not in ("-I.", "-I${SRCDIR}"):
+                        return None, "go_cgo_external_include"
+
+        collect_fields = _non_test_fields if is_dep_only else _GO_PKG_FILE_FIELDS
+        for field in collect_fields:
+            for fn in (obj.get(field) or []):
+                fn_str = str(fn or "").strip()
+                if not fn_str:
+                    continue
+                fp = Path(fn_str)
+                fp_res = fp.resolve() if fp.is_absolute() else (pkg_dir_res / fp).resolve()
+                try:
+                    rel = _norm_rel(str(fp_res.relative_to(repo_res)))
+                except ValueError:
+                    continue
+                if rel:
+                    closure_files.add(rel)
+
+    if not saw_repo_root_pkg or not closure_files:
+        return None, "go_list_no_repo_files"
+
+    sorted_files = sorted(closure_files)
+    closure_sha = hashlib.sha256(
+        json.dumps(sorted_files, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "provable": True,
+        "kind": "go_test",
+        "reason": "go_list_deps_test",
+        "closure_files": closure_files,
+        "closure_file_count": len(sorted_files),
+        "closure_sha256": closure_sha,
+        "pkg_patterns": list(spec.get("pkg_patterns") or []),
+        "cwd_rel": cwd_rel,
+        "modfile_rel": str(spec.get("modfile_rel") or ""),
+        "build_flags": list(spec.get("build_flags") or []),
+        "build_env": build_env,
+    }, ""
+
+
+def _to_verify_script_dep_meta(dep_info: dict) -> dict:
+    return {
+        "provable": bool(dep_info.get("provable")),
+        "kind": str(dep_info.get("kind") or "unknown"),
+        "reason": str(dep_info.get("reason") or "unknown"),
+        "closure_sha256": str(dep_info.get("closure_sha256") or ""),
+        "closure_file_count": int(dep_info.get("closure_file_count") or 0),
+        "pkg_patterns": [str(p) for p in (dep_info.get("pkg_patterns") or [])],
+        "cwd_rel": str(dep_info.get("cwd_rel") or "."),
+        "modfile_rel": str(dep_info.get("modfile_rel") or ""),
+        "build_flags": [str(f) for f in (dep_info.get("build_flags") or [])],
+        "build_env": {str(k): str(v) for k, v in sorted((dep_info.get("build_env") or {}).items())},
+    }
+
+
+def _analyze_verify_script_deps(
+    repo: Path,
+    eph_root: Path,
+    verify_scripts: list[Path],
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    """分析各验证脚本是否可证明依赖闭包（目前支持简单固定 go test 包脚本）。"""
+    dep_plan: dict[str, dict] = {}
+    dep_meta: dict[str, dict] = {}
+    for vs in sorted(verify_scripts, key=lambda p: p.name):
+        spec, parse_reason = _parse_simple_go_test_shell_script(vs)
+        if spec is None:
+            info = {
+                "provable": False,
+                "kind": "unknown",
+                "reason": parse_reason or "unknown_script",
+                "closure_files": set(),
+                "closure_file_count": 0,
+                "closure_sha256": "",
+                "pkg_patterns": [],
+                "cwd_rel": ".",
+                "modfile_rel": "",
+                "build_flags": [],
+                "build_env": {},
+            }
+        else:
+            resolved, close_reason = _resolve_go_test_closure(repo, eph_root, spec)
+            if resolved is not None:
+                info = resolved
+            else:
+                info = {
+                    "provable": False,
+                    "kind": "go_test",
+                    "reason": close_reason or "go_list_failed",
+                    "closure_files": set(),
+                    "closure_file_count": 0,
+                    "closure_sha256": "",
+                    "pkg_patterns": list(spec.get("pkg_patterns") or []),
+                    "cwd_rel": str(spec.get("cwd_rel") or "."),
+                    "modfile_rel": str(spec.get("modfile_rel") or ""),
+                    "build_flags": list(spec.get("build_flags") or []),
+                    "build_env": dict(spec.get("build_env") or {}),
+                }
+        dep_plan[vs.name] = info
+        dep_meta[vs.name] = _to_verify_script_dep_meta(info)
+    return dep_plan, dep_meta
+
+
+def _classify_verify_script_for_mutant(
+    entry: dict,
+    mut_file: str,
+    dep_info: dict | None,
+) -> tuple[str, str]:
+    """基于可证明闭包判定单个验证脚本对变异体的调度归类：matched / unmatched / skipped。"""
+    target = str(mut_file or "").strip()
+    norm_target = _norm_rel(target)
+    touches = entry.get("touches") or []
+    is_touch_match = bool(target and _matches_whitelist(target, touches))
+    if isinstance(dep_info, dict) and dep_info.get("provable"):
+        if not norm_target:
+            return ("matched" if is_touch_match else "unmatched"), "empty_mut_file"
+        modfile_rel = _norm_rel(str(dep_info.get("modfile_rel") or ""))
+        if Path(norm_target).name in _GO_MOD_META_NAMES or (modfile_rel and norm_target == modfile_rel):
+            return ("matched" if is_touch_match else "unmatched"), "go_mod_meta"
+        if norm_target in (dep_info.get("closure_files") or ()):
+            return ("matched" if is_touch_match else "unmatched"), "in_go_list_closure"
+        return "skipped", "not_in_go_list_closure"
+    reason = str(dep_info.get("reason") or "missing_dep_info") if isinstance(dep_info, dict) else "missing_dep_info"
+    return ("matched" if is_touch_match else "unmatched"), reason
+
+
 def _order_verify_scripts_for_mutant(
     verify_entries: list[dict],
     mut_file: str,
     impacted_files: set[str] | None = None,
+    script_deps_map: dict[str, dict] | None = None,
+    stats_out: dict | None = None,
 ) -> tuple[list[Path], list[Path]]:
     matched: list[dict] = []
     unmatched: list[dict] = []
     target = str(mut_file or "").strip()
+    if script_deps_map is not None:
+        skip_reasons: dict[str, int] = {}
+        keep_reasons: dict[str, int] = {}
+        unmatched_skipped = 0
+        unmatched_kept_in_closure = 0
+        unmatched_kept_conservative = 0
+        unmatched_total_possible = 0
+        for entry in verify_entries:
+            vs_name = entry["script"].name
+            dep_info = script_deps_map.get(vs_name)
+            disp, reason = _classify_verify_script_for_mutant(entry, target, dep_info)
+            is_touch_match = bool(target and _matches_whitelist(target, entry.get("touches") or []))
+            if not is_touch_match:
+                unmatched_total_possible += 1
+            if disp == "matched":
+                matched.append(entry)
+            elif disp == "unmatched":
+                unmatched.append(entry)
+                keep_reasons[reason] = keep_reasons.get(reason, 0) + 1
+                if isinstance(dep_info, dict) and dep_info.get("provable"):
+                    unmatched_kept_in_closure += 1
+                else:
+                    unmatched_kept_conservative += 1
+            else:
+                if not is_touch_match:
+                    unmatched_skipped += 1
+                skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+        if stats_out is not None:
+            stats_out["unmatched_total_possible"] = unmatched_total_possible
+            stats_out["unmatched_scheduled"] = len(unmatched)
+            stats_out["unmatched_skipped_provable"] = unmatched_skipped
+            stats_out["unmatched_kept_in_closure"] = unmatched_kept_in_closure
+            stats_out["unmatched_kept_conservative"] = unmatched_kept_conservative
+            stats_out["skip_reasons"] = skip_reasons
+            stats_out["keep_reasons"] = keep_reasons
+        matched.sort(key=lambda e: (float(e.get("elapsed_sec", 5.0)), e["script"].name))
+        unmatched.sort(key=lambda e: (float(e.get("elapsed_sec", 5.0)), e["script"].name))
+        return [e["script"] for e in matched], [e["script"] for e in unmatched]
+
     norm_impacted = (
         {_norm_rel(p) for p in impacted_files if _norm_rel(p)}
         if impacted_files is not None
@@ -5638,6 +7640,80 @@ def _order_verify_scripts_for_mutant(
     matched.sort(key=lambda e: (float(e.get("elapsed_sec", 5.0)), e["script"].name))
     unmatched.sort(key=lambda e: (float(e.get("elapsed_sec", 5.0)), e["script"].name))
     return [e["script"] for e in matched], [e["script"] for e in unmatched]
+
+
+def _summarize_verify_schedule(
+    verify_entries: list[dict],
+    sorted_mutants: list[dict],
+    verify_dep_plan: dict[str, dict],
+    eval_stats: dict | None = None,
+) -> dict:
+    """汇总脚本级可证明依赖分布、全量计划缩减计数与本次评估实测调度计数。"""
+    reasons: dict[str, int] = {}
+    scripts_summary: dict[str, dict] = {}
+    provable_n = 0
+    for name in sorted(verify_dep_plan.keys()):
+        info = verify_dep_plan[name]
+        is_p = bool(info.get("provable"))
+        rsn = str(info.get("reason") or "unknown")
+        if is_p:
+            provable_n += 1
+        reasons[rsn] = reasons.get(rsn, 0) + 1
+        scripts_summary[name] = {
+            "provable": is_p,
+            "kind": str(info.get("kind") or "unknown"),
+            "reason": rsn,
+            "closure_file_count": int(info.get("closure_file_count") or 0),
+            "closure_sha256": str(info.get("closure_sha256") or ""),
+        }
+    total_scripts = len(verify_dep_plan)
+    planned_possible = 0
+    planned_scheduled = 0
+    planned_skipped = 0
+    planned_in_closure = 0
+    planned_conservative = 0
+    planned_skip_reasons: dict[str, int] = {}
+    planned_keep_reasons: dict[str, int] = {}
+    for mut in sorted_mutants:
+        st: dict = {}
+        _order_verify_scripts_for_mutant(
+            verify_entries, mut["file"], script_deps_map=verify_dep_plan, stats_out=st
+        )
+        planned_possible += int(st.get("unmatched_total_possible", 0))
+        planned_scheduled += int(st.get("unmatched_scheduled", 0))
+        planned_skipped += int(st.get("unmatched_skipped_provable", 0))
+        planned_in_closure += int(st.get("unmatched_kept_in_closure", 0))
+        planned_conservative += int(st.get("unmatched_kept_conservative", 0))
+        for k, v in (st.get("skip_reasons") or {}).items():
+            planned_skip_reasons[k] = planned_skip_reasons.get(k, 0) + int(v)
+        for k, v in (st.get("keep_reasons") or {}).items():
+            planned_keep_reasons[k] = planned_keep_reasons.get(k, 0) + int(v)
+
+    ev = eval_stats or {}
+    return {
+        "scheduler_version": SYNTH_VERIFY_SCHEDULER_VERSION,
+        "scripts_total": total_scripts,
+        "scripts_provable": provable_n,
+        "scripts_conservative_full": max(0, total_scripts - provable_n),
+        "reasons": dict(sorted(reasons.items())),
+        "scripts": scripts_summary,
+        "planned_evaluations": len(sorted_mutants),
+        "planned_unmatched_total_possible": planned_possible,
+        "planned_unmatched_scheduled": planned_scheduled,
+        "planned_unmatched_skipped_provable": planned_skipped,
+        "planned_unmatched_kept_in_closure": planned_in_closure,
+        "planned_unmatched_kept_conservative": planned_conservative,
+        "planned_skip_reasons": dict(sorted(planned_skip_reasons.items())),
+        "planned_keep_reasons": dict(sorted(planned_keep_reasons.items())),
+        "evaluated_mutants": int(ev.get("evaluated_mutants", 0)),
+        "evaluated_unmatched_total_possible": int(ev.get("unmatched_total_possible", 0)),
+        "evaluated_unmatched_scheduled": int(ev.get("unmatched_scheduled", 0)),
+        "evaluated_unmatched_skipped_provable": int(ev.get("unmatched_skipped_provable", 0)),
+        "evaluated_unmatched_kept_in_closure": int(ev.get("unmatched_kept_in_closure", 0)),
+        "evaluated_unmatched_kept_conservative": int(ev.get("unmatched_kept_conservative", 0)),
+        "evaluated_skip_reasons": dict(sorted((ev.get("skip_reasons") or {}).items())),
+        "evaluated_keep_reasons": dict(sorted((ev.get("keep_reasons") or {}).items())),
+    }
 
 
 def _floor_pow2(n: int) -> int:
@@ -6121,6 +8197,50 @@ def _compute_harness_fingerprint(
     return hashlib.sha256(raw).hexdigest()
 
 
+def _compute_fallback_pkg_fingerprint(
+    allow_fallback_pkg: bool,
+    fallback_pkg_by_file: dict[str, tuple[str, list[str], str]] | None = None,
+) -> str:
+    """绑定包测试开关与预检通过的实际可用兜底命令映射，供 exact/partial 断点键隔离。"""
+    entries = {
+        _norm_rel(rel_f): [str(fb_tag), [str(a) for a in fb_argv], str(fb_cwd_rel)]
+        for rel_f, (fb_tag, fb_argv, fb_cwd_rel) in (fallback_pkg_by_file or {}).items()
+    }
+    payload = {
+        "allow_fallback_pkg": bool(allow_fallback_pkg),
+        "commands": entries,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_verify_env_fingerprint(
+    go_env: dict[str, str] | None = None,
+    go_version: str = "",
+) -> str:
+    """绑定验证调度器版本与 Go 工具链/构建环境，供 exact/partial 断点键隔离。"""
+    payload = {
+        "scheduler_version": SYNTH_VERIFY_SCHEDULER_VERSION,
+        "go_env": {str(k): str(v) for k, v in sorted((go_env or {}).items())},
+        "go_version": str(go_version or ""),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_verify_deps_fingerprint(
+    verify_script_deps_meta: dict[str, dict] | None = None,
+    verify_env_fp: str = "",
+) -> str:
+    """绑定验证调度环境指纹与各脚本可证明闭包/判定元数据，防止脚本依赖变化时误命中 exact 断点。"""
+    payload = {
+        "verify_env_fp": verify_env_fp,
+        "scripts": dict(sorted((verify_script_deps_meta or {}).items())),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _compute_synth_base_ctx_key(
     cand_sha: str,
     base_commit: str,
@@ -6128,8 +8248,10 @@ def _compute_synth_base_ctx_key(
     baseline_pbt_count: int,
     policy_fp: str = "",
     script_hashes: dict[str, str] | None = None,
+    fallback_pkg_fp: str = "",
+    verify_env_fp: str = "",
 ) -> str:
-    """绑定候选树、策略与全局锚点（symptom_witness/blind_pbt/mutant_prebuild），允许单工单验证脚本与 diff_mutator 变更时细粒度无损复用断点。"""
+    """绑定候选树、策略、兜底包测试配置及可用命令、验证调度环境与全局锚点（symptom_witness/blind_pbt/mutant_prebuild），允许单工单验证脚本与 diff_mutator 变更时细粒度无损复用断点。"""
     sh = script_hashes or {}
     payload = {
         "schema_version": SYNTH_CHECKPOINT_SCHEMA_VERSION,
@@ -6139,6 +8261,8 @@ def _compute_synth_base_ctx_key(
         "plan_sha": plan_sha,
         "baseline_pbt_count": int(baseline_pbt_count),
         "policy_fp": policy_fp,
+        "fallback_pkg_fp": fallback_pkg_fp,
+        "verify_env_fp": verify_env_fp,
         "sym_sha": sh.get("__role__:symptom_witness", ""),
         "pbt_sha": sh.get("__role__:blind_pbt", ""),
         "prebuild_sha": sh.get("__role__:mutant_prebuild", ""),
@@ -6154,6 +8278,8 @@ def _compute_synth_ctx_key(
     harness_fp: str,
     baseline_pbt_count: int,
     policy_fp: str = "",
+    fallback_pkg_fp: str = "",
+    verify_deps_fp: str = "",
 ) -> str:
     payload = {
         "schema_version": SYNTH_CHECKPOINT_SCHEMA_VERSION,
@@ -6164,6 +8290,8 @@ def _compute_synth_ctx_key(
         "harness_fp": harness_fp,
         "baseline_pbt_count": int(baseline_pbt_count),
         "policy_fp": policy_fp,
+        "fallback_pkg_fp": fallback_pkg_fp,
+        "verify_deps_fp": verify_deps_fp,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -6311,6 +8439,22 @@ def _estimate_remaining_synth_sec(
     return overhead + float(rem) * eff_wall_per_mut
 
 
+def _synth_resume_advice(estimate: float, telemetry: dict, base_sec: float, timings: dict) -> tuple[str, int, list[str]]:
+    budget = 1800 if estimate > 3600 else 0
+    tail = float(telemetry.get("p90_core_sec") or 0)
+    watchdog = _recommended_watchdog_timeout_ms(30 + base_sec + budget + tail if budget else estimate)
+    samples = int(telemetry.get("evaluated_count") or 0)
+    lines = [f"SYNTH_COST: samples={samples} remaining_hours={estimate / 3600:.2f} "
+             f"estimate={'preliminary' if samples < 30 else 'measured_rate'}"]
+    slow = sorted(((float(t), name) for name, t in timings.items() if name.startswith("wo_")), reverse=True)
+    if slow:
+        lines.append(f"VERIFY_BASELINE: scripts={len(slow)} serial_sec={sum(t for t, _ in slow):.2f} slowest=" +
+                     ", ".join(f"{name}:{t:.2f}s" for t, name in slow[:4]))
+    if budget:
+        lines.append(f"SYNTH_SLICE: dispatch_budget_sec={budget} prechecks and in-flight completion are additional")
+    return (f" --time-budget {budget}" if budget else ""), watchdog, lines
+
+
 def _recommended_watchdog_timeout_ms(
     est_sec: float,
     safety_factor: float = 1.8,
@@ -6356,6 +8500,8 @@ def _load_synth_checkpoint_granular(
     ckpt_path: Path,
     expected_ctx_key: str,
     expected_base_ctx_key: str,
+    expected_verify_env_fp: str,
+    expected_verify_deps_fp: str,
 ) -> tuple[dict | None, str]:
     """加载 synth 断点：全匹配返 ('exact')；仅局部 wo_*_verify 或 diff_mutator 变动时返 ('partial') 供按脚本无损复用。"""
     if not ckpt_path.is_file():
@@ -6376,8 +8522,22 @@ def _load_synth_checkpoint_granular(
     for entry in results.values():
         if not isinstance(entry, dict) or entry.get("verdict") not in _VALID_MUTANT_VERDICTS:
             return None, "miss"
+    if not isinstance(data.get("verify_script_deps"), dict):
+        return None, "miss"
+    if (
+        not isinstance(data.get("verify_env_fp"), str)
+        or not data.get("verify_env_fp")
+        or data.get("verify_env_fp") != expected_verify_env_fp
+    ):
+        return None, "miss"
     if data.get("ctx_key") == expected_ctx_key:
-        return data, "exact"
+        if (
+            isinstance(data.get("verify_deps_fp"), str)
+            and data.get("verify_deps_fp")
+            and data.get("verify_deps_fp") == expected_verify_deps_fp
+        ):
+            return data, "exact"
+        return None, "miss"
     if (
         expected_base_ctx_key
         and data.get("base_ctx_key") == expected_base_ctx_key
@@ -6515,7 +8675,19 @@ def load_synth_checkpoint_summary(change_dir, repo_root=None) -> dict | None:
             return None
         if any(not isinstance(v, dict) or v.get("verdict") not in _VALID_MUTANT_VERDICTS for v in results.values()):
             return None
+        old_sdeps = data.get("verify_script_deps")
+        if not isinstance(old_sdeps, dict):
+            return None
+        has_go_script = any(isinstance(v, dict) and v.get("kind") == "go_test" for v in old_sdeps.values())
+        cur_go_ver = _get_go_toolchain_version(eph_root) if has_go_script else ""
+        cur_verify_env_fp = _compute_verify_env_fingerprint(
+            _collect_effective_go_env(eph_root), go_version=cur_go_ver
+        )
+        if data.get("verify_env_fp") != cur_verify_env_fp:
+            return None
         if data.get("harness_fp") == harness_fp:
+            if not (isinstance(data.get("verify_deps_fp"), str) and data.get("verify_deps_fp")):
+                return None
             usable_results = results
         else:
             old_sh = data.get("script_hashes")
@@ -6553,6 +8725,8 @@ def load_synth_checkpoint_summary(change_dir, repo_root=None) -> dict | None:
             "invalid": max(0, completed - killed - survived),
             "base_suite_elapsed_sec": float(data.get("base_suite_elapsed_sec") or 0.0),
             "telemetry": telemetry,
+            "script_baseline_sec": data.get("script_baseline_sec") or {},
+            "fallback_bound": bool(data.get("fallback_pkg_fp")),
             "updated_at": str(data.get("updated_at") or ""),
         }
     except Exception:
@@ -6747,6 +8921,7 @@ def _run_mutation_suite_on_scratch(
     prebuild_script: Path | None = None,
     mut_file: str = "",
     fallback_pkg_cmd: tuple[str, list[str], str] | None = None,
+    screen: bool = False,
 ) -> tuple[bool, str]:
     passed_names: list[str] = []
     anomalies: list[tuple[str, str]] = []
@@ -6830,7 +9005,12 @@ def _run_mutation_suite_on_scratch(
             )
             frc, fout, ferr = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
-            frc, fout, ferr = 124, (exc.stdout or ""), f"TIMEOUT after {fb_to}s"
+            out_raw = exc.stdout
+            if isinstance(out_raw, bytes):
+                fout = out_raw.decode("utf-8", errors="replace")
+            else:
+                fout = out_raw or ""
+            frc, ferr = 124, f"TIMEOUT after {fb_to}s"
         except OSError as exc:
             frc, fout, ferr = 126, "", f"EXEC_ERROR: {exc}"
         if timings_out is not None:
@@ -6896,7 +9076,9 @@ def _run_mutation_suite_on_scratch(
             ordered_calls.append(("verify", vscript))
         if fallback_pkg_cmd is not None:
             ordered_calls.append(("fallback_pkg", None))
-        if script_timings is not None:
+        if screen:
+            pass
+        elif script_timings is not None:
             tail_checks: list[tuple[float, int, str, str, Path | None]] = []
             for vscript in (unmatched_scripts or []):
                 tail_checks.append((float(script_timings.get(vscript.name, 5.0)), 0, vscript.name, "verify", vscript))
@@ -7617,25 +9799,32 @@ def cmd_synth(
     pilot_count: int | None = None,
     time_budget_sec: float | None = None,
     resource_sampler=None,
+    screen: bool = False,
 ) -> tuple[int, list[str], str]:
     """执行盲对抗合成与三大语言无关校准器，产出 .osmp/counterexamples.json（支持试跑校准与断点续跑）。"""
     import logical_view  # lazy import to avoid circular dependency
 
     t_cmd0 = time.monotonic()
+    if screen and pilot_count is None:
+        pilot_count = DEFAULT_SYNTH_PILOT_SIZE
     if time_budget_sec is None:
         raw_budget = os.environ.get("OSMP_SYNTH_TIME_BUDGET_SEC", "").strip()
         if raw_budget:
             try:
                 parsed_b = float(raw_budget)
-                if parsed_b > 0:
-                    time_budget_sec = parsed_b
+                if not math.isfinite(parsed_b) or parsed_b <= 0:
+                    raise ValueError
+                time_budget_sec = parsed_b
             except ValueError:
-                pass
+                msg = "OSMP_SYNTH_TIME_BUDGET_SEC must be a finite positive number"
+                return 2, [msg], msg + "\n"
     cdir = Path(change_dir).resolve()
     repo = _infer_repo_root(cdir, repo_root)
     rel_cdir = _rel_change(cdir, repo)
     lines: list[str] = []
     mode_tag = f"pilot={pilot_count}" if (pilot_count is not None and pilot_count > 0) else "full"
+    if screen:
+        mode_tag = f"screen={pilot_count}"
     budget_tag = f" time_budget={time_budget_sec:.1f}s" if (time_budget_sec is not None and time_budget_sec > 0) else ""
     print(f"SYNTH_PROGRESS phase=start mode={mode_tag}{budget_tag} change_dir={cdir}", flush=True)
 
@@ -8332,15 +10521,19 @@ def cmd_synth(
                 if nt and nt not in covered_touch_files and nt not in missing_files:
                     missing_files.append(nt)
         validated_pkg_specs: dict[str, tuple[str, list[str], str] | None] = {}
+        go_mod_cache: dict[Path, dict] = {}
         for mf in missing_files:
-            fb_spec = _discover_fallback_pkg_test_for_file(tree_scratch_proj, mf)
+            if Path(mf).suffix.lower() == ".go":
+                fb_spec = _discover_fallback_pkg_test_for_file(tree_scratch_proj, mf, _go_mod_cache=go_mod_cache)
+            else:
+                fb_spec = _discover_fallback_pkg_test_for_file(tree_scratch_proj, mf)
             if fb_spec is None:
                 continue
             fb_tag, fb_argv, fb_cwd_rel = fb_spec
             if fb_tag not in validated_pkg_specs:
                 fb_cwd = tree_scratch_proj if fb_cwd_rel in ("", ".") else (tree_scratch_proj / fb_cwd_rel)
+                resolved_fb: tuple[str, list[str], str] | None = None
                 try:
-                    fb_t0 = time.monotonic()
                     fb_proc = subprocess.run(
                         fb_argv,
                         cwd=str(fb_cwd),
@@ -8350,14 +10543,42 @@ def cmd_synth(
                         timeout=60,
                         env=sandbox_env(eph_root),
                     )
-                    if fb_proc.returncode == 0:
-                        validated_pkg_specs[fb_tag] = fb_spec
-                    else:
-                        validated_pkg_specs[fb_tag] = None
+                    if fb_proc.returncode == 0 and not _is_go_no_test_files_only(fb_argv, fb_proc.stdout):
+                        resolved_fb = fb_spec
                 except (subprocess.TimeoutExpired, OSError):
-                    validated_pkg_specs[fb_tag] = None
-            if validated_pkg_specs.get(fb_tag) is not None:
-                fallback_pkg_by_file[mf] = fb_spec
+                    resolved_fb = None
+                if (
+                    resolved_fb is None
+                    and len(fb_argv) > 4
+                    and fb_argv[0] == "go"
+                    and fb_argv[1] == "test"
+                ):
+                    prefix = list(fb_argv[:3])
+                    pkg_args = list(fb_argv[3:])
+                    green_pkgs: list[str] = []
+                    for pa in pkg_args:
+                        single_argv = [*prefix, pa]
+                        try:
+                            sp_proc = subprocess.run(
+                                single_argv,
+                                cwd=str(fb_cwd),
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                timeout=60,
+                                env=sandbox_env(eph_root),
+                            )
+                            if sp_proc.returncode == 0 and not _is_go_no_test_files_only(single_argv, sp_proc.stdout):
+                                green_pkgs.append(pa)
+                        except (subprocess.TimeoutExpired, OSError):
+                            continue
+                    if green_pkgs:
+                        green_tag = f"fallback_pkg:go:{fb_cwd_rel}:{','.join(green_pkgs)}"
+                        resolved_fb = (green_tag, [*prefix, *green_pkgs], fb_cwd_rel)
+                validated_pkg_specs[fb_tag] = resolved_fb
+            chosen_fb = validated_pkg_specs.get(fb_tag)
+            if chosen_fb is not None:
+                fallback_pkg_by_file[mf] = chosen_fb
         if fallback_pkg_by_file:
             calibration["fallback_pkg_tests"] = sorted({v[0] for v in fallback_pkg_by_file.values()})
 
@@ -8799,8 +11020,16 @@ def cmd_synth(
 
     sorted_mutants = sorted(validated_mutants, key=_locality_sort_key)
     mut_keys = [_mutant_content_key(m["file"], m["patch_text"]) for m in sorted_mutants]
-    reverse_impact_map = _build_reverse_file_impact_map(
-        cand_graph, repo=tree_scratch_proj, plan=plan, pkg_dag=pkg_dag
+    verify_dep_plan, verify_script_deps_meta = _analyze_verify_script_deps(
+        tree_scratch_proj, eph_root, verify_scripts
+    )
+    has_go_verify_script = any(v.get("kind") == "go_test" for v in verify_script_deps_meta.values())
+    verify_go_version = _get_go_toolchain_version(eph_root) if has_go_verify_script else ""
+    verify_env_fp = _compute_verify_env_fingerprint(
+        _collect_effective_go_env(eph_root), go_version=verify_go_version
+    )
+    verify_deps_fp = _compute_verify_deps_fingerprint(
+        verify_script_deps_meta, verify_env_fp=verify_env_fp
     )
     harness_fp = _compute_harness_fingerprint(
         verify_scripts, sym_script, pbt_script, mutator_script, prebuild_script=prebuild_script
@@ -8808,17 +11037,34 @@ def cmd_synth(
     cur_script_hashes = _compute_harness_script_hashes(
         verify_scripts, sym_script, pbt_script, mutator_script, prebuild_script=prebuild_script
     )
+    fallback_pkg_fp = _compute_fallback_pkg_fingerprint(allow_fallback_pkg, fallback_pkg_by_file)
     ctx_key = _compute_synth_ctx_key(
-        cand_sha, base_commit, plan_sha, harness_fp, baseline_pbt_count, policy_fp=policy_fp
+        cand_sha,
+        base_commit,
+        plan_sha,
+        harness_fp,
+        baseline_pbt_count,
+        policy_fp=policy_fp,
+        fallback_pkg_fp=fallback_pkg_fp,
+        verify_deps_fp=verify_deps_fp,
     )
     base_ctx_key = _compute_synth_base_ctx_key(
-        cand_sha, base_commit, plan_sha, baseline_pbt_count, policy_fp=policy_fp, script_hashes=cur_script_hashes
+        cand_sha,
+        base_commit,
+        plan_sha,
+        baseline_pbt_count,
+        policy_fp=policy_fp,
+        script_hashes=cur_script_hashes,
+        fallback_pkg_fp=fallback_pkg_fp,
+        verify_env_fp=verify_env_fp,
     )
     ckpt_path = _synth_checkpoint_path(eph_root)
 
     _cleanup_stale_worker_worktrees(repo, eph_root, dirs["cache"])
 
-    prev_ckpt, ckpt_mode = _load_synth_checkpoint_granular(ckpt_path, ctx_key, base_ctx_key)
+    prev_ckpt, ckpt_mode = _load_synth_checkpoint_granular(
+        ckpt_path, ctx_key, base_ctx_key, verify_env_fp, verify_deps_fp
+    )
     prev_telemetry = prev_ckpt.get("telemetry") if isinstance(prev_ckpt, dict) else None
     valid_mut_key_set = set(mut_keys)
     ckpt_results: dict[str, dict] = {}
@@ -8831,6 +11077,8 @@ def cmd_synth(
                     ckpt_results[mk] = dict(entry)
         elif ckpt_mode == "partial":
             old_sh = prev_ckpt.get("script_hashes") or {}
+            old_sdeps = prev_ckpt.get("verify_script_deps")
+            has_valid_old_sdeps = isinstance(old_sdeps, dict)
             global_names = {
                 Path(sp).name for sp in (sym_script, pbt_script, prebuild_script) if sp is not None and Path(sp).is_file()
             }
@@ -8842,6 +11090,12 @@ def cmd_synth(
                 {k for k, v in old_v_hashes.items() if cur_v_hashes.get(k) != v}
                 | {k for k in cur_v_hashes if k not in old_v_hashes}
             )
+            if has_valid_old_sdeps:
+                dep_changed_scripts = {
+                    k for k in (set(old_sdeps.keys()) | set(verify_script_deps_meta.keys()))
+                    if old_sdeps.get(k) != verify_script_deps_meta.get(k)
+                }
+                dirty_verify |= dep_changed_scripts
             partial_changed_scripts = sorted(dirty_verify)
             prev_res_map = prev_ckpt["results"]
             for idx, mk in enumerate(mut_keys):
@@ -8861,10 +11115,12 @@ def cmd_synth(
                     else:
                         partial_invalidated += 1
                 elif v == "SURVIVED":
+                    if not has_valid_old_sdeps:
+                        partial_invalidated += 1
+                        continue
                     mf = sorted_mutants[idx]["file"]
-                    mf_norm = _norm_rel(mf)
                     m_s, u_s = _order_verify_scripts_for_mutant(
-                        verify_entries, mf, impacted_files=reverse_impact_map.get(mf_norm, {mf_norm})
+                        verify_entries, mf, script_deps_map=verify_dep_plan
                     )
                     applicable_v = {s.name for s in m_s} | {s.name for s in u_s}
                     if dirty_verify.isdisjoint(applicable_v):
@@ -8911,11 +11167,30 @@ def cmd_synth(
         worktree_mb=worktree_mb,
     )
 
+    eval_sched_stats: dict = {
+        "evaluated_mutants": 0,
+        "unmatched_total_possible": 0,
+        "unmatched_scheduled": 0,
+        "unmatched_skipped_provable": 0,
+        "unmatched_kept_in_closure": 0,
+        "unmatched_kept_conservative": 0,
+        "skip_reasons": {},
+        "keep_reasons": {},
+    }
+    base_verify_schedule = _summarize_verify_schedule(verify_entries, sorted_mutants, verify_dep_plan)
+    print(
+        f"SYNTH_PROGRESS phase=verify_deps scripts={base_verify_schedule['scripts_total']} "
+        f"provable={base_verify_schedule['scripts_provable']} "
+        f"conservative={base_verify_schedule['scripts_conservative_full']} "
+        f"planned_unmatched_skipped={base_verify_schedule['planned_unmatched_skipped_provable']}/{base_verify_schedule['planned_unmatched_total_possible']}",
+        flush=True,
+    )
+
     t_synth0 = time.monotonic()
     mode_label = "pinned" if pinned_workers is not None else "adaptive"
     res0 = controller.last_resources
     print(
-        f"SYNTH_PROGRESS phase=kill mutants={len(sorted_mutants)} cached={reused_count} "
+        f"SYNTH_PROGRESS phase={'screen' if screen else 'kill'} mutants={len(sorted_mutants)} cached={reused_count} "
         f"target={len(target_indices)} workers={controller.current_workers} mode={mode_label} "
         f"cpu={res0.get('cpu_count')} load_ratio={res0.get('load_ratio')} "
         f"mem_avail_ratio={res0.get('mem_avail_ratio')} vm_pressure={res0.get('vm_pressure_level')}",
@@ -8930,6 +11205,18 @@ def cmd_synth(
     paused_by_budget = False
     interrupted_by_signal = False
     stop_requested = threading.Event()
+
+    def _build_verify_schedule_snapshot() -> dict:
+        snap = dict(base_verify_schedule)
+        snap["evaluated_mutants"] = int(eval_sched_stats["evaluated_mutants"])
+        snap["evaluated_unmatched_total_possible"] = int(eval_sched_stats["unmatched_total_possible"])
+        snap["evaluated_unmatched_scheduled"] = int(eval_sched_stats["unmatched_scheduled"])
+        snap["evaluated_unmatched_skipped_provable"] = int(eval_sched_stats["unmatched_skipped_provable"])
+        snap["evaluated_unmatched_kept_in_closure"] = int(eval_sched_stats["unmatched_kept_in_closure"])
+        snap["evaluated_unmatched_kept_conservative"] = int(eval_sched_stats["unmatched_kept_conservative"])
+        snap["evaluated_skip_reasons"] = dict(sorted(eval_sched_stats["skip_reasons"].items()))
+        snap["evaluated_keep_reasons"] = dict(sorted(eval_sched_stats["keep_reasons"].items()))
+        return snap
 
     def _build_ckpt_payload(run_wall_sec: float, eval_n: int) -> tuple[dict, dict]:
         obs_w = max(1, controller.current_workers)
@@ -8957,6 +11244,11 @@ def cmd_synth(
             "schema_version": SYNTH_CHECKPOINT_SCHEMA_VERSION,
             "taxonomy_version": SYNTH_VERDICT_TAXONOMY_VERSION,
             "policy_fp": policy_fp,
+            "fallback_pkg_fp": fallback_pkg_fp,
+            "verify_env_fp": verify_env_fp,
+            "verify_deps_fp": verify_deps_fp,
+            "verify_script_deps": verify_script_deps_meta,
+            "verify_schedule": _build_verify_schedule_snapshot(),
             "ctx_key": ctx_key,
             "base_ctx_key": base_ctx_key,
             "cand_sha": cand_sha,
@@ -8974,6 +11266,8 @@ def cmd_synth(
         return payload, tel
 
     def _flush_checkpoint(run_wall_sec: float, eval_n: int) -> dict:
+        if screen:
+            return {}
         payload, tel = _build_ckpt_payload(run_wall_sec, eval_n)
         try:
             _save_synth_checkpoint(ckpt_path, payload)
@@ -8981,7 +11275,7 @@ def cmd_synth(
             pass
         return tel
 
-    def _eval_mutant(idx: int, slot: tuple[int, Path, dict, Path, dict[str, Path]]) -> tuple[int, str, float, str, str]:
+    def _eval_mutant(idx: int, slot: tuple[int, Path, dict, Path, dict[str, Path]]) -> tuple[int, str, float, str, str, dict | None]:
         _slot_id, w_proj, w_snap, w_pbt_dir, w_slot_dirs = slot
         mut = sorted_mutants[idx]
         t_m0 = time.monotonic()
@@ -9013,19 +11307,22 @@ def cmd_synth(
                     ]
                     proc = subprocess.run(apply_cmd, capture_output=True, text=True)
                     if proc.returncode != 0:
-                        return idx, "APPLY_FAILED", time.monotonic() - t_m0, "apply_failed", (proc.stderr or proc.stdout).strip()[:300]
+                        return idx, "APPLY_FAILED", time.monotonic() - t_m0, "apply_failed", (proc.stderr or proc.stdout).strip()[:300], None
                     if target_fp.is_file():
                         _bump_file_mtime_monotonic(target_fp)
                 if not mut.get("pre_syn_ok", True):
-                    return idx, "COMPILE_ERROR", time.monotonic() - t_m0, "syntax_check", str(mut.get("pre_syn_err") or "COMPILE_ERROR")
+                    return idx, "COMPILE_ERROR", time.monotonic() - t_m0, "syntax_check", str(mut.get("pre_syn_err") or "COMPILE_ERROR"), None
                 verdict = "SURVIVED"
                 killer_tag = ""
                 suite_reason = ""
+                sched_stats: dict | None = None
                 if sym_script is not None:
+                    sched_stats = {}
                     matched_s, unmatched_s = _order_verify_scripts_for_mutant(
                         verify_entries,
                         mut["file"],
-                        impacted_files=reverse_impact_map.get(mut_rel, {mut_rel}),
+                        script_deps_map=verify_dep_plan,
+                        stats_out=sched_stats,
                     )
                     cur_cpu = int(controller.last_resources.get("cpu_count") or host_cpu_count)
                     per_worker_jobs = _compute_per_worker_build_jobs(cur_cpu, controller.current_workers)
@@ -9058,12 +11355,13 @@ def cmd_synth(
                         prebuild_script=prebuild_script,
                         mut_file=mut["file"],
                         fallback_pkg_cmd=fallback_pkg_by_file.get(mut_rel),
+                        screen=screen,
                     )
                     verdict = str(mut_detail.get("verdict") or ("SURVIVED" if suite_passed else "KILLED"))
                     if verdict not in _VALID_MUTANT_VERDICTS:
                         verdict = "UNRELATED_ERROR"
                     killer_tag = str(mut_detail.get("killer") or ("" if verdict == "SURVIVED" else verdict.lower()))
-                return idx, verdict, time.monotonic() - t_m0, killer_tag, suite_reason
+                return idx, verdict, time.monotonic() - t_m0, killer_tag, suite_reason, sched_stats
             finally:
                 _restore_scratch_files(w_proj, [mut["file"]], w_snap, tree_base_proj)
         finally:
@@ -9156,7 +11454,18 @@ def cmd_synth(
                     )
                     for fut in done_set:
                         in_flight.pop(fut, None)
-                        r_idx, verdict, core_sec, killer_tag, detail_reason = fut.result()
+                        r_idx, verdict, core_sec, killer_tag, detail_reason, sched_st = fut.result()
+                        if isinstance(sched_st, dict):
+                            eval_sched_stats["evaluated_mutants"] += 1
+                            eval_sched_stats["unmatched_total_possible"] += int(sched_st.get("unmatched_total_possible", 0))
+                            eval_sched_stats["unmatched_scheduled"] += int(sched_st.get("unmatched_scheduled", 0))
+                            eval_sched_stats["unmatched_skipped_provable"] += int(sched_st.get("unmatched_skipped_provable", 0))
+                            eval_sched_stats["unmatched_kept_in_closure"] += int(sched_st.get("unmatched_kept_in_closure", 0))
+                            eval_sched_stats["unmatched_kept_conservative"] += int(sched_st.get("unmatched_kept_conservative", 0))
+                            for sk, sv in (sched_st.get("skip_reasons") or {}).items():
+                                eval_sched_stats["skip_reasons"][sk] = eval_sched_stats["skip_reasons"].get(sk, 0) + int(sv)
+                            for kk, kv in (sched_st.get("keep_reasons") or {}).items():
+                                eval_sched_stats["keep_reasons"][kk] = eval_sched_stats["keep_reasons"].get(kk, 0) + int(kv)
                         results_by_idx[r_idx] = verdict
                         m_obj = sorted_mutants[r_idx]
                         ckpt_results[mut_keys[r_idx]] = {
@@ -9194,6 +11503,10 @@ def cmd_synth(
                             or (now_ts - last_log_ts) >= 10.0
                             or evaluated_now == len(target_indices)
                         ):
+                            if screen:
+                                print(f"SYNTH_PROGRESS phase=screen sampled={evaluated_now}/{len(target_indices)}", flush=True)
+                                last_log_ts = now_ts
+                                continue
                             cur_done = len(results_by_idx)
                             cur_killed = sum(1 for v in results_by_idx.values() if v == "KILLED")
                             cur_survived = sum(1 for v in results_by_idx.values() if v == "SURVIVED")
@@ -9230,11 +11543,27 @@ def cmd_synth(
                 shutil.rmtree(pbt_dir, ignore_errors=True)
 
     run_wall_sec = max(0.0, time.monotonic() - t_synth0)
+    if screen:
+        rows = [ckpt_results[mut_keys[i]] for i in target_indices if i in results_by_idx]
+        hits = sum(row["verdict"] == "KILLED" for row in rows)
+        errors = sum(row["verdict"] not in _SCORABLE_MUTANT_VERDICTS for row in rows)
+        report = [
+            "SYNTH: SCREEN_ONLY",
+            f"SCREEN_EVALUATED: {len(rows)}/{len(target_indices)} hits={hits} deferred={len(rows)-hits-errors} errors={errors}",
+            f"SCREEN_WALL_SEC: {run_wall_sec:.2f}",
+            "SCREEN_SCOPE: matched + fallback only; diagnostic, no checkpoint or final verdict",
+        ]
+        for row in rows:
+            label = {"KILLED": "HIT", "SURVIVED": "DEFERRED"}.get(row["verdict"], row["verdict"])
+            report.append(f"SCREEN_SAMPLE: {row['id']} {row['file']}:{row['line']} {label} {row['core_sec']:.2f}s {row['killer']}")
+        report.append(f"NEXT: bash {shlex.quote(str(Path(_SCRIPTS_DIR) / 'validate.sh'))} osmp synth {shlex.quote(str(cdir))} --pilot")
+        return (143 if interrupted_by_signal else int(bool(errors))), lines, "\n".join(report) + "\n"
     final_telemetry = (
         _flush_checkpoint(run_wall_sec, evaluated_now)
         if sorted_mutants
         else _build_ckpt_payload(run_wall_sec, evaluated_now)[1]
     )
+    calibration["verify_schedule"] = _build_verify_schedule_snapshot()
 
     if len(results_by_idx) < len(sorted_mutants):
         done_n = len(results_by_idx)
@@ -9253,7 +11582,9 @@ def cmd_synth(
             final_telemetry,
             base_suite_elapsed_sec=base_suite_elapsed_sec,
         )
-        rec_timeout_ms = _recommended_watchdog_timeout_ms(est_rem_sec, safety_factor=1.8, floor_sec=300.0)
+        resume_args, rec_timeout_ms, cost_lines = _synth_resume_advice(
+            est_rem_sec, final_telemetry, base_suite_elapsed_sec, base_script_timings
+        )
         obs_w = int(final_telemetry.get("observed_workers") or controller.current_workers)
         peak_w = int(final_telemetry.get("peak_workers") or controller.peak_workers)
         min_w = int(final_telemetry.get("min_workers") or controller.min_workers)
@@ -9307,9 +11638,10 @@ def cmd_synth(
                 f"(workers={obs_w}, peak={peak_w}, min={min_w}, scale_up={controller.scale_up_events}, scale_down={controller.scale_down_events})"
             ),
             f"ESTIMATED_REMAINING_SEC: {int(round(est_rem_sec))}",
+            *cost_lines,
             f"EXEC_HINT: background=true, timeout_ms={rec_timeout_ms}, env=PYTHONUNBUFFERED=1, OSMP_SYNTH_WORKERS={worker_desc}",
             "EXEC_NOTE: completed mutants are persisted in reusable checkpoint (fixing single wo_*_verify or diff_mutator preserves unaffected KILLED checkpoints); timeout_ms has no artificial cap",
-            f"NEXT: bash {shlex.quote(str(Path(_SCRIPTS_DIR) / 'validate.sh'))} osmp synth {shlex.quote(str(cdir))}",
+            f"NEXT: bash {shlex.quote(str(Path(_SCRIPTS_DIR) / 'validate.sh'))} osmp synth {shlex.quote(str(cdir))}{resume_args}",
         ]
         if pilot_hygiene_bad:
             fail(
@@ -9460,14 +11792,34 @@ def cmd_synth(
         and (scorable_killed == 0 or (min_kill_rate is not None and kill_rate is not None and kill_rate + 1e-9 < min_kill_rate))
     )
 
+    surviving_records: list[tuple[tuple, dict]] = []
     for idx in valid_mutants_idx:
         if results_by_idx[idx] != "SURVIVED":
             continue
         mut = sorted_mutants[idx]
         matched_cp = _match_critical_port_for_mutant(mut, eff_policy["critical_ports"], plan, cand_syms_by_file)
+        is_orphan_soft = (not matched_cp) and bool(reachable_valid_idx) and _in_orphan_span(mut)
+        fb_entry = fallback_pkg_by_file.get(_norm_rel(mut["file"]))
+        fallback_cmd_desc = ""
+        if fb_entry is not None:
+            _fb_tag, fb_argv, fb_cwd_rel = fb_entry
+            cmd_str = " ".join(shlex.quote(a) for a in fb_argv)
+            fallback_cmd_desc = f"(cd {shlex.quote(fb_cwd_rel)} && {cmd_str})" if fb_cwd_rel not in ("", ".") else cmd_str
+        advice = _build_surviving_mutant_advice(
+            mut,
+            is_orphan=is_orphan_soft,
+            fallback_cmd_desc=fallback_cmd_desc,
+        )
+        advice_fields = {
+            "signal_priority": advice["signal_priority"],
+            "signal_tier": advice["signal_tier"],
+            "mutant_category": advice["mutant_category"],
+            "equivalence_risk": advice["equivalence_risk"],
+            "equivalence_reasons": advice["equivalence_reasons"],
+            "test_suggestion": advice["test_suggestion"],
+        }
         if matched_cp:
-            counterexamples.append({
-                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+            ce_item = {
                 "kind": "SURVIVING_MUTANT",
                 "severity": "blocking",
                 "escalation": "agent_repair",
@@ -9480,15 +11832,15 @@ def cmd_synth(
                 "patch_diff": mut["patch_text"],
                 "base_output": "expected: verification suite fails on critical port mutant",
                 "cand_output": "actual: verification suite passed (critical port mutant survived)",
-            })
-        elif reachable_valid_idx and _in_orphan_span(mut):
-            counterexamples.append({
-                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+                **advice_fields,
+            }
+        elif is_orphan_soft:
+            ce_item = {
                 "kind": "SURVIVING_MUTANT",
                 "severity": "soft",
                 "escalation": "engineering",
                 "auto_disposition": "engineering_coverage_ledger",
-                "default_waive_reason": "不可达孤岛符号内的变异体幸存，已自动归入工程覆盖附录账本",
+                "default_waive_reason": advice["waive_reason"],
                 "mutant_id": mut["id"],
                 "file": mut["file"],
                 "line": mut["line"],
@@ -9497,10 +11849,10 @@ def cmd_synth(
                 "patch_diff": mut["patch_text"],
                 "base_output": "expected: verification suite fails on mutant",
                 "cand_output": "actual: verification suite passed (mutant survived)",
-            })
+                **advice_fields,
+            }
         elif escalate_mutants:
-            counterexamples.append({
-                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+            ce_item = {
                 "kind": "SURVIVING_MUTANT",
                 "severity": "blocking",
                 "escalation": "agent_repair",
@@ -9512,24 +11864,62 @@ def cmd_synth(
                 "patch_diff": mut["patch_text"],
                 "base_output": "expected: verification suite fails on mutant",
                 "cand_output": "actual: verification suite passed (mutant survived)",
-            })
+                **advice_fields,
+            }
         else:
-            counterexamples.append({
-                "id": f"CE-MUT-{len(counterexamples) + 1:03d}",
+            ce_item = {
                 "kind": "SURVIVING_MUTANT",
                 "severity": "soft",
                 "escalation": "engineering",
                 "auto_disposition": "engineering_coverage_ledger",
-                "default_waive_reason": "局部快验未锁死的细粒度分支或常量微调，已自动归入工程覆盖附录账本",
+                "default_waive_reason": advice["waive_reason"],
                 "mutant_id": mut["id"],
                 "file": mut["file"],
                 "line": mut["line"],
-                "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存（验证套件假绿或存在冗余死分支）",
+                "summary": f"Diff 变异体 {mut['id']} ({mut['file']}:{mut['line']}) 幸存（{advice['mutant_category']} / 等价风险:{advice['equivalence_risk']}）",
                 "repro_input": mut["patch_text"],
                 "patch_diff": mut["patch_text"],
                 "base_output": "expected: verification suite fails on mutant",
                 "cand_output": "actual: verification suite passed (mutant survived)",
+                **advice_fields,
+            }
+        is_blocking = bool(matched_cp or (escalate_mutants and not is_orphan_soft))
+        sort_key = (
+            0 if matched_cp else 1,
+            0 if is_blocking else 1,
+            1 if is_orphan_soft else 0,
+            int(advice["signal_priority"]),
+            _EQUIV_RISK_RANK.get(advice["equivalence_risk"], 0),
+            str(mut["file"]),
+            int(mut["line"]),
+            str(mut["id"]),
+        )
+        surviving_records.append((sort_key, ce_item))
+
+    surviving_records.sort(key=lambda pair: pair[0])
+    surviving_signal_counts = {"high": 0, "medium": 0, "low": 0}
+    surviving_equiv_counts = {"none": 0, "low": 0, "medium": 0, "high": 0}
+    surviving_test_suggestions: list[dict] = []
+    for _sk, ce_item in surviving_records:
+        ordered_ce = {"id": f"CE-MUT-{len(counterexamples) + 1:03d}", **ce_item}
+        counterexamples.append(ordered_ce)
+        st = str(ce_item.get("signal_tier") or "medium")
+        surviving_signal_counts[st] = surviving_signal_counts.get(st, 0) + 1
+        er = str(ce_item.get("equivalence_risk") or "none")
+        surviving_equiv_counts[er] = surviving_equiv_counts.get(er, 0) + 1
+        if len(surviving_test_suggestions) < 10:
+            surviving_test_suggestions.append({
+                "mutant_id": ce_item["mutant_id"],
+                "file": ce_item["file"],
+                "line": ce_item["line"],
+                "signal_tier": st,
+                "mutant_category": ce_item["mutant_category"],
+                "equivalence_risk": er,
+                "test_suggestion": ce_item["test_suggestion"],
             })
+    calibration["surviving_signal_counts"] = surviving_signal_counts
+    calibration["surviving_equivalence_risk_counts"] = surviving_equiv_counts
+    calibration["surviving_test_suggestions"] = surviving_test_suggestions
 
     if pinned_workers is not None:
         reported_workers = min(pinned_workers, max(1, len(sorted_mutants)))
@@ -9656,14 +12046,23 @@ def cmd_synth(
         f"osmp:盲对抗合成与三大校准完成 counterexamples={len(counterexamples)} mutants={killed}/{len(valid_mutants_idx)}",
         "osmp:对抗合成完成",
     )
-    summary = "\n".join([
+    summary_lines = [
         "SYNTH: OK",
         f"CHANGE: {plan['change']}",
         f"CAND_TREE_SHA256: {cand_sha}",
         f"COUNTEREXAMPLES: {len(counterexamples)}",
         f"MUTANTS_KILLED: {killed}/{len(valid_mutants_idx)}",
-        *lines,
-    ]) + "\n"
+    ]
+    if survived > 0:
+        summary_lines.append(
+            f"SURVIVING_TRIAGE: high={surviving_signal_counts['high']} "
+            f"medium={surviving_signal_counts['medium']} "
+            f"low={surviving_signal_counts['low']} "
+            f"equiv_high={surviving_equiv_counts['high']} "
+            f"equiv_medium={surviving_equiv_counts['medium']}"
+        )
+    summary_lines.extend(lines)
+    summary = "\n".join(summary_lines) + "\n"
     return 0, lines, summary
 
 

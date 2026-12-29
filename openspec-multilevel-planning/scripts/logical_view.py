@@ -5125,6 +5125,17 @@ _MODEL_WORKBENCH_CSS = """
   #osmp-model-workbench h2 { margin: 0 0 8px; font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
   #osmp-model-workbench h3 { margin: 0 0 6px; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
   .osmp-wb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; max-width: 100%; }
+  #osmp-model-workbench [hidden] { display: none !important; }
+  #osmp-discovery { margin: 12px 0 18px; border-left: 4px solid #0d9488; }
+  #osmp-discovery details { border-top: 1px solid #94a3b866; padding: 10px 0; }
+  #osmp-discovery summary { cursor: pointer; font-weight: 600; }
+  #osmp-discovery p { margin: 8px 0; white-space: pre-wrap; }
+  #osmp-model-workbench :is(.osmp-wb-meta,.osmp-wb-label,.osmp-wb-input,.osmp-wb-select,.osmp-wb-textarea,.osmp-wb-chip,.osmp-wb-btn,.osmp-wb-primary,.osmp-wb-result) { font-size: 14px; line-height: 1.5; }
+  #osmp-model-workbench h3 { font-size: 16px; }
+  #osmp-model-workbench :is(input,select,textarea,code) { min-width: 0; box-sizing: border-box; }
+  #osmp-search { flex: 1 1 230px; }
+  #osmp-evidence-filter { width: auto; }
+  #osmp-fb-cmd-preview:empty { display: none; }
   .osmp-wb-grid {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
     gap: 12px; width: 100%;
@@ -5238,7 +5249,7 @@ _MODEL_WORKBENCH_JS = r"""
   var OBJECTS = NAV.objects || {};
   var CHAINS = NAV.roundtrip_chains || [];
   var OBJECT_HASHES = DATA.object_hashes || {};
-  var STORAGE_KEY = "osmp:model:" + (DATA.mode || "project") + ":" + (DATA.model_revision || "none");
+  var STORAGE_KEY = JSON.stringify(["osmp:model", DATA.root, DATA.change_dir, DATA.mode, DATA.model_revision, DATA.target_revision]);
   var KIND_LABELS = {
     scenario: "场景",
     mechanism: "机制",
@@ -5253,20 +5264,23 @@ _MODEL_WORKBENCH_JS = r"""
   var state = {
     focusId: DATA.initial_focus_id || "",
     activeLayer: "overview",
+    drafts: new Map(),
     history: [],
     stale: false,
-    feedbackLog: []
+    feedbackLog: (DATA.feedback || []).map(function (entry) { return Object.assign({status: "已记录"}, entry); })
   };
   try {
     var saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-    if (saved && Array.isArray(saved.feedbackLog)) {
-      state.feedbackLog = saved.feedbackLog.slice(-20);
+    if (!LIVE && saved && Array.isArray(saved.feedbackLog)) {
+      state.feedbackLog.push.apply(state.feedbackLog, saved.feedbackLog.slice(-20));
     }
   } catch (_e) {}
 
   function saveLocal() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ feedbackLog: state.feedbackLog.slice(-20) }));
+      if (!LIVE) localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        feedbackLog: state.feedbackLog.filter(function (item) { return item.status === "离线待执行"; }).slice(-20)
+      }));
     } catch (_e) {}
   }
 
@@ -5421,10 +5435,46 @@ _MODEL_WORKBENCH_JS = r"""
     return btn;
   }
 
+  var selector = document.getElementById("osmp-object-select");
+  var search = document.getElementById("osmp-search");
+  var filter = document.getElementById("osmp-evidence-filter");
+  var options = Array.from(selector.options);
+  if (!options.length) {
+    selector.parentElement.hidden = true;
+    document.getElementById("osmp-question-chips").hidden = true;
+    document.getElementById("osmp-fork-highlights").hidden = true;
+    document.getElementById("osmp-roundtrip-chain").previousElementSibling.hidden = true;
+    document.getElementById("osmp-feedback-panel").hidden = true;
+    document.getElementById("osmp-hierarchy-expand").hidden = true;
+  }
+  function filterObjects() {
+    var term = search.value.trim().toLowerCase();
+    var matches = options.filter(function (opt) {
+      var obj = OBJECTS[opt.value];
+      return (!filter.value || obj.evidence_status === filter.value) &&
+        [opt.text, obj.path, obj.detail].join(" ").toLowerCase().includes(term);
+    });
+    selector.replaceChildren.apply(selector, matches);
+    selector.disabled = !matches.length;
+    document.getElementById("osmp-match-count").textContent = matches.length + " 个对象";
+    var keep = matches.some(function (opt) { return opt.value === state.focusId; });
+    if (!keep) selectFocus(matches.length ? matches[0].value : "", {pushHistory: true});
+    else selector.value = state.focusId;
+  }
+  search.addEventListener("input", filterObjects);
+  filter.addEventListener("change", filterObjects);
+
   function renderInspector() {
+    renderFeedbackHistory();
     var obj = OBJECTS[state.focusId] || null;
     var selectEl = document.getElementById("osmp-object-select");
-    if (selectEl && obj && selectEl.value !== obj.id) selectEl.value = obj.id;
+    if (selectEl && obj && selectEl.value !== obj.id) {
+      selectEl.value = obj.id;
+      if (!selectEl.value) {
+        search.value = filter.value = "";
+        filterObjects();
+      }
+    }
 
     var backBtn = document.getElementById("osmp-model-back-btn");
     if (backBtn) {
@@ -5447,12 +5497,12 @@ _MODEL_WORKBENCH_JS = r"""
         : "未选择模型对象";
     }
     if (fbPreviewEl) {
-      fbPreviewEl.textContent = buildOfflineFeedbackCommand();
+      fbPreviewEl.textContent = feedbackDraft();
     }
 
     if (!obj) {
-      if (titleEl) titleEl.textContent = "未选择模型对象";
-      if (metaEl) metaEl.textContent = "从上方问题入口或对象选择器选择一个对象开始联动探索。";
+      if (titleEl) titleEl.textContent = options.length ? "没有匹配的对象" : "尚未建立模型对象";
+      if (metaEl) metaEl.textContent = options.length ? "更换搜索词或证据状态后再试。" : "可先记录问题、假设和反证。建立模型对象后即可逐项批注与确认。";
       if (crumbEl) crumbEl.textContent = "";
       if (layerEl) layerEl.textContent = "";
       if (chainEl) chainEl.textContent = "";
@@ -5468,7 +5518,8 @@ _MODEL_WORKBENCH_JS = r"""
         "证据: " + (obj.evidence_label || obj.evidence_status || "缺证据"),
         "差异: " + (obj.diff_status || "unchanged")
       ];
-      if (obj.path) parts.push("源码: " + obj.path);
+      if (obj.path) parts.push("来源: " + obj.path);
+      if (obj.detail) parts.push(obj.detail);
       if (obj.arch_component_id) parts.push("架构节点: " + obj.arch_component_id);
       metaEl.textContent = parts.join(" · ");
     }
@@ -5527,7 +5578,7 @@ _MODEL_WORKBENCH_JS = r"""
           }
         }
       }
-      if (!matchedChain && CHAINS.length) matchedChain = CHAINS[0];
+      chainEl.setAttribute("aria-label", matchedChain ? "关联链路" : "当前对象没有关联链路");
       if (matchedChain && Array.isArray(matchedChain.hops)) {
         matchedChain.hops.forEach(function (hop, idx) {
           if (idx > 0) {
@@ -5546,7 +5597,7 @@ _MODEL_WORKBENCH_JS = r"""
       } else {
         var noCh = document.createElement("span");
         noCh.className = "osmp-wb-meta";
-        noCh.textContent = "当前模型暂无往返链路。";
+        noCh.textContent = "当前对象没有关联链路。";
         chainEl.appendChild(noCh);
       }
     }
@@ -5557,14 +5608,20 @@ _MODEL_WORKBENCH_JS = r"""
   }
 
   function selectFocus(oid, opts) {
-    if (!oid || !OBJECTS[oid]) return;
+    if (oid && !OBJECTS[oid]) return;
     opts = opts || {};
     if (opts.pushHistory && state.focusId && state.focusId !== oid) {
       state.history.push({ objectId: state.focusId, scrollY: window.scrollY || 0 });
     }
+    if (state.focusId !== oid) {
+      var quote = document.getElementById("osmp-fb-quote");
+      state.drafts.set(state.focusId, quote.value);
+      quote.value = state.drafts.get(oid) || "";
+      document.getElementById("osmp-fb-result").hidden = true;
+    }
     state.focusId = oid;
     renderInspector();
-    highlightDomForObject(OBJECTS[oid], !!opts.scroll);
+    if (oid) highlightDomForObject(OBJECTS[oid], !!opts.scroll);
   }
 
   function buildFeedbackPayload() {
@@ -5576,7 +5633,9 @@ _MODEL_WORKBENCH_JS = r"""
       action: actionEl ? String(actionEl.value || "annotate") : "annotate",
       object_id: oid,
       base_revision: String(DATA.model_revision || ""),
-      raw_quote: quoteEl ? String(quoteEl.value || "").trim() : "",
+      target_revision: DATA.target_revision || "",
+      review_candidate_id: DATA.review_candidate_id || "",
+      raw_quote: quoteEl ? String(quoteEl.value || "") : "",
       contributor: contribEl ? String(contribEl.value || "").trim() : "",
       mode: String(DATA.mode || "project")
     };
@@ -5586,22 +5645,8 @@ _MODEL_WORKBENCH_JS = r"""
     return payload;
   }
 
-  function buildOfflineFeedbackCommand() {
-    var p = buildFeedbackPayload();
-    var rootArg = DATA.root || "<project-root>";
-    var parts = [
-      "bash scripts/validate.sh osmp model-feedback",
-      "--root " + shSingleQuote(rootArg),
-      "--object-id " + shSingleQuote(p.object_id || "<object-id>"),
-      "--base-revision " + shSingleQuote(p.base_revision || "<revision>"),
-      "--action " + shSingleQuote(p.action || "annotate"),
-      "--contributor " + shSingleQuote(p.contributor || "<your-name>"),
-      "--raw-quote " + shSingleQuote(p.raw_quote || "<意见原话>")
-    ];
-    if (p.expected_content_sha256) {
-      parts.push("--expected-content-sha256 " + shSingleQuote(p.expected_content_sha256));
-    }
-    return parts.join(" ");
+  function feedbackDraft() {
+    return LIVE ? "" : JSON.stringify(buildFeedbackPayload(), null, 2);
   }
 
   function renderFeedbackHistory() {
@@ -5609,7 +5654,7 @@ _MODEL_WORKBENCH_JS = r"""
     if (!box) return;
     box.textContent = "";
     if (!state.feedbackLog.length) return;
-    state.feedbackLog.slice(-6).reverse().forEach(function (item) {
+    state.feedbackLog.filter(function (item) { return item.object_id === state.focusId; }).slice(-6).reverse().forEach(function (item) {
       var div = document.createElement("div");
       div.className = "osmp-wb-meta";
       div.textContent = "[" + (item.action || "-") + "] " + (item.object_id || "-") + " (" + (item.contributor || "-") + "): " + (item.raw_quote || "") + " → " + (item.status || "recorded");
@@ -5628,14 +5673,16 @@ _MODEL_WORKBENCH_JS = r"""
 
   function submitModelFeedback() {
     var p = buildFeedbackPayload();
-    var cmd = buildOfflineFeedbackCommand();
+    var cmd = feedbackDraft();
     var previewEl = document.getElementById("osmp-fb-cmd-preview");
     if (previewEl) previewEl.textContent = cmd;
     if (!p.object_id) { showFeedbackResult("请先选择一个目标模型对象。", true); return; }
     if (!p.contributor) { showFeedbackResult("请填写贡献者姓名或标识（contributor）。", true); return; }
-    if (!p.raw_quote) { showFeedbackResult("请填写原始意见或研究/替代说明（raw_quote）。", true); return; }
+    if (!p.raw_quote.trim()) { showFeedbackResult("请填写原始意见或研究/替代说明（raw_quote）。", true); return; }
 
     if (LIVE && LIVE.feedbackUrl) {
+      var submitBtn = document.getElementById("osmp-fb-submit");
+      submitBtn.disabled = true;
       fetch(LIVE.feedbackUrl, {
         method: "POST",
         headers: {
@@ -5664,9 +5711,9 @@ _MODEL_WORKBENCH_JS = r"""
         renderFeedbackHistory();
         showFeedbackResult("反馈已提交并绑定修订 " + p.base_revision.slice(0, 12) + "。", false);
       }).catch(function (err) {
-        showFeedbackResult("网络提交异常：" + err + "；已生成离线 CLI 命令。", true);
-        copyWithFallback(cmd);
-      });
+        previewEl.textContent = JSON.stringify(p, null, 2);
+        showFeedbackResult("网络异常，请核对记录后再试。下方保留了本次草稿。", true);
+      }).finally(function () { submitBtn.disabled = false; });
       return;
     }
 
@@ -5674,7 +5721,7 @@ _MODEL_WORKBENCH_JS = r"""
     saveLocal();
     renderFeedbackHistory();
     copyWithFallback(cmd);
-    showFeedbackResult("离线模式：已生成并尝试复制绑定基线修订的 CLI 反馈命令。", false);
+    showFeedbackResult("反馈尚未提交。已生成草稿，请用下方命令启动本地审阅后提交。", false);
   }
 
   function loadDeltaFrame() {
@@ -5703,7 +5750,7 @@ _MODEL_WORKBENCH_JS = r"""
     }
     if (t.id === "osmp-fb-action") {
       var prev = document.getElementById("osmp-fb-cmd-preview");
-      if (prev) prev.textContent = buildOfflineFeedbackCommand();
+      if (prev) prev.textContent = feedbackDraft();
     }
   });
 
@@ -5711,7 +5758,7 @@ _MODEL_WORKBENCH_JS = r"""
     var t = ev.target;
     if (t && (t.id === "osmp-fb-contributor" || t.id === "osmp-fb-quote")) {
       var prev = document.getElementById("osmp-fb-cmd-preview");
-      if (prev) prev.textContent = buildOfflineFeedbackCommand();
+      if (prev) prev.textContent = feedbackDraft();
     }
   });
 
@@ -5751,9 +5798,7 @@ _MODEL_WORKBENCH_JS = r"""
     if (t.id === "osmp-model-back-btn") {
       if (!state.history.length) return;
       var prev = state.history.pop();
-      state.focusId = prev.objectId;
-      renderInspector();
-      highlightDomForObject(OBJECTS[state.focusId] || null, false);
+      selectFocus(prev.objectId, {pushHistory: false, scroll: false});
       if (window.scrollTo) window.scrollTo({ top: prev.scrollY || 0, behavior: "smooth" });
       return;
     }
@@ -5789,6 +5834,7 @@ _MODEL_WORKBENCH_JS = r"""
   var fullDiffEl = document.getElementById("osmp-model-full-diff");
   if (fullDiffEl) fullDiffEl.addEventListener("toggle", function () { syncDetailsAccessibility(fullDiffEl); });
 
+  document.getElementById("osmp-fb-submit").textContent = LIVE ? "提交反馈" : "复制反馈草稿";
   syncOfflineToolsAccessibility();
   syncDetailsAccessibility(fullDiffEl);
   renderInspector();
@@ -5827,8 +5873,8 @@ def validate_model_feedback_payload(
     if valid_object_ids is not None and object_id not in valid_object_ids:
         return False, 400, f"UNKNOWN_OBJECT_ID: 未找到模型对象 {object_id}", {}
 
-    raw_quote = str(payload.get("raw_quote") or "").strip()
-    if not raw_quote:
+    raw_quote = str(payload.get("raw_quote") or "")
+    if not raw_quote.strip():
         return False, 400, "MISSING_RAW_QUOTE: 必须填写原始意见 raw_quote", {}
 
     contributor = str(payload.get("contributor") or "").strip()
@@ -5914,7 +5960,7 @@ def _compute_object_content_hashes(navigation: dict) -> dict[str, str]:
         if not isinstance(obj, dict):
             continue
         prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
-        prov_sha = str(prov.get("content_sha256") or "").strip()
+        prov_sha = str(obj.get("object_digest") or prov.get("content_sha256") or "").strip()
         if prov_sha:
             hashes[str(oid)] = prov_sha
             continue
@@ -5949,7 +5995,8 @@ def _compact_navigation_for_embed(navigation: dict) -> dict:
             "evidence_status": str(obj.get("evidence_status") or "missing"),
             "evidence_label": str(obj.get("evidence_label") or "缺证据"),
             "diff_status": str(obj.get("diff_status") or "unchanged"),
-            "path": str(prov.get("path") or ""),
+            "path": str(obj.get("path") or prov.get("path") or prov.get("origin") or ""),
+            "detail": str(obj.get("detail") or ""),
             "related_ids": list(obj.get("related_ids") or []),
             "breadcrumbs": list(obj.get("breadcrumbs") or []),
             "trace": {
@@ -6028,7 +6075,15 @@ def _render_model_full_diff_html(
     has_diff = isinstance(diff_summary, dict)
     summary_label = "全量差异（7 维完整变更与影响闭包）"
     if has_diff:
-        total_chg = int(diff_summary.get("changed_count", 0))
+        if "changed_count" in diff_summary:
+            total_chg = int(diff_summary.get("changed_count", 0))
+        else:
+            total_chg = (
+                int(diff_summary.get("total_added", 0))
+                + int(diff_summary.get("total_modified", 0))
+                + int(diff_summary.get("total_renamed", 0))
+                + int(diff_summary.get("total_removed", 0))
+            )
         summary_label = f"全量差异（7 维完整变更 · 共 {total_chg} 项）"
 
     inner_parts: list[str] = []
@@ -6086,6 +6141,91 @@ def _render_model_full_diff_html(
     )
 
 
+def _render_discovery_summary(proj: dict, objects: dict) -> str:
+    state = proj.get("collaboration") or {}
+    derived = proj.get("discovery") or {}
+    findings = proj.get("drift_findings") or []
+    if not state and not derived and not findings:
+        return ""
+    labels = {
+        "PENDING_RESEARCH_MERGE": "先核对研究结论，再决定如何合入",
+        "RESEARCH_IN_PROGRESS": "先完成阻塞研究",
+        "EXPLORATION_REQUIRED": "先核对问题和证据，尚未形成变更目标",
+        "RECONFIRMATION_REQUIRED": "依赖已变化，请重新确认",
+        "CONFLICT_RESOLUTION_REQUIRED": "先解决模型冲突",
+        "REBASE_REQUIRED": "候选方案需要对齐当前基线",
+        "WAITING_DECISION": "等待方案取舍",
+        "DRIFT_REVIEW_REQUIRED": "请核对代码与模型的差异",
+        "READY_TO_COMPILE": "探索阶段没有阻塞项",
+        "FUSE_HALTED": "流程已暂停",
+    }
+    tasks = state.get("research") or []
+    contributions = state.get("contributions") or []
+    title = labels.get(derived.get("state"), "探索记录")
+    parts = [f'<section id="osmp-discovery" class="osmp-wb-card"><h3>{_esc(title)}</h3>',
+             f'<div class="osmp-wb-meta">第 {int(state.get("round", 1))} 轮 · {len(contributions)} 条输入 · '
+             f'{len(tasks)} 项研究 · {len(derived.get("pending_research_merges") or [])} 项待合入</div>']
+    if findings:
+        parts.append(f'<details><summary>代码与基线有 {len(findings)} 处差异，展开核对</summary>')
+        for finding in findings:
+            oid = finding.get("object_id") or ""
+            if oid in objects:
+                parts.append(f'<button type="button" class="osmp-wb-chip" data-osmp-focus="{_esc(oid)}">{_esc(oid)}</button>')
+            parts.append(f'<p>{_esc(finding.get("detail", ""))}</p>')
+        parts.append("</details>")
+    for action in derived.get("next_actions") or []:
+        if action.get("action") == "investigate_question":
+            parts.append(f'<p>{_esc(action["question"])}</p>')
+    for item in derived.get("blocking_questions") or []:
+        parts.append(f'<p>{_esc(item.get("title", ""))}</p>')
+    for item in derived.get("conflicts") or []:
+        parts.append(f'<p>{_esc(item.get("object_id", ""))} · {_esc(item.get("detail") or item.get("code", ""))}</p>')
+    for item in derived.get("stale_confirmations") or []:
+        parts.append(f'<p>待重新确认 · {_esc(item.get("target_id", ""))}</p>')
+    for task in sorted(tasks, key=lambda t: not t.get("pending_merge")):
+        pending = task.get("pending_merge")
+        status = {"registered": "待研究", "in_progress": "研究中", "collected": "待合入",
+                  "merged": "已合入", "terminated": "已终止"}.get(task.get("status"), "待核对")
+        if task.get("budget_exceeded") and task.get("status") == "in_progress":
+            status = "已超预算，请回收已有发现或终止"
+        if task.get("late_arrival"):
+            status = "迟到结果 · " + status
+        opened = " open" if pending or task.get("status") in ("registered", "in_progress") else ""
+        parts.append(f'<details{opened}><summary>{status} · {_esc(task["topic"])}</summary>')
+        parts.append(f'<p>{_esc(task["question"])}</p>')
+        budget = task.get("budget") or {}
+        parts.append(f'<div class="osmp-wb-meta">{_esc(task["research_id"])} · {_esc(task["owner"])} · '
+                     f'步骤 {budget.get("spent_steps", 0)}/{budget.get("max_steps", 0)} · '
+                     f'用时 {budget.get("spent_seconds", 0):g}/{budget.get("max_seconds", 0):g} 秒</div>')
+        for oid in task.get("target_ids") or []:
+            if oid in objects:
+                parts.append(f'<button type="button" class="osmp-wb-chip" data-osmp-focus="{_esc(oid)}">{_esc(objects[oid]["name"])} · {_esc(oid)}</button>')
+        if task.get("counter_hypothesis"):
+            parts.append(f'<p><strong>反向假设</strong>　{_esc(task["counter_hypothesis"])}</p>')
+        for entry in task.get("counter_evidence") or []:
+            label = "反证" if entry.get("refutes_hypothesis") else "补充证据"
+            parts.append(f'<p><strong>{label}</strong>　{_esc(entry["claim"])} · {_esc(str(entry["evidence"]))}</p>')
+        if task.get("findings"):
+            parts.append('<p><strong>发现</strong>　' + " · ".join(_esc(str(x)) for x in task["findings"]) + "</p>")
+        if task.get("evidence_refs"):
+            parts.append('<p><strong>证据来源</strong>　' + " · ".join(_esc(str(x)) for x in task["evidence_refs"]) + "</p>")
+        if task.get("termination_record"):
+            parts.append(f'<p>终止原因　{_esc(task["termination_record"]["reason"])}</p>')
+        if task.get("conclusion"):
+            parts.append(f'<p><strong>结论</strong>　{_esc(task["conclusion"])}</p>')
+        merge = task.get("merge_record") or {}
+        if merge:
+            parts.append(f'<p>合入决定　{_esc(merge["resolution"])} · {_esc(merge.get("note", ""))}</p>')
+        parts.append("</details>")
+    if contributions:
+        parts.append('<details><summary>核对原话与假设</summary>')
+        for entry in reversed(contributions):
+            tag = "已取代" if entry.get("status") == "superseded" else "有反证" if entry.get("challenged_by_counter_evidence") else ""
+            parts.append(f'<p><strong>{_esc(entry["contributor"])} · {_esc(entry["kind"])} {tag}</strong>　{_esc(entry["raw_quote"])}</p>')
+        parts.append("</details>")
+    return "".join(parts) + "</section>"
+
+
 def _inject_model_workbench(
     raw_explainer_html: str,
     proj: dict,
@@ -6117,11 +6257,12 @@ def _inject_model_workbench(
     )
     initial_focus = focus_id if (focus_id and focus_id in objects) else (ordered_ids[0] if ordered_ids else "")
 
+    ev_counts = ev_summary.get("counts", {})
     ev_text = (
-        f"实测 {int(ev_summary.get('verified', 0))} · "
-        f"推演 {int(ev_summary.get('inferred', 0))} · "
-        f"缺证据 {int(ev_summary.get('missing', 0))} · "
-        f"过期 {int(ev_summary.get('stale', 0))}"
+        f"实测 {int(ev_counts.get('verified', 0))} · "
+        f"推演 {int(ev_counts.get('inferred', 0))} · "
+        f"缺证据 {int(ev_counts.get('missing', 0))} · "
+        f"过期 {int(ev_counts.get('stale', 0))}"
     )
     rev_text = f"rev: {model_rev[:12] or 'unknown'}" + (f" → {target_rev[:12]}" if target_rev and target_rev != model_rev else "")
     unknown_badge = (
@@ -6196,10 +6337,15 @@ def _inject_model_workbench(
     )
     workbench_html = (
         f'<section id="osmp-model-workbench" aria-label="模型探索与局部回流工作台">'
-        f'<h2>{_esc(mode_zh)}工作台 · 对象联动与局部回流</h2>'
+        f'<h2>{_esc(mode_zh)}</h2>'
+        f'{_render_discovery_summary(proj, objects)}'
         f'<div class="osmp-wb-row" id="osmp-question-chips">{q_chips}</div>'
         f'<div class="osmp-wb-row">'
-        f'<label class="osmp-wb-label" for="osmp-object-select" style="margin:0;">聚焦对象：</label>'
+        f'<input type="search" class="osmp-wb-input" id="osmp-search" aria-label="搜索模型对象" placeholder="搜索名称、编号、源码路径或命令">'
+        f'<select class="osmp-wb-select" id="osmp-evidence-filter" aria-label="筛选证据状态">'
+        f'<option value="">全部状态</option><option value="missing">缺证据</option><option value="stale">已过期</option>'
+        f'<option value="inferred">推演</option><option value="verified">已核验</option></select>'
+        f'<label class="osmp-wb-label" id="osmp-match-count" for="osmp-object-select" aria-live="polite">{len(objects)} 个对象</label>'
         f'<select id="osmp-object-select" class="osmp-wb-select" style="max-width:420px;">{select_opts}</select>'
         f'</div>'
         f'<div class="osmp-wb-row" id="osmp-quick-chips">{quick_chips}</div>'
@@ -6230,7 +6376,7 @@ def _inject_model_workbench(
         f'<label class="osmp-wb-label" for="osmp-fb-quote">意见 / 研究问题 / 替代说明</label>'
         f'<textarea id="osmp-fb-quote" class="osmp-wb-textarea" rows="3" placeholder="绑定当前对象与基线修订；过期提交将被服务端 409 拒绝"></textarea>'
         f'<div class="osmp-wb-row" style="margin-top:8px;margin-bottom:0;">'
-        f'<button type="button" id="osmp-fb-submit" class="osmp-wb-primary">提交反馈 / 生成离线命令</button>'
+        f'<button type="button" id="osmp-fb-submit" class="osmp-wb-primary">复制反馈草稿</button>'
         f'</div>'
         f'<div id="osmp-fb-result" class="osmp-wb-result" hidden></div>'
         f'<code id="osmp-fb-cmd-preview" class="osmp-wb-code"></code>'
@@ -6244,10 +6390,13 @@ def _inject_model_workbench(
         f'</section>'
     )
 
-    offline_cmd = (
-        f"bash scripts/validate.sh osmp model-render --root {shlex.quote(root_str or '<project-root>')} "
-        f"--mode {shlex.quote(mode)}"
-    )
+    review_args = ["bash", str(Path(__file__).resolve().with_name("validate.sh")), "osmp", "model", "review"]
+    if proj.get("change_dir"):
+        review_args.append(proj["change_dir"])
+    review_args.extend(["--root", root_str or "<project-root>", "--mode", mode])
+    if proj.get("candidate_id"):
+        review_args.extend(["--candidate", proj["candidate_id"]])
+    offline_cmd = shlex.join(review_args)
     offline_tools = (
         f'<details id="osmp-offline-tools" class="osmp-legend-bar">'
         f'<summary>离线可读说明与 CLI 复现命令（展开后可使用复制按钮）</summary>'
@@ -6255,7 +6404,7 @@ def _inject_model_workbench(
         f'<div class="osmp-legend-bar-row">'
         f'<span>模式：{_esc(mode_zh)}</span>'
         f'<span>基线修订：{_esc(model_rev[:12] or "unknown")}</span>'
-        f'<button type="button" id="osmp-copy-cmd" class="osmp-bar-btn" disabled tabindex="-1" aria-hidden="true">复制签字命令</button>'
+        f'<button type="button" id="osmp-copy-cmd" class="osmp-bar-btn" disabled tabindex="-1" aria-hidden="true">复制审阅命令</button>'
         f'</div>'
         f'<code id="osmp-sign-cmd-preview">{_esc(offline_cmd)}</code>'
         f'</div>'
@@ -6269,6 +6418,10 @@ def _inject_model_workbench(
         "baseline_state": baseline_state,
         "root": root_str,
         "initial_focus_id": initial_focus,
+        "change_dir": proj.get("change_dir", ""),
+        "review_candidate_id": proj.get("candidate_id") or "",
+        "feedback": [{k: entry.get(k, "") for k in ("action", "object_id", "contributor", "raw_quote")}
+                     for entry in (proj.get("collaboration") or {}).get("review_feedback", [])],
         "evidence_summary": ev_summary,
         "diff_summary": diff_summary,
         "object_hashes": object_hashes,
@@ -6346,6 +6499,9 @@ def render_model_html(
     root: Path | str | None = None,
     cache_dir: Path | str | None = None,
     live_config: dict | None = None,
+    change_dir: Path | None = None,
+    candidate_id: str | None = None,
+    discovery_candidates: dict | None = None,
 ) -> tuple[int, list[str], str]:
     """复用 Archify CLI 渲染 project / co_creation / change_review 三种持久化模型视图。
 
@@ -6405,6 +6561,17 @@ def render_model_html(
         rc = fail(lines, f"view:模型投影失败 {exc}", "view:archify编译失败")
         return rc, lines, ""
 
+    proj["drift_findings"] = (drift_report or {}).get("findings") or []
+    proj["change_dir"] = str(change_dir or "")
+    proj["candidate_id"] = candidate_id
+    if collab_state or discovery_candidates:
+        import discovery_engine
+        collab_state = collab_state or {}
+        base = model_or_root if isinstance(model_or_root, dict) else discovery_engine.load_model(effective_root)
+        choices = dict(collab_state.get("alternatives") or {})
+        choices.update(discovery_candidates if discovery_candidates is not None else (candidates or {}))
+        proj["discovery"] = discovery_engine.derive_actions(base, collab_state, candidates=choices, drift_report=drift_report)
+        proj["collaboration"] = collab_state
     explainer_doc = proj["explainer_doc"]
     if isinstance(explainer_doc, dict) and isinstance(explainer_doc.get("meta"), dict):
         explainer_doc["meta"]["feedback_links"] = False

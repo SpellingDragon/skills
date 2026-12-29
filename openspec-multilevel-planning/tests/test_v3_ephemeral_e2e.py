@@ -2894,6 +2894,638 @@ def charge(amount: int, tier: str = "standard") -> dict:
             f"应写入 CALIBRATION_FAIL:FORBIDDEN_EDGE 硬阻断: {ce3['hard_blocks']}",
         )
 
+    def test_normalized_code_sha256_preserves_string_whitespace(self):
+        """非 Python（及 Python 词法降级）归一化哈希保留字符串内部空白，同时继续归一化注释与外部空白。"""
+        h = ephemeral_engine._normalized_code_sha256
+
+        # 字符串内部空白（双引号/单引号/反引号、tab、换行、前导/尾随空白、含注释符号与转义引号）须区分
+        diff_cases = [
+            ("js_double_spaces", "app.js", b'const s = "a  b";', b'const s = "a b";'),
+            ("js_single_spaces", "app.js", b"const s = 'a  b';", b"const s = 'a b';"),
+            ("js_tab_vs_space", "app.js", b'const s = "a\tb";', b'const s = "a b";'),
+            ("js_only_spaces", "app.js", b'return "  ";', b'return " ";'),
+            ("js_outer_trim_vs_inner", "app.js", b'  "  a  "  ', b'" a "'),
+            ("js_comment_marker_in_str", "app.js", b'const s = "a //  b";', b'const s = "a // b";'),
+            ("js_escaped_quote_in_str", "app.js", b'const s = "a \\"  b\\"";', b'const s = "a \\" b\\"";'),
+            ("go_raw_backtick_newline", "main.go", b"s := `line1\n  line2`", b"s := `line1\n line2`"),
+            ("ts_backtick_spaces", "a.ts", b"const s = `a  b`;", b"const s = `a b`;"),
+            ("sh_double_spaces", "run.sh", b'echo "a  b"', b'echo "a b"'),
+            ("sh_single_tab", "run.sh", b"echo 'a\tb'", b"echo 'a b'"),
+            ("yaml_double_spaces", "cfg.yaml", b'msg: "a  b"', b'msg: "a b"'),
+            ("py_fallback_token_err", "broken.py", b'x = "a  b"\n(', b'x = "a b"\n('),
+        ]
+        for name, rel_file, a, b in diff_cases:
+            with self.subTest(case=name):
+                self.assertNotEqual(h(a, rel_file), h(b, rel_file))
+
+        # 注释剥离、外部连续空白折叠、首尾空白裁剪、转义反斜杠闭合引号须保持等价
+        same_cases = [
+            (
+                "js_line_comment_and_outer_ws",
+                "app.js",
+                b'  const  s = "a  b";  // comment\n\tconst x = 1;  ',
+                b'const s = "a  b"; const x = 1;',
+            ),
+            (
+                "js_block_comment_and_outer_ws",
+                "app.js",
+                b'/* header */\nconst s = "a  b"; /* mid */ const x = 1;',
+                b'const s = "a  b"; const x = 1;',
+            ),
+            (
+                "js_escaped_backslash_closes_str",
+                "app.js",
+                b'const s = "a\\\\"   +   "b  c";',
+                b'const s = "a\\\\" + "b  c";',
+            ),
+            (
+                "js_outer_ws_around_str",
+                "app.js",
+                b'\n  "  a  "  \t',
+                b'"  a  "',
+            ),
+            (
+                "js_comments_only",
+                "app.js",
+                b'  // only comment\n  /* block */  ',
+                b'',
+            ),
+            (
+                "ts_backtick_with_comment",
+                "a.ts",
+                b'const s = `a  b`;  // note\n',
+                b'const s = `a  b`;',
+            ),
+            (
+                "sh_hash_comment_and_outer_ws",
+                "run.sh",
+                b'  echo   "a  b"   # note\n',
+                b'echo "a  b"',
+            ),
+            (
+                "yaml_hash_comment_and_outer_ws",
+                "cfg.yaml",
+                b'msg:   "a  b"   # note\n',
+                b'msg: "a  b"',
+            ),
+            (
+                "go_trailing_backslash_in_raw_str",
+                "main.go",
+                b'p := `C:\\path\\`   +   "a  b" // c\n',
+                b'p := `C:\\path\\` + "a  b"',
+            ),
+        ]
+        for name, rel_file, a, b in same_cases:
+            with self.subTest(case=name):
+                self.assertEqual(h(a, rel_file), h(b, rel_file))
+
+        # 变异预检链路：字符串内部空白变异不再被误判为假变异，纯注释/外部空白补丁仍被判假变异
+        orig_js = b'function greet() {\n  return "hello  world";\n}\n'
+        orig_norm = h(orig_js, "app.js")
+        patch_real_ws = (
+            "--- a/app.js\n+++ b/app.js\n@@ -2,1 +2,1 @@\n"
+            '-  return "hello  world";\n'
+            '+  return "hello world";\n'
+        )
+        patch_comment_ws = (
+            "--- a/app.js\n+++ b/app.js\n@@ -2,1 +2,1 @@\n"
+            '-  return "hello  world";\n'
+            '+    return "hello  world"; // note\n'
+        )
+        pre_res = ephemeral_engine._prevalidate_mutants_in_memory_parallel(
+            {"app.js": [(0, patch_real_ws, True), (1, patch_comment_ws, True)]},
+            {"app.js": (orig_js, orig_norm)},
+        )
+        self.assertTrue(pre_res[0][0])
+        self.assertTrue(pre_res[0][2], "修改字符串内部空白的变异体不得被判定为无语义变化")
+        self.assertTrue(pre_res[1][0])
+        self.assertFalse(pre_res[1][2], "仅改注释与外部空白的变异体仍须判定为无语义变化")
+
+    def test_go_durabletest_consumer_fallback_and_no_const_sentinel_exemption(self):
+        """Go 测试辅助包 durabletest 无同包测试时须发现真实消费测试包（不按名称排除），且不得豁免 const/哨兵。"""
+        # 1. Go const 与哨兵 var Err* 均不得被 _compute_go_non_exec_lines 豁免
+        go_src = [
+            "package durabletest",
+            'import "errors"',
+            "const MaxRetries = 3",
+            'var ErrNotFound = errors.New("not found")',
+            "func Compute(x int) int { return x + MaxRetries }",
+        ]
+        non_exec = ephemeral_engine._compute_go_non_exec_lines(go_src)
+        self.assertNotIn(3, non_exec, "Go const 行不得被豁免为非可执行行")
+        self.assertNotIn(4, non_exec, "Go 哨兵错误 var Err* 行不得被豁免为非可执行行")
+
+        # 2. _extract_go_imports 忽略注释与代码字符串字面量，仅解析真实 import 块
+        imp_src = (
+            "//go:build !ignore\n"
+            "package fake\n"
+            "/*\n"
+            'import "example.com/demo/durabletest"\n'
+            "*/\n"
+            'import (\n'
+            '\t"fmt"\n'
+            ')\n'
+            'const note = "example.com/demo/durabletest"\n'
+            'func Use() string { return fmt.Sprint(note) }\n'
+        )
+        self.assertEqual(ephemeral_engine._extract_go_imports(imp_src), ["fmt"])
+        self.assertFalse(ephemeral_engine._go_file_is_build_ignored(imp_src))
+        self.assertTrue(ephemeral_engine._go_file_is_build_ignored("//go:build ignore\npackage x\n"))
+        self.assertTrue(ephemeral_engine._go_file_is_build_ignored("// +build ignore\npackage x\n"))
+        self.assertFalse(ephemeral_engine._go_file_is_build_ignored("// +build !ignore\npackage x\n"))
+
+        # 3. 构造含 durabletest、多跳传递、外部测试包、假引用、ignore、helper-only、坏包与嵌套子模块的真实 Go 仓
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            eph_override = root / "eph"
+            (repo / "durabletest").mkdir(parents=True)
+            (repo / "pkg" / "consumer").mkdir(parents=True)
+            (repo / "pkg" / "broken").mkdir(parents=True)
+            (repo / "pkg" / "mid").mkdir(parents=True)
+            (repo / "pkg" / "app").mkdir(parents=True)
+            (repo / "pkg" / "fake").mkdir(parents=True)
+            (repo / "pkg" / "ignored").mkdir(parents=True)
+            (repo / "pkg" / "helperonly").mkdir(parents=True)
+            (repo / "submod" / "pkg" / "sub").mkdir(parents=True)
+
+            env = _init_git_repo(repo)
+            (repo / "go.mod").write_text('module "example.com/demo" // root module\n\ngo 1.21\n', encoding="utf-8")
+            (repo / "durabletest" / "helper.go").write_text(
+                "package durabletest\n\nfunc Double(x int) int {\n\treturn x * 2\n}\n",
+                encoding="utf-8",
+            )
+            # 外部测试包 consumer_test 直接消费 durabletest
+            (repo / "pkg" / "consumer" / "consumer_test.go").write_text(
+                'package consumer_test\n\n'
+                'import (\n\t"testing"\n\t"example.com/demo/durabletest"\n)\n\n'
+                'func TestDouble(t *testing.T) {\n'
+                '\tif got := durabletest.Double(3); got != 6 {\n'
+                '\t\tt.Fatalf("want 6 got %d", got)\n'
+                '\t}\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            # 另一直接消费包故意红（用于验证多包预检失败后逐包回退保留绿包）
+            (repo / "pkg" / "broken" / "broken_test.go").write_text(
+                'package broken_test\n\n'
+                'import (\n\t"testing"\n\t"example.com/demo/durabletest"\n)\n\n'
+                'func TestBroken(t *testing.T) {\n'
+                '\t_ = durabletest.Double(1)\n'
+                '\tt.Fatal("env failure")\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            # 仅注释/字符串提及 durabletest 的假消费者
+            (repo / "pkg" / "fake" / "fake_test.go").write_text(
+                'package fake_test\n\nimport "testing"\n\n'
+                'func TestFake(t *testing.T) {\n'
+                '\t// import "example.com/demo/durabletest"\n'
+                '\t_ = "example.com/demo/durabletest"\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            # //go:build ignore 文件不得被选中
+            (repo / "pkg" / "ignored" / "ig_test.go").write_text(
+                '//go:build ignore\n\npackage ignored_test\n\n'
+                'import (\n\t"testing"\n\t"example.com/demo/durabletest"\n)\n\n'
+                'func TestIgnored(t *testing.T) { _ = durabletest.Double(1) }\n',
+                encoding="utf-8",
+            )
+            # 仅含 helper 函数、无 Test/Fuzz/Example 的 *_test.go 不得被选中
+            (repo / "pkg" / "helperonly" / "h_test.go").write_text(
+                'package helperonly_test\n\n'
+                'import "example.com/demo/durabletest"\n\n'
+                'func Helper() int { return durabletest.Double(1) }\n',
+                encoding="utf-8",
+            )
+            # 独立子模块嵌套 go.mod 不得被父模块误扫
+            (repo / "submod" / "go.mod").write_text("module example.com/sub\n\ngo 1.21\n", encoding="utf-8")
+            (repo / "submod" / "pkg" / "sub" / "sub_test.go").write_text(
+                'package sub_test\n\nimport (\n\t"testing"\n\t"example.com/demo/durabletest"\n)\n\n'
+                'func TestSub(t *testing.T) { _ = durabletest.Double(1) }\n',
+                encoding="utf-8",
+            )
+
+            # 无同包测试 -> 仅命中真实直接消费测试包 pkg/broken 和 pkg/consumer
+            fb = ephemeral_engine._discover_fallback_pkg_test_for_file(repo, "durabletest/helper.go")
+            self.assertIsNotNone(fb, "durabletest 无同包测试时不得返回 None")
+            self.assertEqual(fb[0], "fallback_pkg:go:.:./pkg/broken,./pkg/consumer")
+            self.assertEqual(fb[1], ["go", "test", "-count=1", "./pkg/broken", "./pkg/consumer"])
+            self.assertEqual(fb[2], ".")
+
+            # 同包只有无 Test* 的 helper_test.go 时，仍应回退到真实消费测试包
+            (repo / "durabletest" / "helper_test.go").write_text(
+                "package durabletest\n\nfunc makeVal() int { return 3 }\n", encoding="utf-8"
+            )
+            fb_helper_only = ephemeral_engine._discover_fallback_pkg_test_for_file(repo, "durabletest/helper.go")
+            self.assertIsNotNone(fb_helper_only)
+            self.assertEqual(fb_helper_only[1], ["go", "test", "-count=1", "./pkg/broken", "./pkg/consumer"])
+            (repo / "durabletest" / "helper_test.go").unlink()
+
+            # 无直接消费测试包时，应通过 prod import 链找到多跳传递消费测试包
+            (repo / "pkg" / "trans").mkdir(parents=True)
+            (repo / "pkg" / "trans" / "t.go").write_text(
+                "package trans\n\nfunc Val() int { return 1 }\n", encoding="utf-8"
+            )
+            (repo / "pkg" / "mid" / "mid.go").write_text(
+                'package mid\n\nimport "example.com/demo/pkg/trans"\n\nfunc Wrap() int { return trans.Val() }\n',
+                encoding="utf-8",
+            )
+            (repo / "pkg" / "app" / "app_test.go").write_text(
+                'package app_test\n\nimport (\n\t"testing"\n\t"example.com/demo/pkg/mid"\n)\n\n'
+                'func TestApp(t *testing.T) { if mid.Wrap() != 1 { t.Fatal("bad") } }\n',
+                encoding="utf-8",
+            )
+            fb_trans = ephemeral_engine._discover_fallback_pkg_test_for_file(repo, "pkg/trans/t.go")
+            self.assertIsNotNone(fb_trans)
+            self.assertEqual(fb_trans[0], "fallback_pkg:go:.:./pkg/app")
+            self.assertEqual(fb_trans[1], ["go", "test", "-count=1", "./pkg/app"])
+
+            # 无真实消费包且无同包测试 -> 返回 None
+            (repo / "pkg" / "orphan").mkdir(parents=True)
+            (repo / "pkg" / "orphan" / "o.go").write_text("package orphan\n\nfunc Id(x int) int { return x }\n", encoding="utf-8")
+            self.assertIsNone(ephemeral_engine._discover_fallback_pkg_test_for_file(repo, "pkg/orphan/o.go"))
+
+            # go test [no test files] 识别
+            self.assertTrue(
+                ephemeral_engine._is_go_no_test_files_only(
+                    ["go", "test", "-count=1", "./pkg/helperonly"],
+                    "?   \texample.com/demo/pkg/helperonly\t[no test files]\n",
+                )
+            )
+            self.assertFalse(
+                ephemeral_engine._is_go_no_test_files_only(
+                    ["go", "test", "-count=1", "./pkg/helperonly", "./pkg/consumer"],
+                    "?   \texample.com/demo/pkg/helperonly\t[no test files]\nok  \texample.com/demo/pkg/consumer\t0.01s\n",
+                )
+            )
+
+            if not shutil.which("go"):
+                return
+
+            # 端到端 cmd_synth 实测：缺失 wo_*_verify 的 durabletest/helper.go 经多包失败回退选中 ./pkg/consumer 并真实击杀变异体
+            _commit_all(repo, env, "base")
+            cdir = repo / "openspec" / "changes" / "go-dt-fb"
+            cdir.mkdir(parents=True)
+            plan = _make_v3_plan("go-dt-fb")
+            plan["f_gates"] = {"allowed_roots": ["durabletest", "pkg"]}
+            plan["domains"] = [
+                {
+                    "id": "01-durabletest",
+                    "milestone": "durabletest helper update",
+                    "responsibility": "调整 durabletest.Double",
+                    "depends_on": [],
+                    "interface": "durabletest.Double",
+                    "forbidden": "禁止在候选树写测试",
+                    "capability": "durabletest",
+                    "design_notes": "单叶改动 durabletest/helper.go",
+                    "leaves": [{
+                        "id": "01.1",
+                        "goal": "更新 durabletest/helper.go 中 Double 返回值",
+                        "symptom_ids": ["S1"],
+                        "depends_on": [],
+                        "touches": ["durabletest/helper.go"],
+                        "weight": 1.0,
+                        "verify": "python3 harness/wo_WO-01-durabletest_01_1_verify.py test_pos test_neg",
+                        "anchors": {
+                            "pos": ["test_pos"],
+                            "neg": ["test_neg"],
+                            "consumer": "durabletest/helper.go#Double",
+                        },
+                    }],
+                }
+            ]
+            plan["architecture"]["modules"] = [{
+                "id": "durabletest",
+                "path_prefix": "durabletest/helper.go",
+                "role": "测试辅助包",
+                "op": "modify",
+                "leaves": ["01-durabletest#01.1"],
+                "ports": [{
+                    "name": "double_api",
+                    "signature": "Double(x int) int",
+                    "symbols": ["Double"],
+                    "op": "modify",
+                    "breaking": False,
+                    "leaves": ["01-durabletest#01.1"],
+                }],
+            }]
+            plan["architecture"]["edges"] = []
+            plan["architecture"]["state_ownership"][0]["carrier"] = "durabletest/helper.go#Double"
+            plan["architecture"]["state_ownership"][0]["owner_module"] = "durabletest"
+            plan["architecture"]["state_ownership"][0]["leaves"] = ["01-durabletest#01.1"]
+            plan["adrs"][0]["leaves"] = ["01-durabletest#01.1"]
+            plan["core_logic"]["sequences"][0]["leaves"] = ["01-durabletest#01.1"]
+            plan["core_logic"]["state_machines"][0]["transitions"][0]["leaves"] = ["01-durabletest#01.1"]
+            for c_item in plan.get("contracts") or []:
+                c_item["leaf"] = "01-durabletest#01.1"
+            (cdir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            saved_eph = os.environ.get("OSMP_EPHEMERAL_ROOT")
+            saved_fb = os.environ.get("OSMP_SYNTH_FALLBACK_PKG_TEST")
+            try:
+                os.environ["OSMP_EPHEMERAL_ROOT"] = str(eph_override)
+                os.environ["OSMP_SYNTH_FALLBACK_PKG_TEST"] = "1"
+                eph_root = ephemeral_engine.ephemeral_root_of(repo, "go-dt-fb")
+                harness = eph_root / "harness"
+                harness.mkdir(parents=True, exist_ok=True)
+                _write_exec(
+                    harness / "probe_slice.py",
+                    '#!/usr/bin/env python3\nimport json\n'
+                    'print(json.dumps({"symbols": [{"id": "durabletest/helper.go:Double", "file": "durabletest/helper.go", '
+                    '"start_line": 3, "end_line": 5, "exported": True}], "call_edges": [], "state_rw": [], '
+                    '"entry_roots": ["durabletest/helper.go:Double"]}))\n',
+                )
+                _write_exec(
+                    harness / "probe_trace.py",
+                    '#!/usr/bin/env python3\nimport json\n'
+                    'print(json.dumps({"executed_cases": 1, "invariants": [{"id": "i1", "holds": True, "value": 6, '
+                    '"file": "durabletest/helper.go", "line": 4}]}))\n',
+                )
+                _write_exec(
+                    harness / "symptom_witness.py",
+                    '#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
+                    'repo = Path(sys.argv[sys.argv.index("--repo") + 1])\n'
+                    'assert "x + x" in (repo / "durabletest/helper.go").read_text(encoding="utf-8")\nprint("SYM_OK")\n',
+                )
+                rc_pr, lines_pr, out_pr = ephemeral_engine.cmd_probe(cdir, repo_root=repo)
+                self.assertEqual(rc_pr, 0, f"{lines_pr}\n{out_pr}")
+                norm = plan_ir.normalize_plan(plan)
+                rc_sg, lines_sg = ephemeral_engine.sign_v3(
+                    cdir, plan_ir.semantic_hash(norm), plan_ir.review_ack_digest(norm), repo_root=repo
+                )
+                self.assertEqual(rc_sg, 0, f"{lines_sg}")
+
+                # 仅修改生产辅助包 durabletest（不动消费测试包），消费包对 Double(3)==6 保持绿，但对变异体返回 7 必红
+                (repo / "durabletest" / "helper.go").write_text(
+                    "package durabletest\n\nfunc Double(x int) int {\n\treturn x + x\n}\n",
+                    encoding="utf-8",
+                )
+                _write_exec(
+                    harness / "blind_pbt.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"executed_cases": 1, "findings": []}))\n',
+                )
+                _write_exec(
+                    harness / "diff_mutator.py",
+                    '#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\n'
+                    'out = Path(sys.argv[sys.argv.index("--out") + 1])\n'
+                    'out.mkdir(parents=True, exist_ok=True)\n'
+                    '(out / "m1.patch").write_text("--- a/durabletest/helper.go\\n+++ b/durabletest/helper.go\\n'
+                    '@@ -4,1 +4,1 @@\\n-\\treturn x + x\\n+\\treturn x + x + 1\\n", encoding="utf-8")\n'
+                    '(out / "manifest.json").write_text(json.dumps({"mutants": [{"id": "m1", '
+                    '"file": "durabletest/helper.go", "line": 4, "patch": "m1.patch"}]}), encoding="utf-8")\n',
+                )
+                proven_dir = cdir / ".osmp" / "proven"
+                proven_dir.mkdir(parents=True, exist_ok=True)
+                (proven_dir / "WO-01-durabletest_01_1.json").write_text(
+                    json.dumps({
+                        "wo_id": "WO-01-durabletest_01_1",
+                        "leaves": ["01-durabletest#01.1"],
+                        "touches": ["durabletest/helper.go"],
+                    }),
+                    encoding="utf-8",
+                )
+                rc_sy, lines_sy, out_sy = ephemeral_engine.cmd_synth(cdir, repo_root=repo)
+                self.assertEqual(rc_sy, 0, f"{lines_sy}\n{out_sy}")
+                ce = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+                self.assertEqual(ce["calibration"]["fallback_pkg_tests"], ["fallback_pkg:go:.:./pkg/consumer"])
+                self.assertEqual(ce["calibration"]["mutants_killed"], 1)
+                self.assertEqual(ce["calibration"]["mutants_survived"], 0)
+            finally:
+                if saved_eph is None:
+                    os.environ.pop("OSMP_EPHEMERAL_ROOT", None)
+                else:
+                    os.environ["OSMP_EPHEMERAL_ROOT"] = saved_eph
+                if saved_fb is None:
+                    os.environ.pop("OSMP_SYNTH_FALLBACK_PKG_TEST", None)
+                else:
+                    os.environ["OSMP_SYNTH_FALLBACK_PKG_TEST"] = saved_fb
+
+    def test_mutant_signal_ranking_equivalence_risk_and_surviving_advice_e2e(self):
+        """验证低价值变异排序、等价风险识别（不豁免常量/哨兵）与补测建议完整接入 cmd_synth 结果。"""
+        assess = ephemeral_engine._assess_mutant_signal_and_equivalence
+        cases = [
+            # (name, rel_file, patch, exp_prio, exp_risk, exp_cat)
+            ("ctrl_cmp", "a.go", "-if count > 0 {\n+if count >= 0 {\n", 0, "none", "condition_boundary"),
+            ("ctrl_plus_log", "a.go", '-if flag { log.Printf("a") }\n+if !flag { log.Printf("a") }\n', 0, "none", "boolean_logic"),
+            ("off_by_one", "a.go", "-return x + 1\n+return x + 0\n", 0, "none", "return_or_error_path"),
+            ("fmt_wrap_change", "a.go", '-return fmt.Errorf("wrap %w", err)\n+return fmt.Errorf("wrap %v", err)\n', 0, "none", "return_or_error_path"),
+            ("const_change", "a.go", "-const MaxRetries = 3\n+const MaxRetries = 4\n", 1, "none", "constant_or_sentinel"),
+            ("err_text_only", "a.go", '-var ErrNotFound = errors.New("not found")\n+var ErrNotFound = errors.New("missing")\n', 1, "medium", "error_message"),
+            ("int_shift", "a.go", "-if count > 0 {\n+if count >= 1 {\n", 1, "medium", "condition_boundary"),
+            ("len_zero_cmp", "a.go", "-if len(xs) == 0 {\n+if len(xs) <= 0 {\n", 1, "medium", "condition_boundary"),
+            ("plain_x_zero_cmp", "a.go", "-if x == 0 {\n+if x <= 0 {\n", 0, "none", "condition_boundary"),
+            ("arith_id_zero", "a.go", "-y := x + 0\n+y := x - 0\n", 2, "high", "arithmetic_identity"),
+            ("arith_id_one", "a.go", "-y := x * 1\n+y := x / 1\n", 2, "high", "arithmetic_identity"),
+            ("cmp_commute", "a.go", "-if a == b {\n+if b == a {\n", 2, "high", "comparison_commute"),
+            ("bool_id_true", "a.go", "-if flag == true {\n+if flag {\n", 2, "high", "boolean_identity"),
+            ("go_log_text", "a.go", '-fmt.Println("step 1")\n+fmt.Println("step 2")\n', 2, "high", "debug_log_or_help"),
+            ("go_log_level", "a.go", '-slog.Info("ok")\n+slog.Debug("ok")\n', 2, "low", "debug_log_or_help"),
+            ("rust_help_attr", "main.rs", '-#[arg(help = "old")]\n+#[arg(help = "new")]\n', 2, "high", "debug_log_or_help"),
+            ("unary_zero_not_id", "a.go", "-return -0\n+return\n", 0, "none", "arithmetic_operator"),
+        ]
+        for name, rf, ptxt, exp_prio, exp_risk, exp_cat in cases:
+            with self.subTest(case=name):
+                res = assess(ptxt, rel_file=rf)
+                self.assertEqual(res["signal_priority"], exp_prio, res)
+                self.assertEqual(res["equivalence_risk"], exp_risk, res)
+                self.assertEqual(res["mutant_category"], exp_cat, res)
+
+        # 去冗余排序：同等 low 优先级下，低等价风险(日志级别)优先于高等价风险(纯文案/恒等)
+        req_branches = [{"id": "b1", "file": "a.go", "kind": "if", "start_line": 10, "end_line": 15}]
+        mut_hunks = [{"file": "a.go", "cand_start": 10, "cand_end": 15, "substantive": True, "mutatable": True}]
+        prune_muts = [
+            {"id": "m_id", "file": "a.go", "line": 11, "touched_lines": [11], "patch_text": "-y := x + 0\n+y := x - 0\n"},
+            {"id": "m_lvl", "file": "a.go", "line": 12, "touched_lines": [12], "patch_text": '-slog.Info("a")\n+slog.Debug("a")\n'},
+        ]
+        kept, pruned = ephemeral_engine._prune_redundant_branch_mutants(
+            prune_muts, req_branches, mut_hunks, [], {}, {}, max_per_unit=1
+        )
+        self.assertEqual(pruned, 1)
+        self.assertEqual([m["id"] for m in kept], ["m_lvl"])
+
+        # 端到端 cmd_synth：1 个击杀 + 4 个同时存活（高信号控制流 / 常量 / 日志文案 / 代数恒等）
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            eph_override = root / "eph"
+            (repo / "src").mkdir(parents=True)
+            env = _init_git_repo(repo)
+            (repo / "src" / "a.py").write_text(
+                "MAX_LIMIT = 9\n\n"
+                "def calc(x):\n"
+                "    return x\n",
+                encoding="utf-8",
+            )
+            _commit_all(repo, env, "base")
+
+            cdir = repo / "openspec" / "changes" / "surv-rank"
+            cdir.mkdir(parents=True)
+            plan = _make_v3_plan("surv-rank")
+            plan["min_mutation_kill_rate"] = 0.1
+            plan["f_gates"] = {"allowed_roots": ["src"]}
+            plan["domains"] = [{
+                "id": "01-core",
+                "milestone": "core",
+                "responsibility": "计算逻辑",
+                "depends_on": [],
+                "interface": "src.a.calc",
+                "forbidden": "禁止在候选树写测试",
+                "capability": "core",
+                "design_notes": "单文件验证排序与补测建议",
+                "leaves": [{
+                    "id": "01.1",
+                    "goal": "更新 src/a.py",
+                    "symptom_ids": ["S1"],
+                    "depends_on": [],
+                    "touches": ["src/a.py"],
+                    "weight": 1.0,
+                    "verify": "python3 harness/wo_WO-01-core_01_1_verify.py test_pos test_neg",
+                    "anchors": {"pos": ["test_pos"], "neg": ["test_neg"], "consumer": "src/a.py#calc"},
+                }],
+            }]
+            plan["architecture"]["modules"] = [{
+                "id": "core",
+                "path_prefix": "src/a.py",
+                "role": "核心计算",
+                "op": "modify",
+                "leaves": ["01-core#01.1"],
+                "ports": [{
+                    "name": "calc_api",
+                    "signature": "calc(x)",
+                    "symbols": ["calc"],
+                    "op": "modify",
+                    "breaking": False,
+                    "leaves": ["01-core#01.1"],
+                }],
+            }]
+            plan["architecture"]["edges"] = []
+            plan["architecture"]["state_ownership"][0]["carrier"] = "src/a.py#calc"
+            plan["architecture"]["state_ownership"][0]["owner_module"] = "core"
+            plan["architecture"]["state_ownership"][0]["leaves"] = ["01-core#01.1"]
+            plan["adrs"][0]["leaves"] = ["01-core#01.1"]
+            plan["core_logic"]["sequences"][0]["leaves"] = ["01-core#01.1"]
+            plan["core_logic"]["state_machines"][0]["transitions"][0]["leaves"] = ["01-core#01.1"]
+            for c_item in plan.get("contracts") or []:
+                c_item["leaf"] = "01-core#01.1"
+            (cdir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            saved_eph = os.environ.get("OSMP_EPHEMERAL_ROOT")
+            try:
+                os.environ["OSMP_EPHEMERAL_ROOT"] = str(eph_override)
+                eph_root = ephemeral_engine.ephemeral_root_of(repo, "surv-rank")
+                harness = eph_root / "harness"
+                harness.mkdir(parents=True, exist_ok=True)
+                _write_exec(
+                    harness / "probe_slice.py",
+                    '#!/usr/bin/env python3\nimport json\n'
+                    'print(json.dumps({"symbols": [{"id": "src/a.py:calc", "file": "src/a.py", '
+                    '"start_line": 1, "end_line": 8, "exported": True}], "call_edges": [], "state_rw": [], '
+                    '"entry_roots": ["src/a.py:calc"]}))\n',
+                )
+                _write_exec(
+                    harness / "probe_trace.py",
+                    '#!/usr/bin/env python3\nimport json\n'
+                    'print(json.dumps({"executed_cases": 1, "invariants": [{"id": "i1", "holds": True, "value": 1, '
+                    '"file": "src/a.py", "line": 4}]}))\n',
+                )
+                _write_exec(
+                    harness / "symptom_witness.py",
+                    '#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
+                    'repo = Path(sys.argv[sys.argv.index("--repo") + 1])\n'
+                    'assert "x + 2" in (repo / "src/a.py").read_text(encoding="utf-8")\nprint("SYM_OK")\n',
+                )
+                rc_pr, lines_pr, out_pr = ephemeral_engine.cmd_probe(cdir, repo_root=repo)
+                self.assertEqual(rc_pr, 0, f"{lines_pr}\n{out_pr}")
+                norm = plan_ir.normalize_plan(plan)
+                rc_sg, lines_sg = ephemeral_engine.sign_v3(
+                    cdir, plan_ir.semantic_hash(norm), plan_ir.review_ack_digest(norm), repo_root=repo
+                )
+                self.assertEqual(rc_sg, 0, f"{lines_sg}")
+
+                (repo / "src" / "a.py").write_text(
+                    "MAX_LIMIT = 10\n\n"
+                    "def calc(x):\n"
+                    "    print('stage one')\n"
+                    "    base = x + 0\n"
+                    "    if x > 999:\n"
+                    "        return base + MAX_LIMIT\n"
+                    "    return x + 2\n",
+                    encoding="utf-8",
+                )
+                _write_exec(
+                    harness / "blind_pbt.py",
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"executed_cases": 1, "findings": []}))\n',
+                )
+                _write_exec(
+                    harness / "wo_WO-01-core_01_1_verify.py",
+                    '#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
+                    'repo = Path(sys.argv[sys.argv.index("--repo") + 1])\n'
+                    'assert "return x + 2" in (repo / "src/a.py").read_text(encoding="utf-8")\nprint("OK")\n',
+                )
+                _write_exec(
+                    harness / "diff_mutator.py",
+                    """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("--out") + 1])
+out.mkdir(parents=True, exist_ok=True)
+muts = [
+    ("m_log", 4, "--- a/src/a.py\\n+++ b/src/a.py\\n@@ -4,1 +4,1 @@\\n-    print('stage one')\\n+    print('stage two')\\n"),
+    ("m_id", 5, "--- a/src/a.py\\n+++ b/src/a.py\\n@@ -5,1 +5,1 @@\\n-    base = x + 0\\n+    base = x - 0\\n"),
+    ("m_const", 1, "--- a/src/a.py\\n+++ b/src/a.py\\n@@ -1,1 +1,1 @@\\n-MAX_LIMIT = 10\\n+MAX_LIMIT = 11\\n"),
+    ("m_ctrl", 6, "--- a/src/a.py\\n+++ b/src/a.py\\n@@ -6,1 +6,1 @@\\n-    if x > 999:\\n+    if x >= 999:\\n"),
+    ("m_kill", 8, "--- a/src/a.py\\n+++ b/src/a.py\\n@@ -8,1 +8,1 @@\\n-    return x + 2\\n+    return x + 3\\n"),
+]
+manifest = []
+for mid, ln, txt in muts:
+    (out / f"{mid}.patch").write_text(txt, encoding="utf-8")
+    manifest.append({"id": mid, "file": "src/a.py", "line": ln, "patch": f"{mid}.patch"})
+(out / "manifest.json").write_text(json.dumps({"mutants": manifest}), encoding="utf-8")
+""",
+                )
+                proven_dir = cdir / ".osmp" / "proven"
+                proven_dir.mkdir(parents=True, exist_ok=True)
+                (proven_dir / "WO-01-core_01_1.json").write_text(
+                    json.dumps({"wo_id": "WO-01-core_01_1", "leaves": ["01-core#01.1"], "touches": ["src/a.py"]}),
+                    encoding="utf-8",
+                )
+                rc_sy, lines_sy, out_sy = ephemeral_engine.cmd_synth(cdir, repo_root=repo)
+                self.assertEqual(rc_sy, 0, f"{lines_sy}\n{out_sy}")
+                self.assertIn("SURVIVING_TRIAGE:", out_sy)
+
+                ce = json.loads((cdir / ".osmp" / "counterexamples.json").read_text(encoding="utf-8"))
+                cal = ce["calibration"]
+                self.assertEqual(cal["mutants_total"], 5)
+                self.assertEqual(cal["mutants_killed"], 1)
+                self.assertEqual(cal["mutants_survived"], 4)
+                surv = [c for c in ce["counterexamples"] if c["kind"] == "SURVIVING_MUTANT"]
+                self.assertEqual([c["mutant_id"] for c in surv], ["m_ctrl", "m_const", "m_log", "m_id"])
+                for item in surv:
+                    for key in (
+                        "signal_priority", "signal_tier", "mutant_category",
+                        "equivalence_risk", "equivalence_reasons", "test_suggestion",
+                    ):
+                        self.assertIn(key, item)
+                self.assertEqual(surv[0]["signal_tier"], "high")
+                self.assertEqual(surv[1]["mutant_category"], "constant_or_sentinel")
+                self.assertEqual(surv[1]["equivalence_risk"], "none")
+                self.assertIn("不得因常量/哨兵而豁免", surv[1]["test_suggestion"])
+                self.assertEqual(surv[2]["mutant_category"], "debug_log_or_help")
+                self.assertEqual(surv[2]["equivalence_risk"], "high")
+                self.assertEqual(surv[3]["mutant_category"], "arithmetic_identity")
+                self.assertEqual(surv[3]["equivalence_risk"], "high")
+                self.assertEqual(cal["surviving_signal_counts"], {"high": 1, "medium": 1, "low": 2})
+                self.assertEqual(cal["surviving_equivalence_risk_counts"], {"none": 2, "low": 0, "medium": 0, "high": 2})
+                self.assertEqual([s["mutant_id"] for s in cal["surviving_test_suggestions"]], ["m_ctrl", "m_const", "m_log", "m_id"])
+                self.assertNotIn("细粒度分支或常量微调", surv[1]["default_waive_reason"])
+            finally:
+                if saved_eph is None:
+                    os.environ.pop("OSMP_EPHEMERAL_ROOT", None)
+                else:
+                    os.environ["OSMP_EPHEMERAL_ROOT"] = saved_eph
+
 
 class TestV3SiblingWriteRelease(_V3E2EBase):
     def test_ready_siblings_editing_main_tree_concurrently_do_not_deadlock(self):
@@ -3373,6 +4005,21 @@ print(f"generated {len(muts)} mutants")
         self.assertTrue(ckpt_file.is_file(), "试跑必须持久化 synth_checkpoint.json")
         ckpt_data = json.loads(ckpt_file.read_text(encoding="utf-8"))
         self.assertEqual(len(ckpt_data["results"]), 6)
+        previous = ckpt_file.read_bytes()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = osmp.main(["synth", str(cdir), "--screen", "--pilot", "2", "--repo", str(self.repo)])
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn("SCREEN_EVALUATED: 2/2", buf.getvalue())
+        self.assertNotIn("survived=", buf.getvalue())
+        self.assertEqual(previous, ckpt_file.read_bytes())
+        self.assertFalse((cdir / ".osmp" / "counterexamples.json").exists())
+        opts, watchdog, advice = ephemeral_engine._synth_resume_advice(
+            533996, {"evaluated_count": 12, "p90_core_sec": 149}, 152, {"wo_slow": 15.75},
+        )
+        self.assertEqual(opts, " --time-budget 1800")
+        self.assertLess(watchdog, 533996000)
+        self.assertIn("wo_slow:15.75s", " ".join(advice))
         sampled_files = {v["file"] for v in ckpt_data["results"].values()}
         self.assertEqual(len(sampled_files), 6, f"6 个试跑样本应分层覆盖全部 6 个文件: {sampled_files}")
 

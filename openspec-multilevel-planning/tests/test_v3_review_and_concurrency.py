@@ -822,6 +822,482 @@ class TestV3RuleCoverageNegatives(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestModernH5ReviewAndWaveConcurrency(unittest.TestCase):
+    def test_source_directory_is_inferred_without_file_verification(self):
+        import project_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/main.go").write_text("package main", encoding="utf-8")
+            for path, expected in [("src", "inferred"), ("src/main.go", "verified"), ("absent", "missing")]:
+                evidence = project_model._build_file_evidence(
+                    "ev:source:demo", path, root, evidence_type="source",
+                    contributor="test", origin="plan", verified_at="2026-01-01T00:00:00Z",
+                )
+                self.assertEqual(evidence["status"], expected)
+                self.assertEqual(bool(evidence["content_sha256"]), expected == "verified")
+                self.assertEqual(bool(evidence["verified_at"]), expected == "verified")
+
+    def test_model_review_keeps_feedback_separate_by_revision(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            directory = repo / "openspec" / ".generated" / "project-review"
+            model = osmp.discovery_engine.load_model(repo, allow_empty=True, validate=False)
+            payload = {"action": "annotate", "object_id": "SEQ-01",
+                       "contributor": "reviewer", "raw_quote": "核对场景"}
+            with patch.object(osmp, "_resolve_model_feedback_context") as context:
+                for rev in ("a" * 64, "b" * 64):
+                    context.return_value = (model, rev, None, {"SEQ-01"})
+                    if "base_revision" in payload:
+                        self.assertEqual(osmp._handle_model_feedback_request(repo, directory, payload)[0], 409)
+                    payload["base_revision"] = rev
+                    status, result = osmp._handle_model_feedback_request(repo, directory, payload)
+                    self.assertEqual(status, 200, result)
+                for rev in ("a" * 64, "b" * 64):
+                    state = osmp.discovery_engine.load_collaboration_state(directory / rev)
+                    self.assertEqual(state["base_revision"], rev)
+
+    def test_discovery_question_only_and_exhausted_budget(self):
+        import discovery_engine as d
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            change = root / "openspec/changes/idea"
+            model = d.load_model(root, allow_empty=True, validate=False)
+            state = d.init_collaboration(model, change="idea", request_text="如何避免重复写入？")
+            d.save_collaboration_state(change, state)
+            rc, _, out = osmp.cmd_step(change, repo_root=root)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("EXPLORATION_REQUIRED", out)
+            self.assertIn("READY_TO_COMPILE: false", out)
+            self.assertIn("如何避免重复写入？", out)
+            self.assertIn("--mode co_creation", out)
+            self.assertFalse((change / "plan.json").exists())
+            with self.assertRaises(d.CollaborationError):
+                d.register_research(state, topic="重放", question="重复？", budget={"max_seconds": float("nan")})
+            rid = d.register_research(state, topic="重放", question="重复？", independent=False,
+                                      budget={"max_steps": 1})["research_id"]
+            with self.assertRaises(d.ResearchBudgetExceededError):
+                d.consume_research_budget(state, rid, steps=2)
+            self.assertEqual(d.derive_actions(model, state)["next_actions"][0]["action"], "collect_or_terminate")
+            d.collect_research(state, rid, findings=["首次发现"], arrived_late=True)
+            with self.assertRaises(d.CollaborationError):
+                d.collect_research(state, rid, findings=["替代"], arrived_late=False)
+            self.assertTrue(state["research"][0]["late_arrival"])
+            self.assertEqual(state["research"][0]["findings"], ["首次发现"])
+
+    def test_discovery_research_to_review_and_explicit_merge(self):
+        import discovery_engine as d
+        import model_projection as projection
+
+        model = d.empty_model("demo")
+        state = d.init_collaboration(model, change="explore", mode="rough_idea")
+        d.record_contribution(state, kind="hypothesis", raw_quote="原话 <不要执行>", content="摘要",
+                              target_ids=["c1"], contributor="reader")
+        task = d.register_research(state, topic="身份", question="能否重复写入？", target_ids=["c1"],
+                                   counter_hypothesis="重复写入", blocks_decision_ids=["decision"])
+        rid = task["research_id"]
+        actions = d.derive_actions(model, state)
+        self.assertFalse(actions["ready_to_compile"])
+        self.assertEqual(actions["independent_actions"], [])
+        self.assertEqual(actions["next_actions"][0]["research_id"], rid)
+        d.record_counter_evidence(state, rid, claim="重复消费", evidence="回放样例", target_ids=["c1"])
+        d.collect_research(state, rid, findings=["两次落账"], conclusion="按事件去重", arrived_late=True)
+        view = projection.project_views(model, mode="co_creation", collab_state=state)
+        view.update(collaboration=state, discovery=d.derive_actions(model, state), change_dir="/tmp/demo change")
+        self.assertEqual(view["discovery"]["state"], "PENDING_RESEARCH_MERGE")
+        page = logical_view._inject_model_workbench("<main></main>", view, mode="co_creation", root_path=Path("/tmp"))
+        for text in ("原话 &lt;不要执行&gt;", "迟到结果", "能否重复写入？", "回放样例", "按事件去重", "osmp model review"):
+            self.assertIn(text, page)
+        self.assertNotIn("osmp model-feedback", page)
+        d.merge_research(state, rid, resolution="supersede_hypothesis")
+        self.assertEqual(state["contributions"][0]["status"], "superseded")
+        self.assertTrue(d.derive_actions(model, state)["ready_to_compile"])
+
+    def test_discovery_candidate_feedback_and_local_reconfirmation(self):
+        import discovery_engine as d
+        import model_projection as projection
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = d.init_model(root, project="demo")
+            change = root / "openspec/changes/explore"
+            item = {"kind": "concept", "id": "retry", "title": "重试身份",
+                    "provenance": {"source_kind": "human", "contributor": "reader", "origin": "idea"}}
+            delta = {"candidate_id": "choice", "base_revision": d.compute_model_revision(base),
+                     "operations": [{"op": "add", "kind": "concept", "value": item}]}
+            d.save_delta(change, delta, candidate_id="choice")
+            view = projection.project_views(base, mode="change_review", delta=delta, root=root)
+            self.assertIn("retry", view["navigation"]["objects"])
+            payload = {"action": "confirm_target", "object_id": "retry", "mode": "change_review",
+                       "review_candidate_id": "choice", "raw_quote": " 确认重试身份 ", "contributor": "reader",
+                       "base_revision": view["model_revision"], "target_revision": view["target_revision"],
+                       "expected_content_sha256": logical_view._compute_object_content_hashes(view["navigation"])["retry"]}
+            code, result = osmp._handle_model_feedback_request(root, change, payload)
+            self.assertEqual(code, 200, result)
+            state = d.load_collaboration_state(change)
+            self.assertEqual(state["review_feedback"][0]["raw_quote"], payload["raw_quote"])
+            self.assertEqual(state["confirmations"][0]["content_sha256"], payload["expected_content_sha256"])
+            self.assertFalse(d.derive_actions(base, state, candidates={"choice": delta})["stale_confirmations"])
+            item["title"] = "新重试身份"
+            d.save_delta(change, delta, candidate_id="choice")
+            self.assertEqual(osmp._handle_model_feedback_request(root, change, payload)[0], 409)
+            self.assertEqual(len(d.load_collaboration_state(change)["review_feedback"]), 1)
+            self.assertEqual(d.derive_actions(base, state, candidates={"choice": delta})["state"], "RECONFIRMATION_REQUIRED")
+            delta["operations"] = [{"op": "modify", "id": "absent", "patch": {"title": "x"}}]
+            self.assertFalse(d.derive_actions(base, state, candidates={"choice": delta})["ready_to_compile"])
+
+    def test_model_review_displays_evidence_counts(self):
+        counts = {"verified": 3, "inferred": 2, "missing": 299, "stale": 1}
+        page = logical_view._inject_model_workbench(
+            "<html><body></body></html>",
+            {"evidence_summary": {"counts": counts}},
+            mode="project", root_path=None,
+        )
+        self.assertIn("实测 3 · 推演 2 · 缺证据 299 · 过期 1", page)
+
+    def test_model_review_never_serves_stale_html(self):
+        from http.client import HTTPConnection
+        from threading import Thread
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            change = repo / "openspec" / "changes" / "demo"
+            change.mkdir(parents=True)
+            page = repo / "review.html"
+            page.write_text("<html><body>old snapshot</body></html>", encoding="utf-8")
+            with patch.object(osmp, "_render_model_view_file") as render:
+                render.return_value = (0, [], str(page), {})
+                server, _, _ = osmp.create_model_review_http_server(change, repo_root=repo)
+                with server:
+                    thread = Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        for result in [(1, [], "", {}), OSError("render failed"), (0, [], "", {})]:
+                            with self.subTest(result=result):
+                                render.side_effect = [result]
+                                conn = HTTPConnection(*server.server_address, timeout=5)
+                                try:
+                                    conn.request("GET", "/")
+                                    response = conn.getresponse()
+                                    self.assertEqual(response.status, 500)
+                                    self.assertFalse(json.loads(response.read())["ok"])
+                                finally:
+                                    conn.close()
+                    finally:
+                        server.shutdown()
+                        thread.join()
+
+    def test_model_fold_cleanup_presence_and_symlink_guards(self):
+        import model_fold
+        import project_model
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ext:
+            root = Path(tmp)
+            keep_file = root / "openspec" / "changes" / "keepme" / "plan.json"
+            keep_file.parent.mkdir(parents=True)
+            keep_file.write_text("{}", encoding="utf-8")
+            model_fold._cleanup_publish_temps(root, stage_dir=root / "openspec", backup_dir=root / "openspec" / "changes")
+            self.assertTrue(keep_file.is_file(), "_cleanup_publish_temps 不得删除 openspec/ 或非临时子目录")
+
+            m = project_model.init_model(root, project="demo")
+            m["concepts"].append({
+                "id": "c1", "kind": "concept", "title": "T",
+                "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"},
+            })
+            m["manifest"]["baseline_state"] = "complete"
+            m = project_model.save_model(root, m)
+            bdir = root / "openspec" / ".model-backup-pub1"
+            bdir.mkdir(parents=True)
+            jpath = root / model_fold.PUBLISH_JOURNAL_REL
+            jpath.write_text(json.dumps({
+                "state": "SWAPPING", "publish_id": "pub1",
+                "backup_dir": "openspec/.model-backup-pub1",
+                "previous_presence": {},
+                "expected_base_revision": m["manifest"]["revision"],
+            }), encoding="utf-8")
+            with self.assertRaises(model_fold.PublishError):
+                model_fold.recover_publish(root)
+            self.assertTrue((root / "openspec" / "model" / "manifest.json").is_file())
+
+            secret = Path(ext) / "secret.md"
+            secret.write_text("# secret\n", encoding="utf-8")
+            cap = root / "openspec" / "specs" / "evil"
+            cap.mkdir(parents=True)
+            (cap / "spec.md").symlink_to(secret)
+            stage = root / "openspec" / ".model-stage-escape"
+            with self.assertRaises(project_model.PathEscapeError):
+                model_fold._stage_all_artifacts(
+                    root, stage, project_model.empty_model("demo"),
+                    specs_updates={}, topology_snapshot=None, entry_seeds=None,
+                    journal_path=root / "j.json",
+                )
+
+    def test_model_fold_idempotency_conflict_ledger_and_crash_order(self):
+        import copy
+        import model_fold
+        import project_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = project_model.init_model(root, project="demo")
+            m1 = copy.deepcopy(base)
+            m1["concepts"].append({
+                "id": "c1", "kind": "concept", "title": "V1",
+                "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"},
+            })
+            m1["manifest"]["baseline_state"] = "complete"
+            r1 = model_fold.publish_model(root, m1, idempotency_key="same-key")
+            self.assertEqual(r1["status"], "published")
+            replay = model_fold.publish_model(root, m1, idempotency_key="same-key")
+            self.assertEqual(replay["status"], "already_published")
+            m2 = copy.deepcopy(m1)
+            m2["concepts"][0]["title"] = "V2"
+            with self.assertRaises(model_fold.PublishConflictError):
+                model_fold.publish_model(root, m2, idempotency_key="same-key")
+
+            # COMMITTED 落盘前崩溃：journal 未提交，ledger 不得提前污染；recover 回滚后可重试成功
+            root2 = Path(tmp) / "crash-commit"
+            root2.mkdir()
+            project_model.init_model(root2, project="demo")
+            orig_wj = model_fold._write_journal
+
+            def crash_before_commit(jp, j, state, **kw):
+                if state == "COMMITTED":
+                    raise RuntimeError("crash before COMMITTED")
+                return orig_wj(jp, j, state, **kw)
+
+            model_fold._write_journal = crash_before_commit
+            try:
+                with self.assertRaises(RuntimeError):
+                    model_fold.publish_model(root2, m1, idempotency_key="crash-key")
+            finally:
+                model_fold._write_journal = orig_wj
+            rec = model_fold.recover_publish(root2)
+            self.assertEqual(rec["status"], "rolled_back")
+            retry = model_fold.publish_model(root2, m1, idempotency_key="crash-key")
+            self.assertEqual(retry["status"], "published")
+            self.assertEqual(len(project_model.load_model(root2)["concepts"]), 1)
+
+            # COMMITTED 已落盘但 ledger 缺失：recover_publish 自动补记 ledger
+            ledger_path = root2 / model_fold.PUBLISH_LEDGER_REL
+            ledger_path.write_text(json.dumps({"schema_version": 1, "entries": []}), encoding="utf-8")
+            rec_commit = model_fold.recover_publish(root2)
+            self.assertEqual(rec_commit["status"], "already_committed")
+            self.assertEqual(len(model_fold._read_ledger(root2, strict=True)), 1)
+
+            # 损坏 ledger 必须拒绝继续发布而非静默清空
+            ledger_path.write_text("{corrupt", encoding="utf-8")
+            with self.assertRaises(model_fold.PublishConflictError):
+                model_fold.publish_model(root2, m2, idempotency_key="after-corrupt")
+
+            # ROLLED_BACK journal 写失败时 backup_dir 须保留供下次重入恢复
+            root3 = Path(tmp) / "crash-rb"
+            root3.mkdir()
+            project_model.init_model(root3, project="demo")
+            try:
+                model_fold.publish_model(root3, m1, fail_at_stage="swap_midway", simulate_crash=True)
+            except model_fold.PublishInterruptedError:
+                pass
+
+            def fail_rb(jp, j, state, **kw):
+                if state == "ROLLED_BACK":
+                    raise OSError("disk full")
+                return orig_wj(jp, j, state, **kw)
+
+            model_fold._write_journal = fail_rb
+            try:
+                with self.assertRaises(OSError):
+                    model_fold.recover_publish(root3)
+            finally:
+                model_fold._write_journal = orig_wj
+            st = model_fold.inspect_publish_state(root3)
+            self.assertEqual(st["state"], "SWAPPING")
+            self.assertTrue(st["backup_exists"])
+            self.assertEqual(model_fold.recover_publish(root3)["status"], "rolled_back")
+
+    def test_discovery_invalid_candidate_and_challenged_confirmation(self):
+        import discovery_engine
+        import project_model
+
+        base = project_model.empty_model("demo")
+        base["concepts"].append({
+            "id": "c1", "kind": "concept", "title": "C1",
+            "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"},
+        })
+        base["manifest"]["baseline_state"] = "complete"
+        base["manifest"]["revision"] = project_model.compute_model_revision(base)
+        rev = base["manifest"]["revision"]
+
+        st = discovery_engine.init_collaboration(base, mode="full_proposal")
+        st["selected_candidate"] = "a"
+        cands = {
+            "a": {"schema_version": 1, "base_revision": rev, "operations": [
+                {"op": "add", "kind": "concept", "object": {"id": "c2", "kind": "concept", "title": "C2", "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"}}},
+            ]},
+            "b": {"schema_version": 1, "base_revision": rev, "operations": [
+                {"op": "add", "kind": "concept", "object": {"id": "c3", "kind": "concept", "title": "C3", "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"}}},
+            ]},
+            "bad": {"schema_version": 1, "base_revision": rev, "operations": [
+                {"op": "add", "kind": "concept", "object": {"id": "c4", "kind": "concept", "title": "C4"}},
+            ]},
+        }
+        act = discovery_engine.derive_actions(base, st, candidates=cands)
+        self.assertEqual(act["state"], "CONFLICT_RESOLUTION_REQUIRED")
+        self.assertTrue(any(c["code"] == "invalid_candidate" and c["candidate_a"] == "bad" for c in act["conflicts"]))
+
+        st2 = discovery_engine.init_collaboration(base, mode="single_request")
+        discovery_engine.confirm_target(st2, target_id="c1", content={"title": "C1"}, contributor="alice", raw_quote="确认 C1")
+        task = discovery_engine.register_research(st2, topic="t", question="q?", target_ids=["c1"])
+        discovery_engine.record_counter_evidence(st2, task["research_id"], claim="wrong", evidence="proof", refutes_hypothesis=True, target_ids=["c1"])
+        discovery_engine.collect_research(st2, task["research_id"], findings=["f"])
+        discovery_engine.merge_research(st2, task["research_id"], resolution="supersede_hypothesis")
+        ev = discovery_engine.evaluate_confirmations(st2, {"c1": {"title": "C1"}})
+        self.assertEqual(ev["by_target"]["c1"]["status"], "challenged")
+        self.assertFalse(ev["all_valid"])
+        act2 = discovery_engine.derive_actions(base, st2, current_contents={"c1": {"title": "C1"}})
+        self.assertEqual(act2["state"], "RECONFIRMATION_REQUIRED")
+
+    def test_model_delta_and_project_model_consistency(self):
+        import model_delta
+        import project_model
+
+        base = project_model.empty_model("demo")
+        base["concepts"].append({
+            "id": "c1", "kind": "concept", "title": "C1",
+            "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"},
+        })
+        base["manifest"]["baseline_state"] = "complete"
+        base["manifest"]["revision"] = project_model.compute_model_revision(base)
+        with self.assertRaises(model_delta.DeltaError):
+            model_delta.apply_delta(
+                base,
+                {"schema_version": 1, "base_revision": base["manifest"]["revision"],
+                 "operations": [{"op": "modify", "id": "c1", "patch": {"kind": "domain"}}]},
+            )
+
+        bm = project_model.empty_model("demo")
+        bm["architecture"]["components"] = [
+            {"id": "comp-a", "kind": "component", "label": "A", "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"}},
+            {"id": "comp-b", "kind": "component", "label": "B", "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"}},
+        ]
+        bm["architecture"]["edges"] = [{"from": "comp-a", "to": "comp-b", "contract": "c"}]
+        bm["manifest"]["baseline_state"] = "complete"
+        bm["manifest"]["revision"] = project_model.compute_model_revision(bm)
+        d_rm = model_delta.delta_from_plan(bm, {
+            "change": "rm-b", "why": "test",
+            "architecture": {
+                "modules": [{"id": "comp-a", "label": "A"}, {"id": "comp-b", "label": "B", "op": "remove"}],
+                "edges": [{"from": "comp-a", "to": "comp-b", "contract": "c"}],
+            },
+            "domains": [], "contracts": [], "decisions": [],
+        })
+        after_rm = model_delta.apply_delta(bm, d_rm, validate=True)
+        self.assertEqual(after_rm["architecture"]["edges"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            me = project_model.empty_model("demo")
+            me["architecture"]["strict_edges"] = True
+            project_model.save_model(root, me)
+            self.assertTrue(project_model.load_model(root)["architecture"].get("strict_edges"))
+
+            dm = project_model.empty_model("demo")
+            dm["domains"]["real-dom"] = {
+                "id": "real-dom", "kind": "domain", "title": "Real", "responsibility": "r",
+                "mechanisms": [{"id": "m1", "kind": "mechanism", "title": "M", "domain": "real-dom", "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"}}],
+                "scenarios": [], "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"},
+            }
+            dm["manifest"]["baseline_state"] = "complete"
+            project_model.save_model(root, dm)
+            (root / "openspec/model/domains/real-dom").rename(root / "openspec/model/domains/alias-dir")
+            mp = root / "openspec/model/manifest.json"
+            mf = json.loads(mp.read_text(encoding="utf-8"))
+            mf["files"] = [f.replace("real-dom", "alias-dir") for f in mf["files"]]
+            mp.write_text(json.dumps(mf), encoding="utf-8")
+            loaded = project_model.load_model(root, validate=False)
+            self.assertEqual(sorted(loaded["domains"].keys()), ["real-dom"])
+            self.assertEqual(len(loaded["domains"]["real-dom"]["mechanisms"]), 1)
+
+            # topology 变更须传播至引用 topology_ref 的组件
+            topo_path = root / "openspec" / "topology.json"
+            topo_path.write_text(json.dumps({"schema_version": 1, "modules": [{"id": "svc"}]}), encoding="utf-8")
+            tm = project_model.init_model(root, project="demo")
+            topo_path.write_text(json.dumps({"schema_version": 1, "modules": [{"id": "svc"}, {"id": "new"}]}), encoding="utf-8")
+            drift = model_delta.detect_drift(tm, root)
+            self.assertIn("svc", drift["impacted_object_ids"])
+
+    def test_model_projection_drift_rename_edge_and_feedback_mode(self):
+        import copy
+        import model_delta
+        import model_projection
+        import project_model
+
+        base = project_model.empty_model("demo")
+        base["evidence"].append({
+            "id": "ev:1", "kind": "evidence", "evidence_type": "source", "path": "a.py",
+            "status": "verified", "content_sha256": "abc",
+            "provenance": {"source_kind": "source_scan", "contributor": "a", "origin": "x"},
+        })
+        base["architecture"]["components"].extend([
+            {"id": "comp-old", "kind": "component", "label": "Old", "evidence": ["ev:1"], "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"}},
+            {"id": "comp-b", "kind": "component", "label": "B", "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"}},
+        ])
+        base["architecture"]["edges"].append({"id": "e-custom", "from": "comp-old", "to": "comp-b", "contract": "c1"})
+        base["manifest"]["baseline_state"] = "complete"
+        base["manifest"]["revision"] = project_model.compute_model_revision(base)
+
+        dr = {"has_drift": True, "stale_evidence_ids": ["ev:1"], "impacted_object_ids": ["ev:1", "comp-old"], "findings": []}
+        pv_dr = model_projection.project_views(base, mode="project", drift_report=dr)
+        self.assertEqual(pv_dr["navigation"]["objects"]["comp-old"]["evidence_status"], "stale")
+        comp_old_node = next(c for c in pv_dr["architecture_spec"]["components"] if "comp-old" in c["detail"])
+        self.assertIn("过期", comp_old_node["sublabel"])
+
+        d_ren = {"schema_version": 1, "base_revision": base["manifest"]["revision"], "operations": [{"op": "rename", "id": "comp-old", "new_id": "comp-new"}]}
+        pv_ren = model_projection.project_views(base, mode="change_review", delta=d_ren)
+        self.assertGreaterEqual(pv_ren["diff_summary"]["total_renamed"], 1)
+        wb_html = logical_view._inject_model_workbench("<html><body><main></main></body></html>", pv_ren, mode="change_review", root_path=None)
+        self.assertNotIn("共 0 项", wb_html)
+        self.assertNotIn("model-render", wb_html)
+
+        t_edge = copy.deepcopy(base)
+        t_edge["architecture"]["edges"][0]["reason"] = "updated"
+        df_e = model_delta.diff_models(base, t_edge)
+        spec_e = model_projection.build_architecture_spec(base, diff=df_e, side="merged")
+        self.assertEqual(spec_e["connections"][0].get("change"), "modified")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bm = project_model.init_model(root, project="demo")
+            bm["concepts"].append({
+                "id": "c1", "kind": "concept", "title": "Old",
+                "provenance": {"source_kind": "human", "contributor": "a", "origin": "x"},
+            })
+            bm["manifest"]["baseline_state"] = "complete"
+            bm = project_model.save_model(root, bm)
+            cdir = root / "openspec" / "changes" / "chg1"
+            (cdir / "model").mkdir(parents=True)
+            d_chg = {"schema_version": 1, "base_revision": bm["manifest"]["revision"],
+                     "operations": [{"op": "modify", "id": "c1", "patch": {"title": "New"}}]}
+            (cdir / "model" / "delta.json").write_text(json.dumps(d_chg), encoding="utf-8")
+            pv_chg = model_projection.project_views(bm, mode="change_review", delta=d_chg, root=root)
+            hashes = logical_view._compute_object_content_hashes(pv_chg["navigation"])
+            status, resp = osmp._handle_model_feedback_request(root, cdir, {
+                "action": "annotate", "object_id": "c1", "raw_quote": "检查修改",
+                "contributor": "alice", "base_revision": bm["manifest"]["revision"],
+                "mode": "change_review", "expected_content_sha256": hashes["c1"],
+            })
+            self.assertEqual(status, 200, resp)
+            bad_status, _ = osmp._handle_model_feedback_request(root, cdir, {
+                "action": "annotate", "object_id": "c1", "raw_quote": "检查修改",
+                "contributor": "alice", "base_revision": bm["manifest"]["revision"],
+                "mode": "change_review", "expected_content_sha256": "0" * 64,
+            })
+            self.assertEqual(bad_status, 409)
+
     """覆盖零截断渲染、Modern H5 多模态工作台与单波并发下限合单算法。"""
 
     def test_zero_truncation_rendering_for_long_signatures_ports_states_touches_and_titles(self):

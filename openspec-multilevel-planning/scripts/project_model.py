@@ -1217,7 +1217,10 @@ def query_model(
 
 
 def trace_object(model: dict[str, Any], object_id: str, *, root: Path | str | None = None) -> dict[str, Any]:
-    idx = index_model(model)
+    return trace_indexed_object(index_model(model), object_id, root=root)
+
+
+def trace_indexed_object(idx: dict[str, Any], object_id: str, *, root: Path | str | None = None) -> dict[str, Any]:
     by_id = idx["by_id"]
     if object_id not in by_id:
         raise KeyError(f"unknown model object: {object_id}")
@@ -1438,7 +1441,10 @@ def _plan_persistence_files(model: dict[str, Any]) -> dict[str, Any]:
     if isinstance(capabilities, list) and capabilities:
         planned["capabilities.json"] = capabilities
     arch = model.get("architecture")
-    if isinstance(arch, dict) and any(arch.get(k) for k in ("components", "edges", "forbidden_edges", "state_ownership")):
+    if isinstance(arch, dict) and (
+        any(arch.get(k) for k in ("components", "edges", "forbidden_edges", "state_ownership"))
+        or bool(arch.get("strict_edges"))
+    ):
         planned["architecture.json"] = arch
     data_model = model.get("data_model")
     if isinstance(data_model, list) and data_model:
@@ -1531,6 +1537,7 @@ def load_model(root: Path | str, *, allow_empty: bool = False, validate: bool = 
 
     pending_mechanisms: dict[str, list[dict[str, Any]]] = {}
     pending_scenarios: dict[str, list[dict[str, Any]]] = {}
+    domain_dir_to_id: dict[str, str] = {}
 
     for raw_rel in files:
         if not isinstance(raw_rel, str):
@@ -1580,6 +1587,7 @@ def load_model(root: Path | str, *, allow_empty: bool = False, validate: bool = 
                 fname = parts[2]
                 if fname == "model.json" and isinstance(data, dict):
                     did = str(data.get("id") or did_token)
+                    domain_dir_to_id[did_token] = did
                     dobj = copy.deepcopy(data)
                     dobj["mechanisms"] = list(dobj.get("mechanisms") or [])
                     dobj["scenarios"] = list(dobj.get("scenarios") or [])
@@ -1590,11 +1598,12 @@ def load_model(root: Path | str, *, allow_empty: bool = False, validate: bool = 
                     pending_scenarios[did_token] = data
 
     for did_token, mechs in pending_mechanisms.items():
-        if did_token in model["domains"]:
-            model["domains"][did_token]["mechanisms"] = mechs
+        did = domain_dir_to_id.get(did_token, did_token)
+        if did in model["domains"]:
+            model["domains"][did]["mechanisms"] = mechs
         else:
-            model["domains"][did_token] = {
-                "id": did_token,
+            model["domains"][did] = {
+                "id": did,
                 "kind": "domain",
                 "title": "",
                 "responsibility": "",
@@ -1602,11 +1611,12 @@ def load_model(root: Path | str, *, allow_empty: bool = False, validate: bool = 
                 "scenarios": [],
             }
     for did_token, scs in pending_scenarios.items():
-        if did_token in model["domains"]:
-            model["domains"][did_token]["scenarios"] = scs
+        did = domain_dir_to_id.get(did_token, did_token)
+        if did in model["domains"]:
+            model["domains"][did]["scenarios"] = scs
         else:
-            model["domains"][did_token] = {
-                "id": did_token,
+            model["domains"][did] = {
+                "id": did,
                 "kind": "domain",
                 "title": "",
                 "responsibility": "",
@@ -1707,6 +1717,11 @@ def _build_file_evidence(
         status = "verified"
         sha = _sha256_file(resolved)
         ts = verified_at
+    elif evidence_type == "source" and resolved.is_dir():
+        status = "inferred"
+        sha = ""
+        ts = ""
+        note = note or "源码目录存在，尚未核验具体文件与符号"
     else:
         status = "missing"
         sha = ""

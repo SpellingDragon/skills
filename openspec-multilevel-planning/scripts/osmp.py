@@ -10,6 +10,7 @@ import datetime
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -131,6 +132,11 @@ STEP_TASK_ROUTING = {
         "HUMAN_VIA_OMEGA",
         None,
         "存在未合入研究、候选冲突、过期确认或阻塞取舍；请先通过 osmp model diff/preview/research/contribute 闭合阻断项后再编译或签核。",
+    ),
+    "OMEGA_MODEL_EXPLORATION": (
+        "OMEGA",
+        None,
+        "先查模型、源码和反例，回答原问题。没有明确的变更意图时保留探索记录，不生成实施计划。",
     ),
     "SUBAGENT_MODEL_RESEARCH": (
         "SUBAGENT",
@@ -770,10 +776,11 @@ def _load_disk_candidate_deltas(cdir: Path) -> dict[str, dict]:
             continue
         try:
             raw = json.loads(fpath.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(raw, dict):
-            found[fpath.stem] = raw
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"无法读取候选方案 {fpath.name}: {exc}") from exc
+        if not isinstance(raw, dict) or not isinstance(raw.get("operations"), list):
+            raise ValueError(f"候选方案 {fpath.name} 缺少 operations 列表")
+        found[fpath.stem] = raw
     return found
 
 
@@ -791,6 +798,7 @@ def _derive_change_collab_actions(
         base_model,
         collab_state,
         candidates=candidates if candidates else None,
+        drift_report=discovery_engine.detect_drift(base_model, repo),
         fuse_halted=fuse_halted,
     )
     return collab_state, derived
@@ -804,6 +812,11 @@ def _format_model_collab_blockers(cdir: Path, repo: Path) -> list[str]:
     except Exception as exc:
         return [f"MODEL_COLLAB_BLOCKERS: 协作态解析失败 ({exc})"]
     items: list[str] = []
+    for action in derived.get("next_actions") or []:
+        if action["action"] == "review_drift":
+            items.append(f"drift:{action['findings_count']}")
+        if action.get("blocking") and action["action"] in ("continue_research", "collect_or_terminate"):
+            items.append(f"research:{action['research_id']}({action['status']}:{action['topic']})")
     for merge in derived.get("pending_research_merges") or []:
         rid = str(merge.get("research_id") or "")
         topic = str(merge.get("topic") or "")
@@ -843,6 +856,8 @@ def _cmd_step_model_discovery(
     dstate = str(derived.get("state") or "READY_TO_COMPILE")
     if dstate == "READY_TO_COMPILE":
         task_type = "OMEGA_PLAN_COMPILE"
+    elif dstate == "EXPLORATION_REQUIRED":
+        task_type = "OMEGA_MODEL_EXPLORATION"
     elif dstate == "RESEARCH_IN_PROGRESS":
         task_type = "SUBAGENT_MODEL_RESEARCH"
     else:
@@ -867,6 +882,9 @@ def _cmd_step_model_discovery(
     for mg in merge_list:
         late_flag = "late=true" if mg.get("late_arrival") else "late=false"
         out_lines.append(f"  - [{mg.get('research_id', '')}] {mg.get('topic', '')} ({late_flag})")
+    for action in derived.get("next_actions") or []:
+        if action.get("blocking") and action["action"] in ("continue_research", "collect_or_terminate"):
+            out_lines.append(f"BLOCKING_RESEARCH: {action['research_id']} {action['topic']} ({action['status']}) next={action['action']}")
     out_lines.append(f"INDEPENDENT_ACTIONS: {len(indep_list)}")
     for act in indep_list:
         ref_id = act.get("research_id") or act.get("task_id") or ""
@@ -880,6 +898,12 @@ def _cmd_step_model_discovery(
         out_lines.append(f"STALE_CONFIRMATIONS: {len(stale_confs)}")
         for sc in stale_confs:
             out_lines.append(f"  - {sc.get('target_id', '')}: {sc.get('status', '')}")
+    if dstate == "EXPLORATION_REQUIRED":
+        out_lines.append(f"QUESTION: {derived['next_actions'][0]['question']}")
+    out_lines.append("REVIEW_CMD: " + shlex.join([
+        "bash", str(Path(SCRIPTS_DIR) / "validate.sh"), "osmp", "model", "review",
+        str(cdir), "--root", str(repo), "--mode", "co_creation",
+    ]))
     out_lines.append(f"SUMMARY: {derived.get('summary', '')}")
     return 0, lines, "\n".join(out_lines) + "\n"
 
@@ -1101,11 +1125,11 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
                 tel,
                 base_suite_elapsed_sec=float(ckpt_summary.get("base_suite_elapsed_sec") or 0.0),
             )
-            timeout_ms = ephemeral_engine._recommended_watchdog_timeout_ms(
-                est_remaining_sec,
-                safety_factor=1.8,
-                floor_sec=300.0,
+            resume_args, timeout_ms, cost_lines = ephemeral_engine._synth_resume_advice(
+                est_remaining_sec, tel, float(ckpt_summary.get("base_suite_elapsed_sec") or 0),
+                ckpt_summary.get("script_baseline_sec") or {},
             )
+            out_lines.extend(cost_lines)
             obs_w = int(tel.get("observed_workers") or init_workers)
             worker_desc = (
                 f"pinned ({pinned_workers})"
@@ -1114,7 +1138,8 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
             )
             out_lines.append(
                 f"SYNTH_CHECKPOINT: completed={completed}/{total} remaining={remaining} "
-                f"killed={ckpt_summary['killed']} survived={ckpt_summary['survived']} (reusable)"
+                f"killed={ckpt_summary['killed']} survived={ckpt_summary['survived']} "
+                + ("(reuse subject to calibration)" if ckpt_summary.get("fallback_bound") else "(historical timing only)")
             )
             out_lines.append(
                 f"SYNTH_CALIBRATION: wall_sec_per_mutant={float(tel.get('wall_sec_per_mutant') or 0.0):.2f} "
@@ -1130,7 +1155,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
                 "EXEC_NOTE: timeout_ms is empirically calibrated from pilot/checkpoint telemetry with no artificial cap; "
                 "completed mutants are checkpointed incrementally (optional: pass --time-budget <sec> for bounded resumable slices)"
             )
-            out_lines.append(f"NEXT: bash {vq} osmp synth {cq}")
+            out_lines.append(f"NEXT: bash {vq} osmp synth {cq}{resume_args}")
         elif mutant_count > ephemeral_engine.DEFAULT_SYNTH_PILOT_THRESHOLD:
             pilot_n = min(mutant_count, ephemeral_engine.DEFAULT_SYNTH_PILOT_SIZE)
             avg_wo = (verify_elapsed / float(proven_count)) if proven_count > 0 else 5.0
@@ -1631,16 +1656,7 @@ def _load_or_init_collab(
 
 
 def _compute_model_object_hashes(by_id: dict[str, dict]) -> dict[str, str]:
-    hashes: dict[str, str] = {}
-    for oid, obj in sorted(by_id.items()):
-        if not isinstance(obj, dict):
-            continue
-        prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
-        sha = str(prov.get("content_sha256") or obj.get("content_sha256") or "").strip()
-        if not sha:
-            sha = discovery_engine.compute_content_sha256(obj)
-        hashes[str(oid)] = sha
-    return hashes
+    return {oid: discovery_engine.compute_content_sha256(obj) for oid, obj in by_id.items()}
 
 
 def _resolve_model_feedback_context(repo: Path, cdir: Path | None) -> tuple[dict | None, str, dict[str, str] | None, set[str] | None]:
@@ -1675,33 +1691,31 @@ def _handle_model_feedback_request(
     except Exception as exc:
         return 400, {"ok": False, "code": "MODEL_LOAD_FAILED", "error": str(exc)}
 
+    reviewed_model = base_model
+    mode = payload.get("mode")
+    expected_target = str(payload.get("target_revision") or "")
+    if base_model is not None and (mode in ("change_review", "co_creation") or expected_target):
+        candidate = str(payload.get("review_candidate_id") or "").strip() or None
+        try:
+            delta, _ = _resolve_change_candidate_delta(base_model, feedback_dir, root=repo, candidate_id=candidate)
+            if delta is not None:
+                reviewed_model = discovery_engine.create_candidate(
+                    base_model, delta, root=repo, candidate_id=candidate, validate=False,
+                )["model"]
+            if expected_target and (delta is None or discovery_engine.compute_model_revision(reviewed_model) != expected_target):
+                return 409, {"ok": False, "code": "STALE_REVISION", "error": "候选方案已变化，请刷新页面后重新核对。"}
+        except (OSError, ValueError, KeyError) as exc:
+            return 409, {"ok": False, "code": "STALE_REVISION", "error": f"无法核对候选方案：{exc}"}
+    reviewed_objects = discovery_engine.index_model(reviewed_model)["by_id"] if reviewed_model is not None else {}
+    if reviewed_model is not base_model:
+        valid_ids = set(reviewed_objects)
+        obj_hashes = _compute_model_object_hashes(reviewed_objects)
     valid_ok, http_status, msg, normalized = logical_view.validate_model_feedback_payload(
         payload,
         current_revision=current_rev,
         current_object_hashes=obj_hashes,
         valid_object_ids=valid_ids,
     )
-    if (
-        not valid_ok
-        and http_status == 409
-        and "STALE_OBJECT_VERSION" in msg
-        and base_model is not None
-        and isinstance(obj_hashes, dict)
-    ):
-        oid = str(payload.get("object_id") or "").strip()
-        exp_sha = str(payload.get("expected_content_sha256") or "").strip()
-        if oid and exp_sha:
-            proj = logical_view.model_projection.project_views(base_model, mode="project", root=repo)
-            view_hashes = logical_view._compute_object_content_hashes(proj.get("navigation") or {})
-            if view_hashes.get(oid) == exp_sha and oid in obj_hashes:
-                aligned = dict(payload)
-                aligned["expected_content_sha256"] = obj_hashes[oid]
-                valid_ok, http_status, msg, normalized = logical_view.validate_model_feedback_payload(
-                    aligned,
-                    current_revision=current_rev,
-                    current_object_hashes=obj_hashes,
-                    valid_object_ids=valid_ids,
-                )
     if not valid_ok:
         code = msg.split(":", 1)[0].strip() if ":" in msg else "INVALID_PAYLOAD"
         return http_status, {
@@ -1710,6 +1724,11 @@ def _handle_model_feedback_request(
             "error": msg,
             **normalized,
         }
+
+    if base_model is not None and feedback_dir == repo / "openspec" / ".generated" / "project-review":
+        state = discovery_engine.load_collaboration_state(feedback_dir) if _has_collab_state(feedback_dir) else {}
+        if state.get("base_revision") != current_rev:
+            feedback_dir = feedback_dir / current_rev
 
     if not _has_collab_state(feedback_dir):
         model_for_init = base_model if base_model is not None else discovery_engine.load_model(repo, allow_empty=True, validate=False)
@@ -1735,6 +1754,12 @@ def _handle_model_feedback_request(
         if opt_k not in ("action", "object_id", "base_revision", "raw_quote", "contributor"):
             ext_payload[opt_k] = opt_v
 
+    ext_payload.pop("current_content", None)
+    if normalized["object_id"] in reviewed_objects:
+        current = reviewed_objects[normalized["object_id"]]
+        if normalized["action"] == "confirm_target":
+            ext_payload["content"] = current
+        ext_payload["current_content"] = current
     try:
         receipt = discovery_engine.record_review_feedback(
             feedback_dir,
@@ -1843,14 +1868,27 @@ def _render_model_view_file(
             elif require_delta:
                 raise FileNotFoundError(f"未在 {cdir} 找到候选 delta 或 plan.json")
 
+    if cdir is None:
+        review_dir = root / "openspec" / ".generated" / "project-review"
+        revision = discovery_engine.compute_model_revision(base_model)
+        for folder in (review_dir / revision, review_dir):
+            if _has_collab_state(folder):
+                state = discovery_engine.load_collaboration_state(folder)
+                if state.get("base_revision") == revision:
+                    collab_state = state
+                    break
     rc, lines, rendered_path = logical_view.render_model_html(
         base_model,
+        change_dir=cdir,
+        candidate_id=candidate_id,
         output_path=out_path,
         mode=mode,
         target_model=target_model,
         delta=delta_obj,
         collab_state=collab_state,
         candidates=candidates_map,
+        discovery_candidates=disk_cands if cdir is not None else None,
+        drift_report=discovery_engine.detect_drift(base_model, root),
         focus_id=focus_id,
         root=root,
     )
@@ -2342,15 +2380,12 @@ def create_model_review_http_server(
                         focus_id=focus_id,
                         require_delta=False,
                     )
-                    target_html = Path(out_now) if rc_now == 0 and out_now else html_file
+                    if rc_now != 0 or not out_now:
+                        raise ValueError("model view render failed")
+                    raw_html = Path(out_now).read_text(encoding="utf-8")
                 except Exception:
-                    if not html_file.is_file():
-                        self._send_json(500, {"ok": False, "error": "model view render failed"})
-                        return
-                    cur_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
-                    cur_rev = discovery_engine.compute_model_revision(cur_model)
-                    target_html = html_file
-                raw_html = target_html.read_text(encoding="utf-8")
+                    self._send_json(500, {"ok": False, "error": "model view render failed"})
+                    return
             live_html = logical_view.inject_model_live_session(
                 raw_html,
                 session_token=token,
@@ -2391,6 +2426,8 @@ def create_model_review_http_server(
                     })
                     return
             with req_lock:
+                payload["mode"] = mode
+                payload["review_candidate_id"] = candidate_id or ""
                 status_code, body_obj = _handle_model_feedback_request(repo, feedback_dir, payload)
             self._send_json(status_code, body_obj)
             if once and status_code == 200:
@@ -4257,10 +4294,11 @@ def _model_cmd_render(args: list[str], root: Path, *, as_json: bool) -> tuple[in
     if mode not in ("project", "co_creation", "change_review"):
         return _model_error("render", f"unsupported mode: {mode}", code="usage_error", as_json=as_json, rc=2)
 
-    out_path = Path(out_arg).resolve() if out_arg else (root / "openspec" / ".generated" / "project" / "project.html")
     cdir = Path(change_dir).resolve() if change_dir else None
+    folder = Path("changes") / cdir.name if cdir else Path("project")
+    out_path = Path(out_arg).resolve() if out_arg else root / "openspec" / ".generated" / folder / f"{mode}.html"
     try:
-        base_model = discovery_engine.load_model(root, allow_empty=False, validate=False)
+        base_model = discovery_engine.load_model(root, allow_empty=cdir is not None, validate=False)
         rev = discovery_engine.compute_model_revision(base_model)
         r_rc, r_lines, rendered_out, _pkg = _render_model_view_file(
             base_model,
@@ -4373,6 +4411,9 @@ def _model_cmd_preview(args: list[str], root_override: Path | None, *, as_json: 
                 delta=delta_obj,
                 collab_state=collab_state,
                 candidates=cands,
+                change_dir=cdir,
+                candidate_id=candidate_id,
+                drift_report=discovery_engine.detect_drift(base_model, repo),
                 focus_id=focus_id,
                 root=repo,
             )
@@ -5193,6 +5234,38 @@ def _model_cmd_review(args: list[str], root_override: Path | None) -> tuple[int,
         return 1, [f"FAIL model:review {exc}"], f"FAIL model:review {exc}\n"
 
 
+_MODEL_VALUE_FLAGS = frozenset({
+    "--from-plan", "--project", "--unknown-scope", "--contributor",
+    "--kind", "--domain", "--text",
+    "--scan-dir",
+    "--out", "--mode", "--change-dir", "--candidate", "--focus",
+    "--against",
+    "--quote", "--content", "--target", "--dep",
+    "--topic", "--question", "--blocks-decision",
+    "--max-steps", "--max-seconds", "--max-items", "--counter-hypothesis",
+    "--id", "--steps", "--seconds", "--items",
+    "--claim", "--evidence", "--finding", "--conclusion",
+    "--resolution", "--note", "--target-updates",
+    "--reason", "--outcome",
+    "--host", "--port",
+})
+
+
+def _has_standalone_help_flag(args: list[str]) -> bool:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            return False
+        if tok in ("-h", "--help"):
+            return True
+        if tok in _MODEL_VALUE_FLAGS:
+            idx += 2
+            continue
+        idx += 1
+    return False
+
+
 def cmd_model(argv: list[str]) -> tuple[int, list[str], str]:
     """统一模型命令入口，涵盖建模初始化、检查、查询、漂移、渲染、预览、比较、协作、研究、恢复与审阅服务。"""
     if not argv:
@@ -5205,7 +5278,7 @@ def cmd_model(argv: list[str]) -> tuple[int, list[str], str]:
         return _model_error("model", err, code="usage_error", as_json=as_json, rc=2)
     if not rest:
         return 2, [_MODEL_USAGE], _MODEL_USAGE + "\n"
-    if rest[0] in ("-h", "--help") or any(tok in ("-h", "--help") for tok in rest[1:]):
+    if rest[0] in ("-h", "--help") or _has_standalone_help_flag(rest[1:]):
         return 0, [_MODEL_USAGE], _MODEL_USAGE + "\n"
 
     subcmd = rest[0]
@@ -5274,7 +5347,7 @@ def main(argv=None) -> int:
         print(
             "usage: osmp.py <doctor|model|probe|step|sign|feedback|done|reopen|check-harness|synth|rule|fold|compile|view|status|review> [change-dir] "
             "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] [--cascade] "
-            "[--pilot [N]] [--time-budget SEC] "
+            "[--pilot [N]] [--screen] [--time-budget SEC] "
             "[--feedback-json JSON] [--rulings-json JSON | --rulings-file PATH] [--repo DIR] "
             "[--host HOST] [--port PORT] [--no-browser] [--once]"
         )
@@ -5314,6 +5387,7 @@ def main(argv=None) -> int:
 
     if subcmd == "synth":
         pilot_count = None
+        screen = False
         time_budget_sec = None
         idx = 2
         while idx < len(args):
@@ -5321,12 +5395,16 @@ def main(argv=None) -> int:
             if tok in ("--repo", "--repo-root"):
                 idx += 2
                 continue
+            if tok == "--screen":
+                screen = True
+                idx += 1
+                continue
             if tok == "--pilot":
                 if idx + 1 < len(args) and not args[idx + 1].startswith("-"):
                     try:
                         pilot_count = int(args[idx + 1])
                     except ValueError:
-                        print("usage: osmp.py synth <change-dir> [--pilot [N]] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                        print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
                         return 2
                     if pilot_count <= 0:
                         print("invalid --pilot count: must be > 0", file=sys.stderr)
@@ -5341,7 +5419,7 @@ def main(argv=None) -> int:
                 try:
                     pilot_count = int(raw_p)
                 except ValueError:
-                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
                     return 2
                 if pilot_count <= 0:
                     print("invalid --pilot count: must be > 0", file=sys.stderr)
@@ -5350,14 +5428,14 @@ def main(argv=None) -> int:
                 continue
             if tok == "--time-budget":
                 if idx + 1 >= len(args):
-                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
                     return 2
                 try:
                     time_budget_sec = float(args[idx + 1])
                 except ValueError:
                     print("invalid --time-budget: must be a positive number of seconds", file=sys.stderr)
                     return 2
-                if time_budget_sec <= 0:
+                if not math.isfinite(time_budget_sec) or time_budget_sec <= 0:
                     print("invalid --time-budget: must be > 0", file=sys.stderr)
                     return 2
                 idx += 2
@@ -5369,7 +5447,7 @@ def main(argv=None) -> int:
                 except ValueError:
                     print("invalid --time-budget: must be a positive number of seconds", file=sys.stderr)
                     return 2
-                if time_budget_sec <= 0:
+                if not math.isfinite(time_budget_sec) or time_budget_sec <= 0:
                     print("invalid --time-budget: must be > 0", file=sys.stderr)
                     return 2
                 idx += 1
@@ -5381,6 +5459,7 @@ def main(argv=None) -> int:
             repo_root=repo,
             pilot_count=pilot_count,
             time_budget_sec=time_budget_sec,
+            screen=screen,
         )
         sys.stdout.write(_render_v3_cli_output(rc, lines, out))
         return rc

@@ -840,6 +840,11 @@ def _apply_modify_fields(target: dict[str, Any], op: dict[str, Any], object_id: 
                 f"modify cannot change id for {object_id}; use op='rename'",
                 errors=[_make_error("invalid_modify_id", "use rename operation to change id", object_id=object_id, field="id")],
             )
+        if "kind" in raw and str(raw["kind"]) != str(target.get("kind", "")):
+            raise DeltaError(
+                f"modify cannot change immutable field 'kind' for {object_id}",
+                errors=[_make_error("immutable_field", "cannot modify field kind", object_id=object_id, field="kind")],
+            )
         if deep_merge and source_name == "patch":
             _deep_merge_dict(target, raw)
         else:
@@ -2735,10 +2740,15 @@ def detect_drift(
             "detail": f"mounted '{TOPOLOGY_REL}' is missing on disk",
         })
 
-    seed_ids = sorted(
-        {str(f["object_id"]) for f in findings if f.get("object_id")}
-        | stale_evidence_ids
-    )
+    seed_id_set: set[str] = {str(f["object_id"]) for f in findings if f.get("object_id")} | stale_evidence_ids
+    if any(
+        f.get("drift_kind") in ("modified_topology", "missing_topology")
+        for f in by_category.get("spec_or_topology_drift") or []
+    ):
+        for comp in components:
+            if comp.get("topology_ref"):
+                seed_id_set.add(str(comp["id"]))
+    seed_ids = sorted(seed_id_set)
     closure = compute_impact_closure(model, seed_ids)
     all_model_ids = set(index_model(model)["by_id"].keys())
     impacted_object_ids = sorted((set(seed_ids) | set(closure["impacted_ids"])) & all_model_ids)
@@ -2990,11 +3000,10 @@ def delta_from_plan(
             emit_object("state_ownership", st)
 
     base_arch = base_model.get("architecture") or {}
-    known_comp_ids = {
-        oid for oid, (k, _o) in base_records.items() if k == "component"
-    } | {
-        str(c.get("id")) for c in (inc_arch.get("components") or []) if isinstance(c, dict) and c.get("id")
-    }
+    known_comp_ids = (
+        {oid for oid, (k, _o) in base_records.items() if k == "component"}
+        | {str(c.get("id")) for c in (inc_arch.get("components") or []) if isinstance(c, dict) and c.get("id")}
+    ) - explicit_remove_components
     raw_arch = plan.get("architecture") or {}
     for list_key, kind, rem_list, is_forbid in (
         ("edges", "edge", explicit_remove_edges, False),
@@ -3008,8 +3017,11 @@ def delta_from_plan(
         rem_keys = {_edge_key(e, forbidden=is_forbid) for e in rem_list}
         merged_inc_edges: dict[str, dict[str, Any]] = {}
         for e in inc_arch.get(list_key) or []:
-            if isinstance(e, dict):
-                merged_inc_edges[_edge_key(e, forbidden=is_forbid)] = e
+            if not isinstance(e, dict):
+                continue
+            if str(e.get("from") or "").strip() in explicit_remove_components or str(e.get("to") or "").strip() in explicit_remove_components:
+                continue
+            merged_inc_edges[_edge_key(e, forbidden=is_forbid)] = e
         # Preserve cross-round edges in plan.json whose endpoints live in base_model rather than this plan.
         for raw_e in raw_arch.get(list_key) or []:
             if not isinstance(raw_e, dict):

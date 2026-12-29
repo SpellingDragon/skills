@@ -5,6 +5,7 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -664,11 +665,14 @@ def evaluate_confirmations(
                         }
 
         dep_changed = bool(changed_deps)
+        challenged = bool(conf.get("challenged_by_counter_evidence", False))
         reasons: list[str] = []
         if content_changed:
             reasons.append("content")
         if dep_changed:
             reasons.append("dependency")
+        if challenged:
+            reasons.append("counter_evidence")
 
         if content_changed and dep_changed:
             eval_status = "stale_content_and_dependency"
@@ -676,6 +680,8 @@ def evaluate_confirmations(
             eval_status = "stale_content"
         elif dep_changed:
             eval_status = "stale_dependency"
+        elif challenged:
+            eval_status = "challenged"
         else:
             eval_status = "valid"
 
@@ -736,7 +742,7 @@ def register_research(
         for key in ("max_steps", "max_seconds", "max_items"):
             if key in budget:
                 val = budget[key]
-                if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
                     raise CollaborationError(f"budget.{key} must be a non-negative number", code="invalid_budget")
                 raw_budget[key] = int(val) if key in ("max_steps", "max_items") else float(val)
 
@@ -798,7 +804,7 @@ def consume_research_budget(
             code="invalid_research_transition",
         )
     for name, val in (("steps", steps), ("seconds", seconds), ("items", items)):
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
             raise CollaborationError(f"{name} must be a non-negative number", code="invalid_budget_delta")
 
     budget = task["budget"]
@@ -909,7 +915,7 @@ def collect_research(
 ) -> dict[str, Any]:
     """Collect research findings without merging them; late arrivals always stay pending_merge."""
     task = _get_research(state, research_id)
-    if task["status"] in ("terminated", "merged"):
+    if task["status"] not in ("registered", "in_progress"):
         raise CollaborationError(
             f"cannot collect research '{research_id}' in status '{task['status']}'",
             code="invalid_research_transition",
@@ -1227,15 +1233,49 @@ def _evaluate_candidates_for_actions(
                 "detail": f"candidate '{cid}' base_revision {raw['base_revision']} != current {base_rev}",
             })
 
-    if len(delta_candidates) >= 2:
+    if len(delta_candidates) == 1:
+        cid, raw = next(iter(delta_candidates.items()))
+        if "operations" in raw:
+            try:
+                create_candidate(base_model, raw, candidate_id=cid, strict_base_revision=False, validate=True)
+            except (DeltaError, ModelValidationError) as exc:
+                add_conflict({"code": "invalid_candidate", "severity": "conflict", "object_id": "",
+                              "candidate_a": cid, "candidate_b": "", "fields": [], "detail": str(exc)})
+    elif len(delta_candidates) >= 2:
         try:
             report = compare_candidates(base_model, delta_candidates)
         except (DeltaError, ModelValidationError) as exc:
-            # Fallback to pairwise detect_conflicts when full candidate materialization fails.
+            # Fallback to per-candidate validation plus pairwise detect_conflicts so invalid candidates are never hidden.
             names = sorted(delta_candidates.keys())
+            invalid_cids: set[str] = set()
+            for cid in names:
+                cand_raw = delta_candidates[cid]
+                if "model" in cand_raw and "diff" in cand_raw:
+                    continue
+                try:
+                    create_candidate(
+                        base_model,
+                        copy.deepcopy(cand_raw),
+                        candidate_id=cid,
+                        strict_base_revision=False,
+                        validate=True,
+                    )
+                except (DeltaError, ModelValidationError) as cand_exc:
+                    invalid_cids.add(cid)
+                    add_conflict({
+                        "code": "invalid_candidate",
+                        "severity": "conflict",
+                        "object_id": "",
+                        "candidate_a": cid,
+                        "candidate_b": "",
+                        "fields": [],
+                        "detail": str(cand_exc),
+                    })
             fell_back = False
             for i, cid_a in enumerate(names):
                 for cid_b in names[i + 1:]:
+                    if cid_a in invalid_cids or cid_b in invalid_cids:
+                        continue
                     da = copy.deepcopy(delta_candidates[cid_a])
                     db = copy.deepcopy(delta_candidates[cid_b])
                     if "operations" not in da or "operations" not in db:
@@ -1250,7 +1290,7 @@ def _evaluate_candidates_for_actions(
                     for item in pair.get("conflicts") or []:
                         if item.get("severity") == "conflict":
                             add_conflict(dict(item))
-            if not fell_back:
+            if not fell_back and not invalid_cids:
                 add_conflict({
                     "code": "invalid_candidate",
                     "severity": "conflict",
@@ -1290,7 +1330,25 @@ def derive_actions(
         candidates if candidates is not None else (collab_state.get("alternatives") or {})
     )
     conflicts = _evaluate_candidates_for_actions(base_model, base_rev, collab_state, effective_candidates)
-    conf_eval = evaluate_confirmations(collab_state, current_contents or {}, current_dep_versions)
+    contents = dict(current_contents or {})
+    versions = {}
+    for conf in collab_state.get("confirmations") or []:
+        if conf.get("status") == "superseded" or "review_candidate_id" not in conf:
+            continue
+        cid = conf["review_candidate_id"]
+        tid = conf["target_id"]
+        if tid in contents:
+            continue
+        if cid not in versions:
+            candidate = effective_candidates.get(cid) if cid else None
+            current = base_model
+            if cid:
+                current = (candidate or {}).get("model")
+                if current is None and candidate and not conflicts:
+                    current = create_candidate(base_model, candidate, candidate_id=cid, validate=False)["model"]
+            versions[cid] = index_model(current)["by_id"] if current is not None else {}
+        contents[tid] = versions[cid].get(tid)
+    conf_eval = evaluate_confirmations(collab_state, contents, current_dep_versions)
     stale_confirmations = list(conf_eval["stale"])
 
     pending_research_merges: list[dict[str, Any]] = []
@@ -1320,9 +1378,10 @@ def derive_actions(
                 "conclusion": str(task.get("conclusion") or ""),
             })
         elif status in ("registered", "in_progress"):
-            if is_indep:
+            research_action = "collect_or_terminate" if task.get("budget_exceeded") else "continue_research"
+            if is_indep and not blocks_ids:
                 independent_actions.append({
-                    "action": "continue_research",
+                    "action": research_action,
                     "research_id": rid,
                     "topic": topic,
                     "status": status,
@@ -1332,6 +1391,7 @@ def derive_actions(
                 })
             if (not is_indep) or bool(blocks_ids):
                 blocking_research.append({
+                    "action": research_action,
                     "research_id": rid,
                     "topic": topic,
                     "status": status,
@@ -1454,8 +1514,13 @@ def derive_actions(
             "blocking": True,
         })
 
+    next_actions.extend(
+        {**task, "blocking": True} for task in blocking_research
+    )
     next_actions.extend(copy.deepcopy(independent_actions))
 
+    inputs = [c for c in collab_state.get("contributions") or [] if c.get("status") != "superseded"]
+    question_only = inputs and not effective_candidates and all(c.get("kind") == "question" for c in inputs)
     if pending_research_merges:
         state_name = "PENDING_RESEARCH_MERGE"
         ready = False
@@ -1481,6 +1546,12 @@ def derive_actions(
         state_name = "RESEARCH_IN_PROGRESS"
         ready = False
         summary = f"{len(blocking_research)} blocking research task(s) are still running."
+    elif question_only:
+        state_name = "EXPLORATION_REQUIRED"
+        ready = False
+        summary = "目前只有提问。先核对已有证据并回答问题，确认有变更目标后再编译。"
+        next_actions.insert(0, {"action": "investigate_question", "blocking": True,
+                                "question": inputs[-1]["raw_quote"], "target_ids": inputs[-1]["target_ids"]})
     else:
         state_name = "READY_TO_COMPILE"
         ready = True
@@ -1663,6 +1734,7 @@ def record_review_feedback(
                 actual_revision=expected_obj_sha,
             )
 
+    data.pop("current_content", None)
     action_result: dict[str, Any]
     if action == "confirm_target":
         target_content = data.get("content", {"object_id": norm_obj})
@@ -1676,6 +1748,8 @@ def record_review_feedback(
             source_kind=str(data.get("source_kind") or "human"),
             entry_kind=str(data.get("entry_kind") or "confirmation"),
         )
+        if "review_candidate_id" in data and (data["review_candidate_id"] or not data.get("target_revision")):
+            state["confirmations"][-1]["review_candidate_id"] = data["review_candidate_id"]
     elif action == "request_research":
         action_result = register_research(
             state,
