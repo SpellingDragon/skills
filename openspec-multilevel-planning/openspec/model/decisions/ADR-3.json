@@ -1,0 +1,72 @@
+{
+  "assumptions": [],
+  "components": [
+    "ephemeral_engine",
+    "logical_view",
+    "osmp",
+    "plan_ir"
+  ],
+  "context": "反复打断人类重签，且粗暴抽样漏检真实边界缺陷、静态锁死并发违背相对资源弹性原则。",
+  "contracts": [
+    "C3",
+    "C4",
+    "C5",
+    "C6"
+  ],
+  "decision": "引入剥离叶切分细节的高层架构哈希，允许在已签活跃模块目录前缀内经事务命令补拆接线叶免重签，并在合成与折叠入口强验已证文件哈希闭合；坚守能力升级不降级与八成纯相对资源比例原则，通过 Go 包反向依赖闭包剪除无关验证脚本、挂载外部消费包测试、静态豁免哨兵错误纯文案与对称内部常量等价变异实现无损提速，仅对超大规模同分支冗余算子分层封顶（确保生产决策分支零漏检），并支持多行预算解析与盲审脱敏契约导出。",
+  "domain": "05-engine-hardening",
+  "evidence": [
+    "ev:cmd:C3",
+    "ev:cmd:C4",
+    "ev:cmd:C5",
+    "ev:cmd:C6",
+    "ev:source:ephemeral_engine",
+    "ev:source:logical_view",
+    "ev:source:osmp",
+    "ev:source:plan_ir",
+    "ev:topology:main"
+  ],
+  "high_risk": true,
+  "id": "ADR-3",
+  "invalidated_if": [],
+  "kind": "decision",
+  "leaves": [
+    "03-review-workbench#03.1",
+    "03-review-workbench#03.2",
+    "04-fold-and-docs#04.2",
+    "04-fold-and-docs#04.3",
+    "05-engine-hardening#05.1",
+    "05-engine-hardening#05.2",
+    "05-engine-hardening#05.3"
+  ],
+  "provenance": {
+    "confidence": "high",
+    "contributor": "plan-import",
+    "origin": "openspec/changes/delta-import/plan.json#adrs[2]",
+    "quote": "引入剥离叶切分细节的高层架构哈希，允许在已签活跃模块目录前缀内经事务命令补拆接线叶免重签，并在合成与折叠入口强验已证文件哈希闭合；坚守能力升级不降级与八成纯相对资源比例原则，通过 Go 包反向依赖闭包剪除无关验证脚本、挂载外部消费包测试、静态豁免哨兵错误纯文案与对称内部常量等价变异实现无损提速，仅对超大规模同分支冗余算子分层封顶（确保生产决策分支零漏检），并支持多行预算解析与盲审脱敏契约导出。",
+    "source_kind": "plan_import"
+  },
+  "rejected_alternatives": [
+    {
+      "option": "任何叶微调均打回人类重签，并通过跳过生产分支的粗暴抽样或写死绝对内存上限来压降变异耗时",
+      "reason": "反复打断人类重签，且粗暴抽样漏检真实边界缺陷、静态锁死并发违背相对资源弹性原则。"
+    }
+  ],
+  "relates_to": [
+    "C3",
+    "C4",
+    "C5",
+    "C6",
+    "ephemeral_engine",
+    "logical_view",
+    "osmp",
+    "plan_ir"
+  ],
+  "scenarios": [
+    "SEQ-AMEND-AND-SYNTH",
+    "SEQ-DISCOVERY-TO-COMPILE"
+  ],
+  "status": "accepted",
+  "title": "高层架构锁与模块内叶修订解耦及无损能力升级对抗合成",
+  "tradeoffs": "精确构建反向包依赖闭包与等价变异静态分类器，在守住全分支验证强度的同时消除百工单级长尾空跑。"
+}

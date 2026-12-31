@@ -1,0 +1,84 @@
+{
+  "capability": "battle-hardened-engine",
+  "components": [
+    "ephemeral_engine",
+    "plan_ir"
+  ],
+  "concepts": [
+    "concept:domain:05-engine-hardening"
+  ],
+  "contracts": [
+    "C5",
+    "C6"
+  ],
+  "decisions": [
+    "ADR-3"
+  ],
+  "depends_on": [],
+  "design_notes": "针对实战百工单与六千变异体反馈一次性根治重签摩擦、后门漏检与长尾耗时。重签后先复现六项语义反例，再修复并复验。逐单核对全部 16 份源码和验证脚本凭证，优先复验 02.3、03.1–03.3、04.2、05.2、05.3，其他变动项同样重验，禁止直接刷新摘要。基线仅在候选、基线提交、计划、脚本、依赖、环境和策略一致且无预构建副作用时复用。跨作用域差异回退全文分析，禁写字节码并防止读取过期缓存。macOS 与 Linux 采样 CPU 时间差和内存压力，采样不可用时保守回退。空闲有积压时定时补位，单个慢样本不能触发连续降档，持续超限或超时才退避。按八成相对资源预算调节。固定同机同差异各测三轮，分列冷启动与续跑中位数、吞吐、P90 和并发轨迹。目标为静态分析低于 3 秒，check-harness 低于 20 秒，12 核空闲机有积压时观察 6–9 并发及 65%–80% CPU，不写死并发。等价去噪须留依据并保留每个差异块与分支，快筛仅定位漏测，全量复验后才能折叠。",
+  "evidence": [
+    "ev:source:ephemeral_engine",
+    "ev:source:plan_ir",
+    "ev:test:test_v5_battle_hardening-dc82e70e45"
+  ],
+  "forbidden": "禁止越出已签模块前缀免重签扩写面，禁止快筛结果冒充折叠放行凭据，禁止盲审契约泄露候选源码",
+  "id": "05-engine-hardening",
+  "interface": "plan_ir.architectural_hash / validate_leaf_amendment / ephemeral_engine.amend_leaves_v3 / export_blind_contract",
+  "kind": "domain",
+  "leaves": [
+    {
+      "depends_on": [
+        "01-discovery-state#01.1"
+      ],
+      "goal": "在计划编译入口对齐单一准备度与漂移门禁并固化 model_binding，实现高层架构语义哈希与已签模块前缀内叶写面修订校验器",
+      "id": "05-engine-hardening#05.1",
+      "symptom_ids": [
+        "S3",
+        "S5"
+      ],
+      "touches": [
+        "scripts/plan_ir.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "05-engine-hardening#05.1"
+      ],
+      "goal": "实现模块内叶修订锁刷新、合成与折叠期已证写面闭合核验、反向闭包剪枝与外部消费包测试回退、哨兵错误文案与对称常量等价豁免、零分支漏检下同分支冗余算子分层封顶、八成相对资源 AIMD 恢复、快筛水印禁折、折叠 --bootstrap-model、多行预算解析与盲审脱敏契约导出。核验验证脚本聚合摘要，按文件复用语法树，按完整指纹复用通过的基线，隔离字节码缓存，按实时资源与定时采样调度长任务",
+      "id": "05-engine-hardening#05.2",
+      "symptom_ids": [
+        "S5",
+        "S6"
+      ],
+      "touches": [
+        "scripts/ephemeral_engine.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "03-review-workbench#03.2",
+        "05-engine-hardening#05.2"
+      ],
+      "goal": "补齐模块内叶修订免重签、越界重签拦截、写面闭合、闭包剪枝与哨兵等价豁免、零漏检分层封顶、多行预算与盲审脱敏契约回归测试套件。补测脚本漂移、指纹失效、跨函数差异、混合快慢样本、无任务完成时补位、持续压力降档及压力解除恢复，比较优化前后覆盖集合与判定",
+      "id": "05-engine-hardening#05.3",
+      "symptom_ids": [
+        "S5",
+        "S6"
+      ],
+      "touches": [
+        "tests/test_v5_battle_hardening.py"
+      ]
+    }
+  ],
+  "milestone": "M5: 实战引擎硬化——模块内叶修订免重签、写面闭合、大变更分层封顶与盲审契约导出",
+  "provenance": {
+    "confidence": "high",
+    "contributor": "plan-import",
+    "origin": "openspec/changes/delta-import/plan.json#domains[4]",
+    "quote": "解耦高层架构锁与模块内叶写面微调、补齐合成与折叠期写面闭合校验、解决大变更变异耗时与多行预算摩擦",
+    "source_kind": "plan_import"
+  },
+  "responsibility": "解耦高层架构锁与模块内叶写面微调、补齐合成与折叠期写面闭合校验、解决大变更变异耗时与多行预算摩擦",
+  "specs": [],
+  "title": "M5: 实战引擎硬化——模块内叶修订免重签、写面闭合、大变更分层封顶与盲审契约导出"
+}

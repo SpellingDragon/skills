@@ -1,0 +1,1065 @@
+{
+  "components": [
+    {
+      "domain": "01-discovery-state",
+      "evidence": [
+        "ev:source:antipattern",
+        "ev:topology:main"
+      ],
+      "id": "antipattern",
+      "kind": "component",
+      "label": "antipattern",
+      "leaves": [],
+      "op": "keep",
+      "path_prefix": "scripts/antipattern.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "antipattern_diagnose",
+          "op": "keep",
+          "signature": "diagnose_lines(verdict_lines) -> list[str] / check_coverage(...) -> tuple",
+          "symbols": [
+            "diagnose_lines",
+            "check_coverage",
+            "report"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[0]",
+        "quote": "反模式处方注册表覆盖校验与核心套件规则四要素诊断富化器",
+        "source_kind": "plan_import"
+      },
+      "role": "反模式处方注册表覆盖校验与核心套件规则四要素诊断富化器",
+      "source_files": [
+        "scripts/antipattern.py"
+      ],
+      "topology_ref": "topo:antipattern"
+    },
+    {
+      "domain": "01-discovery-state",
+      "evidence": [
+        "ev:source:claims",
+        "ev:topology:main"
+      ],
+      "id": "claims",
+      "kind": "component",
+      "label": "claims",
+      "leaves": [],
+      "op": "keep",
+      "path_prefix": "scripts/claims.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "claims_gate",
+          "op": "keep",
+          "signature": "has_runner_segment(chain) -> bool / mutate_and_check(lines, tag, repo, diff_path, command, test, wkind='test') / main() -> int",
+          "symbols": [
+            "has_runner_segment",
+            "mutate_and_check",
+            "main"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[1]",
+        "quote": "承诺登记表运行器核验与上下文安全文件读取器",
+        "source_kind": "plan_import"
+      },
+      "role": "承诺登记表运行器核验与上下文安全文件读取器",
+      "source_files": [
+        "scripts/claims.py"
+      ],
+      "topology_ref": "topo:claims"
+    },
+    {
+      "domain": "01-discovery-state",
+      "evidence": [
+        "ev:source:comments",
+        "ev:topology:main"
+      ],
+      "id": "comments",
+      "kind": "component",
+      "label": "comments",
+      "leaves": [],
+      "op": "keep",
+      "path_prefix": "scripts/comments.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "comments_gate",
+          "op": "keep",
+          "signature": "check_change(change_dir, root=None, files=None) -> tuple[int, list[str]]",
+          "symbols": [
+            "check_change"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[2]",
+        "quote": "约束性注释见证登记门",
+        "source_kind": "plan_import"
+      },
+      "role": "约束性注释见证登记门",
+      "source_files": [
+        "scripts/comments.py"
+      ],
+      "topology_ref": "topo:comments"
+    },
+    {
+      "domain": "01-discovery-state",
+      "evidence": [
+        "ev:source:discovery_engine",
+        "ev:topology:main"
+      ],
+      "id": "discovery_engine",
+      "kind": "component",
+      "label": "discovery_engine",
+      "leaves": [
+        "01-discovery-state#01.1"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/discovery_engine.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "01-discovery-state#01.1"
+          ],
+          "name": "discovery_engine_api",
+          "op": "modify",
+          "signature": "derive_actions / evaluate_change_readiness / load_effective_candidates / resolve_review_feedback / classify_entry_intent / rank_knowledge_gaps",
+          "symbols": [
+            "derive_actions",
+            "evaluate_change_readiness",
+            "load_effective_candidates",
+            "resolve_review_feedback",
+            "classify_entry_intent",
+            "rank_knowledge_gaps",
+            "extend_research_budget"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[3]",
+        "quote": "区分事实、推测、偏好、提问与确认，保留原话和贡献人；研究登记、预算、反证、回收、合入与终止分开；只追问阻塞取舍",
+        "source_kind": "plan_import"
+      },
+      "role": "区分事实、推测、偏好、提问与确认，保留原话和贡献人；研究登记、预算、反证、回收、合入与终止分开；只追问阻塞取舍",
+      "source_files": [
+        "scripts/discovery_engine.py"
+      ],
+      "topology_ref": "topo:discovery_engine"
+    },
+    {
+      "domain": "05-engine-hardening",
+      "evidence": [
+        "ev:source:ephemeral_engine",
+        "ev:topology:main"
+      ],
+      "id": "ephemeral_engine",
+      "kind": "component",
+      "label": "ephemeral_engine",
+      "leaves": [
+        "05-engine-hardening#05.2"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/ephemeral_engine.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "05-engine-hardening#05.2"
+          ],
+          "name": "ephemeral_engine_api",
+          "op": "modify",
+          "signature": "cmd_fold / cmd_synth / amend_leaves_v3 / export_blind_contract",
+          "symbols": [
+            "cmd_fold",
+            "cmd_synth",
+            "amend_leaves_v3",
+            "export_blind_contract"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[4]",
+        "quote": "复用现有折叠验证，对照签核目标与实现后统一发布，校验回读才清理；无模型旧变更保持现有行为",
+        "source_kind": "plan_import"
+      },
+      "role": "复用现有折叠验证，对照签核目标与实现后统一发布，校验回读才清理；无模型旧变更保持现有行为",
+      "source_files": [
+        "scripts/ephemeral_engine.py"
+      ],
+      "topology_ref": "topo:ephemeral_engine"
+    },
+    {
+      "domain": "01-discovery-state",
+      "evidence": [
+        "ev:source:leaf",
+        "ev:topology:main"
+      ],
+      "id": "leaf",
+      "kind": "component",
+      "label": "leaf",
+      "leaves": [],
+      "op": "keep",
+      "path_prefix": "scripts/leaf.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "ledger_reader",
+          "op": "keep",
+          "signature": "read_ledger(change_dir) -> list",
+          "symbols": [
+            "read_ledger"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[5]",
+        "quote": "叶任务运行器核验与执行台账底座",
+        "source_kind": "plan_import"
+      },
+      "role": "叶任务运行器核验与执行台账底座",
+      "source_files": [
+        "scripts/leaf.py"
+      ],
+      "topology_ref": "topo:leaf"
+    },
+    {
+      "domain": "03-review-workbench",
+      "evidence": [
+        "ev:source:logical_view",
+        "ev:topology:main"
+      ],
+      "id": "logical_view",
+      "kind": "component",
+      "label": "logical_view",
+      "leaves": [
+        "03-review-workbench#03.1"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/logical_view.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "03-review-workbench#03.1"
+          ],
+          "name": "logical_view_api",
+          "op": "modify",
+          "signature": "render_html / render_model_html / lock_status_of",
+          "symbols": [
+            "render_html",
+            "render_model_html",
+            "lock_status_of"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[6]",
+        "quote": "调用 Archify 原生渲染三态模型与计划视图，仅注入极薄非侵入式决策摘要、模式互链、多候选对比与原位拍板批注回流桥接",
+        "source_kind": "plan_import"
+      },
+      "role": "调用 Archify 原生渲染三态模型与计划视图，仅注入极薄非侵入式决策摘要、模式互链、多候选对比与原位拍板批注回流桥接",
+      "source_files": [
+        "scripts/logical_view.py"
+      ],
+      "topology_ref": "topo:logical_view"
+    },
+    {
+      "domain": "02-model-semantics",
+      "evidence": [
+        "ev:source:model_delta",
+        "ev:topology:main"
+      ],
+      "id": "model_delta",
+      "kind": "component",
+      "label": "model_delta",
+      "leaves": [
+        "02-model-semantics#02.2"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/model_delta.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "02-model-semantics#02.2"
+          ],
+          "name": "model_delta_api",
+          "op": "modify",
+          "signature": "apply_delta / detect_drift(impact_object_ids=...)",
+          "symbols": [
+            "apply_delta",
+            "detect_drift",
+            "record_evidence_execution",
+            "compute_model_quality",
+            "audit_model_depth"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[7]",
+        "quote": "生成独立候选，按稳定标识对照能力、结构、数据、机制、行为、约束和实现，计算反向影响闭包，识别外部代码漂移",
+        "source_kind": "plan_import"
+      },
+      "role": "生成独立候选，按稳定标识对照能力、结构、数据、机制、行为、约束和实现，计算反向影响闭包，识别外部代码漂移",
+      "source_files": [
+        "scripts/model_delta.py"
+      ],
+      "topology_ref": "topo:model_delta"
+    },
+    {
+      "domain": "04-fold-and-docs",
+      "evidence": [
+        "ev:source:model_fold",
+        "ev:topology:main"
+      ],
+      "id": "model_fold",
+      "kind": "component",
+      "label": "model_fold",
+      "leaves": [
+        "04-fold-and-docs#04.1"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/model_fold.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "04-fold-and-docs#04.1"
+          ],
+          "name": "model_fold_api",
+          "op": "modify",
+          "signature": "publish_model / recover_publish / writeback_execution_receipts",
+          "symbols": [
+            "publish_model",
+            "recover_publish",
+            "writeback_execution_receipts"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[8]",
+        "quote": "同锁检查基线，暂存模型、规格、拓扑及入口种子，校验引用和可重建性，记录发布阶段供恢复；仅保留当前知识",
+        "source_kind": "plan_import"
+      },
+      "role": "同锁检查基线，暂存模型、规格、拓扑及入口种子，校验引用和可重建性，记录发布阶段供恢复；仅保留当前知识",
+      "source_files": [
+        "scripts/model_fold.py"
+      ],
+      "topology_ref": "topo:model_fold"
+    },
+    {
+      "domain": "02-model-semantics",
+      "evidence": [
+        "ev:source:model_projection",
+        "ev:topology:main"
+      ],
+      "id": "model_projection",
+      "kind": "component",
+      "label": "model_projection",
+      "leaves": [
+        "02-model-semantics#02.3"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/model_projection.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "02-model-semantics#02.3"
+          ],
+          "name": "model_projection_api",
+          "op": "modify",
+          "signature": "project_views / build_layered_reading_index / project_plan_via_model",
+          "symbols": [
+            "project_views",
+            "build_layered_reading_index",
+            "project_plan_via_model"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[9]",
+        "quote": "将持久模型与计划增量同源编译为 Archify 原生内嵌多图表（tree/architecture/sequence/lifecycle/workflow/erd）与五档证据指标及源码锚点",
+        "source_kind": "plan_import"
+      },
+      "role": "将持久模型与计划增量同源编译为 Archify 原生内嵌多图表（tree/architecture/sequence/lifecycle/workflow/erd）与五档证据指标及源码锚点",
+      "source_files": [
+        "scripts/model_projection.py"
+      ],
+      "topology_ref": "topo:model_projection"
+    },
+    {
+      "domain": "03-review-workbench",
+      "evidence": [
+        "ev:source:osmp",
+        "ev:topology:main"
+      ],
+      "id": "osmp",
+      "kind": "component",
+      "label": "osmp",
+      "leaves": [
+        "03-review-workbench#03.2"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/osmp.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "03-review-workbench#03.2"
+          ],
+          "name": "osmp_api",
+          "op": "modify",
+          "signature": "cmd_step / cmd_model / cmd_amend_leaves / create_model_review_http_server",
+          "symbols": [
+            "cmd_step",
+            "cmd_model",
+            "cmd_amend_leaves",
+            "create_model_review_http_server"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[10]",
+        "quote": "统一驱动探索、模型编译、签核联检、叶修订、对抗合成与折叠步进，托管本地一次性令牌审阅服务并检查运行副本同步",
+        "source_kind": "plan_import"
+      },
+      "role": "统一驱动探索、模型编译、签核联检、叶修订、对抗合成与折叠步进，托管本地一次性令牌审阅服务并检查运行副本同步",
+      "source_files": [
+        "scripts/osmp.py"
+      ],
+      "topology_ref": "topo:osmp"
+    },
+    {
+      "domain": "01-discovery-state",
+      "evidence": [
+        "ev:source:plan_compile",
+        "ev:topology:main"
+      ],
+      "id": "plan_compile",
+      "kind": "component",
+      "label": "plan_compile",
+      "leaves": [],
+      "op": "keep",
+      "path_prefix": "scripts/plan_compile.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "plan_compiler_api",
+          "op": "keep",
+          "signature": "compile_change(change_dir, repo_root=None) -> tuple / check_drift(change_dir) -> tuple",
+          "symbols": [
+            "compile_change",
+            "check_drift"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[11]",
+        "quote": "物理层 OpenSpec 四件套与防漂移清单编译器",
+        "source_kind": "plan_import"
+      },
+      "role": "物理层 OpenSpec 四件套与防漂移清单编译器",
+      "source_files": [
+        "scripts/plan_compile.py"
+      ],
+      "topology_ref": "topo:plan_compile"
+    },
+    {
+      "domain": "05-engine-hardening",
+      "evidence": [
+        "ev:source:plan_ir",
+        "ev:topology:main"
+      ],
+      "id": "plan_ir",
+      "kind": "component",
+      "label": "plan_ir",
+      "leaves": [
+        "05-engine-hardening#05.1"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/plan_ir.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "05-engine-hardening#05.1"
+          ],
+          "name": "plan_ir_api",
+          "op": "modify",
+          "signature": "build_canonical_review_projection / compile_target_to_plan / architectural_hash / validate_leaf_amendment",
+          "symbols": [
+            "build_canonical_review_projection",
+            "compile_target_to_plan",
+            "architectural_hash",
+            "validate_leaf_amendment"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[12]",
+        "quote": "编译选定目标为现有任务及验收契约，签核覆盖基线、增量和高层决策；旧计划保持原语义摘要",
+        "source_kind": "plan_import"
+      },
+      "role": "编译选定目标为现有任务及验收契约，签核覆盖基线、增量和高层决策；旧计划保持原语义摘要",
+      "source_files": [
+        "scripts/plan_ir.py"
+      ],
+      "topology_ref": "topo:plan_ir"
+    },
+    {
+      "domain": "02-model-semantics",
+      "evidence": [
+        "ev:source:project_model",
+        "ev:topology:main"
+      ],
+      "id": "project_model",
+      "kind": "component",
+      "label": "project_model",
+      "leaves": [
+        "02-model-semantics#02.1"
+      ],
+      "op": "modify",
+      "path_prefix": "scripts/project_model.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "02-model-semantics#02.1"
+          ],
+          "name": "project_model_api",
+          "op": "modify",
+          "signature": "load_model / import_from_plan / record_evidence_execution / compute_model_quality / audit_model_depth",
+          "symbols": [
+            "load_model",
+            "import_from_plan",
+            "record_evidence_execution",
+            "compute_model_quality",
+            "audit_model_depth"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[13]",
+        "quote": "加载版本清单与分域对象，稳定标识关联概念、场景、机制、决策、证据、规格和拓扑；空基线与未知范围分开，路径限制在项目内",
+        "source_kind": "plan_import"
+      },
+      "role": "加载版本清单与分域对象，稳定标识关联概念、场景、机制、决策、证据、规格和拓扑；空基线与未知范围分开，路径限制在项目内",
+      "source_files": [
+        "scripts/project_model.py"
+      ],
+      "topology_ref": "topo:project_model"
+    },
+    {
+      "domain": "01-discovery-state",
+      "evidence": [
+        "ev:source:verdict",
+        "ev:topology:main"
+      ],
+      "id": "verdict",
+      "kind": "component",
+      "label": "verdict",
+      "leaves": [],
+      "op": "keep",
+      "path_prefix": "scripts/verdict.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "verdict_exit",
+          "op": "keep",
+          "signature": "fail(lines, msg, rule) -> int / ok(lines, msg, rule) -> int",
+          "symbols": [
+            "fail",
+            "ok"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[14]",
+        "quote": "统一判决出口与降级变异钩子",
+        "source_kind": "plan_import"
+      },
+      "role": "统一判决出口与降级变异钩子",
+      "source_files": [
+        "scripts/verdict.py"
+      ],
+      "topology_ref": "topo:verdict"
+    },
+    {
+      "domain": "01-discovery-state",
+      "evidence": [
+        "ev:source:witness",
+        "ev:topology:main"
+      ],
+      "id": "witness",
+      "kind": "component",
+      "label": "witness",
+      "leaves": [],
+      "op": "keep",
+      "path_prefix": "scripts/witness.py",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [],
+          "name": "witness_gate",
+          "op": "keep",
+          "signature": "check_change(change_dir) -> tuple[int, list[str]]",
+          "symbols": [
+            "check_change"
+          ]
+        }
+      ],
+      "provenance": {
+        "confidence": "high",
+        "contributor": "plan-import",
+        "origin": "openspec/changes/delta-import/plan.json#architecture.modules[15]",
+        "quote": "承诺见证三分类校验门",
+        "source_kind": "plan_import"
+      },
+      "role": "承诺见证三分类校验门",
+      "source_files": [
+        "scripts/witness.py"
+      ],
+      "topology_ref": "topo:witness"
+    }
+  ],
+  "edges": [
+    {
+      "contract": "verdict_api",
+      "from": "antipattern",
+      "leaves": [],
+      "op": "keep",
+      "reason": "antipattern 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "leaf_api",
+      "from": "claims",
+      "leaves": [],
+      "op": "keep",
+      "reason": "claims 复用 leaf 公开接口",
+      "to": "leaf"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "claims",
+      "leaves": [],
+      "op": "keep",
+      "reason": "claims 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "comments",
+      "leaves": [],
+      "op": "keep",
+      "reason": "comments 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "model_delta_api",
+      "from": "discovery_engine",
+      "leaves": [],
+      "op": "keep",
+      "reason": "discovery_engine 复用 model_delta 公开接口",
+      "to": "model_delta"
+    },
+    {
+      "contract": "logical_view_api",
+      "from": "ephemeral_engine",
+      "leaves": [],
+      "op": "keep",
+      "reason": "ephemeral_engine 复用 logical_view 公开接口",
+      "to": "logical_view"
+    },
+    {
+      "contract": "model_fold_api",
+      "from": "ephemeral_engine",
+      "leaves": [],
+      "op": "keep",
+      "reason": "ephemeral_engine 复用 model_fold 公开接口",
+      "to": "model_fold"
+    },
+    {
+      "contract": "plan_ir_api",
+      "from": "ephemeral_engine",
+      "leaves": [],
+      "op": "keep",
+      "reason": "ephemeral_engine 复用 plan_ir 公开接口",
+      "to": "plan_ir"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "ephemeral_engine",
+      "leaves": [],
+      "op": "keep",
+      "reason": "ephemeral_engine 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "leaf",
+      "leaves": [],
+      "op": "keep",
+      "reason": "leaf 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "discovery_engine_api",
+      "from": "logical_view",
+      "leaves": [],
+      "op": "keep",
+      "reason": "logical_view 复用 discovery_engine 公开接口",
+      "to": "discovery_engine"
+    },
+    {
+      "contract": "leaf_api",
+      "from": "logical_view",
+      "leaves": [],
+      "op": "keep",
+      "reason": "logical_view 复用 leaf 公开接口",
+      "to": "leaf"
+    },
+    {
+      "contract": "model_projection_api",
+      "from": "logical_view",
+      "leaves": [],
+      "op": "keep",
+      "reason": "logical_view 复用 model_projection 公开接口",
+      "to": "model_projection"
+    },
+    {
+      "contract": "plan_ir_api",
+      "from": "logical_view",
+      "leaves": [],
+      "op": "keep",
+      "reason": "logical_view 复用 plan_ir 公开接口",
+      "to": "plan_ir"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "logical_view",
+      "leaves": [],
+      "op": "keep",
+      "reason": "logical_view 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "project_model_api",
+      "from": "model_delta",
+      "leaves": [],
+      "op": "keep",
+      "reason": "model_delta 复用 project_model 公开接口",
+      "to": "project_model"
+    },
+    {
+      "contract": "model_delta_api",
+      "from": "model_fold",
+      "leaves": [],
+      "op": "keep",
+      "reason": "model_fold 复用 model_delta 公开接口",
+      "to": "model_delta"
+    },
+    {
+      "contract": "model_projection_api",
+      "from": "model_fold",
+      "leaves": [],
+      "op": "keep",
+      "reason": "model_fold 复用 model_projection 公开接口",
+      "to": "model_projection"
+    },
+    {
+      "contract": "discovery_engine_api",
+      "from": "model_projection",
+      "leaves": [],
+      "op": "keep",
+      "reason": "model_projection 复用 discovery_engine 公开接口",
+      "to": "discovery_engine"
+    },
+    {
+      "contract": "model_delta_api",
+      "from": "model_projection",
+      "leaves": [],
+      "op": "keep",
+      "reason": "model_projection 复用 model_delta 公开接口",
+      "to": "model_delta"
+    },
+    {
+      "contract": "project_model_api",
+      "from": "model_projection",
+      "leaves": [],
+      "op": "keep",
+      "reason": "model_projection 复用 project_model 公开接口",
+      "to": "project_model"
+    },
+    {
+      "contract": "antipattern_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 antipattern 公开接口",
+      "to": "antipattern"
+    },
+    {
+      "contract": "comments_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 comments 公开接口",
+      "to": "comments"
+    },
+    {
+      "contract": "discovery_engine_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 discovery_engine 公开接口",
+      "to": "discovery_engine"
+    },
+    {
+      "contract": "ephemeral_engine_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 ephemeral_engine 公开接口",
+      "to": "ephemeral_engine"
+    },
+    {
+      "contract": "leaf_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 leaf 公开接口",
+      "to": "leaf"
+    },
+    {
+      "contract": "logical_view_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 logical_view 公开接口",
+      "to": "logical_view"
+    },
+    {
+      "contract": "plan_compile_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 plan_compile 公开接口",
+      "to": "plan_compile"
+    },
+    {
+      "contract": "plan_ir_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 plan_ir 公开接口",
+      "to": "plan_ir"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "witness_api",
+      "from": "osmp",
+      "leaves": [],
+      "op": "keep",
+      "reason": "osmp 复用 witness 公开接口",
+      "to": "witness"
+    },
+    {
+      "contract": "leaf_api",
+      "from": "plan_compile",
+      "leaves": [],
+      "op": "keep",
+      "reason": "plan_compile 复用 leaf 公开接口",
+      "to": "leaf"
+    },
+    {
+      "contract": "plan_ir_api",
+      "from": "plan_compile",
+      "leaves": [],
+      "op": "keep",
+      "reason": "plan_compile 复用 plan_ir 公开接口",
+      "to": "plan_ir"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "plan_compile",
+      "leaves": [],
+      "op": "keep",
+      "reason": "plan_compile 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "discovery_engine_api",
+      "from": "plan_ir",
+      "leaves": [],
+      "op": "keep",
+      "reason": "plan_ir 复用 discovery_engine 公开接口",
+      "to": "discovery_engine"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "plan_ir",
+      "leaves": [],
+      "op": "keep",
+      "reason": "plan_ir 复用 verdict 公开接口",
+      "to": "verdict"
+    },
+    {
+      "contract": "claims_api",
+      "from": "witness",
+      "leaves": [],
+      "op": "keep",
+      "reason": "witness 复用 claims 公开接口",
+      "to": "claims"
+    },
+    {
+      "contract": "verdict_api",
+      "from": "witness",
+      "leaves": [],
+      "op": "keep",
+      "reason": "witness 复用 verdict 公开接口",
+      "to": "verdict"
+    }
+  ],
+  "forbidden_edges": [
+    {
+      "from": "logical_view",
+      "reason": "视图层不得反向依赖命令行编排入口",
+      "to": "osmp"
+    },
+    {
+      "from": "plan_ir",
+      "reason": "计划契约真源不得反向依赖即焚执行沙箱",
+      "to": "ephemeral_engine"
+    },
+    {
+      "from": "plan_ir",
+      "reason": "计划契约真源不得反向依赖命令行控制器",
+      "to": "osmp"
+    }
+  ],
+  "state_ownership": [
+    {
+      "carrier": "openspec/changes/<top>/model/collaboration.json",
+      "data_ref": "data:collaboration_authority",
+      "derived_from": "-",
+      "id": "collaboration_authority",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "leaves": [
+        "01-discovery-state#01.1"
+      ],
+      "op": "modify",
+      "owner_module": "discovery_engine",
+      "rebuilt_by": "-"
+    },
+    {
+      "carrier": "openspec/.generated/changes/<top>/co_creation.html",
+      "data_ref": "data:model_review_workbench_html",
+      "derived_from": "persistent_project_model + collaboration_authority",
+      "id": "model_review_workbench_html",
+      "invalidated_by": "基线修订、候选增量、研究反证、取舍决议或反馈状态变化",
+      "kind": "projection",
+      "leaves": [
+        "02-model-semantics#02.3",
+        "03-review-workbench#03.1"
+      ],
+      "op": "modify",
+      "owner_module": "logical_view",
+      "rebuilt_by": "按当前选定候选与模式调用模型投影与工作台注入器实时重建"
+    },
+    {
+      "carrier": "openspec/model/manifest.json",
+      "data_ref": "data:persistent_project_model",
+      "derived_from": "-",
+      "id": "persistent_project_model",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "leaves": [
+        "02-model-semantics#02.1",
+        "04-fold-and-docs#04.1"
+      ],
+      "op": "modify",
+      "owner_module": "project_model",
+      "rebuilt_by": "-"
+    },
+    {
+      "carrier": "openspec/changes/<top>/.osmp/plan.lock.json",
+      "data_ref": "data:plan_architectural_lock",
+      "derived_from": "-",
+      "id": "plan_architectural_lock",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "leaves": [
+        "05-engine-hardening#05.1",
+        "05-engine-hardening#05.2"
+      ],
+      "op": "modify",
+      "owner_module": "ephemeral_engine",
+      "rebuilt_by": "-"
+    },
+    {
+      "carrier": "openspec/changes/<top>/.osmp/blind_contract.json",
+      "data_ref": "data:sanitized_blind_contract",
+      "derived_from": "plan.json#architecture.ports + expected_breaks + core_logic.state_machines",
+      "id": "sanitized_blind_contract",
+      "invalidated_by": "已签计划语义哈希变化",
+      "kind": "projection",
+      "leaves": [
+        "05-engine-hardening#05.2"
+      ],
+      "op": "add",
+      "owner_module": "ephemeral_engine",
+      "rebuilt_by": "探针与对抗准备阶段从已签计划纯契约字段确定性导出"
+    }
+  ]
+}

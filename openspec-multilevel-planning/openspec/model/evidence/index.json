@@ -1,0 +1,702 @@
+[
+  {
+    "command": "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+    "content_sha256": "061b1242bdb1b2f5b7df28ee9a24181f9093fb36310ce8697a5646376670a456",
+    "evidence_type": "command",
+    "id": "ev:cmd:C1",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_discovery_and_scoping.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[0]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "test_v5_discovery_and_scoping",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "python3 -B -m unittest tests.test_v5_model_and_evidence",
+    "content_sha256": "b9b6021051564c3962b3fb07a63ba325d121ff009958494ec6ad57321e067a3c",
+    "evidence_type": "command",
+    "id": "ev:cmd:C2",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_model_and_evidence.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[1]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "test_v5_model_and_evidence",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+    "content_sha256": "061b1242bdb1b2f5b7df28ee9a24181f9093fb36310ce8697a5646376670a456",
+    "evidence_type": "command",
+    "id": "ev:cmd:C3",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_discovery_and_scoping.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[2]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "test_v5_discovery_and_scoping",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "python3 -B -m unittest tests.test_v5_review_and_decision_loop",
+    "content_sha256": "ac87b8b6ff5bbd554699897dfb3573df0a11407a67c4bd16e38e177502ebbd5a",
+    "evidence_type": "command",
+    "id": "ev:cmd:C4",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_review_and_decision_loop.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[3]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "test_v5_review_and_decision_loop",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "python3 -B -m unittest tests.test_v5_battle_hardening",
+    "content_sha256": "d1049b6d0996f2a569bfe415dc3ba281c6280cba512977673d12c8657e0704ec",
+    "evidence_type": "command",
+    "id": "ev:cmd:C5",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_battle_hardening.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[4]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "test_v5_battle_hardening",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "python3 -B -m unittest tests.test_v5_battle_hardening",
+    "content_sha256": "d1049b6d0996f2a569bfe415dc3ba281c6280cba512977673d12c8657e0704ec",
+    "evidence_type": "command",
+    "id": "ev:cmd:C6",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_battle_hardening.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[5]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "test_v5_battle_hardening",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "02ee2b6e512b61023897e9e5c87b0c24e903f167e6ff6280495f4dc21f4eaf7e",
+    "evidence_type": "doc",
+    "id": "ev:doc:SKILL-0e95f5a366",
+    "kind": "evidence",
+    "note": "",
+    "path": "SKILL.md",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#leaf:04-fold-and-docs#04.2",
+      "quote": "",
+      "source_kind": "source_scan"
+    },
+    "status": "verified",
+    "symbol": "",
+    "verification_kind": "structure_checked",
+    "verified_at": "2026-12-30T10:40:10Z"
+  },
+  {
+    "command": "",
+    "content_sha256": "c88ebbc9e6c85ebb198206e3cd34d9b528719e04a8ce5b6b1fc91ea83de74beb",
+    "evidence_type": "doc",
+    "id": "ev:doc:commands-6c047b3236",
+    "kind": "evidence",
+    "note": "",
+    "path": "references/commands.md",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#leaf:04-fold-and-docs#04.3",
+      "quote": "",
+      "source_kind": "source_scan"
+    },
+    "status": "verified",
+    "symbol": "",
+    "verification_kind": "structure_checked",
+    "verified_at": "2026-12-30T10:40:10Z"
+  },
+  {
+    "command": "",
+    "content_sha256": "baf31ad2e61973441b9935565b7a12474ae2c33556bcd07d906284c47ffbb680",
+    "evidence_type": "source",
+    "id": "ev:source:antipattern",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: diagnose_lines,check_coverage,report",
+    "path": "scripts/antipattern.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[0]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "diagnose_lines,check_coverage,report",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "39421d3f9d1a757a2f6ff6c557f94035b84d2c516c127f9b8ee0034fb93b1829",
+    "evidence_type": "source",
+    "id": "ev:source:claims",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: check,has_runner_segment,main",
+    "path": "scripts/claims.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[1]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "check,has_runner_segment,main",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "5cb584461a28897ca418209eaa5d9a6c8100f3b423888dabd59f943537ab2389",
+    "evidence_type": "source",
+    "id": "ev:source:comments",
+    "kind": "evidence",
+    "note": "",
+    "path": "scripts/comments.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[2]",
+      "quote": "",
+      "source_kind": "source_scan"
+    },
+    "status": "verified",
+    "symbol": "check_change",
+    "verification_kind": "symbol_verified",
+    "verified_at": "2026-12-30T10:40:10Z"
+  },
+  {
+    "command": "",
+    "content_sha256": "",
+    "evidence_type": "source",
+    "id": "ev:source:data-collaboration_authority",
+    "kind": "evidence",
+    "note": "",
+    "path": "openspec/changes/<top>/model/collaboration.json",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[0]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "missing",
+    "symbol": "",
+    "verification_kind": "missing_target",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "",
+    "evidence_type": "source",
+    "id": "ev:source:data-model_review_workbench_html",
+    "kind": "evidence",
+    "note": "",
+    "path": "openspec/.generated/changes/<top>/co_creation.html",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[2]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "missing",
+    "symbol": "",
+    "verification_kind": "missing_target",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "",
+    "evidence_type": "source",
+    "id": "ev:source:data-persistent_project_model",
+    "kind": "evidence",
+    "note": "",
+    "path": "openspec/model/manifest.json",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[1]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "missing",
+    "symbol": "",
+    "verification_kind": "missing_target",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "",
+    "evidence_type": "source",
+    "id": "ev:source:data-plan_architectural_lock",
+    "kind": "evidence",
+    "note": "",
+    "path": "openspec/changes/<top>/.osmp/plan.lock.json",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[3]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "missing",
+    "symbol": "",
+    "verification_kind": "missing_target",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "",
+    "evidence_type": "source",
+    "id": "ev:source:data-sanitized_blind_contract",
+    "kind": "evidence",
+    "note": "",
+    "path": "openspec/changes/<top>/.osmp/blind_contract.json",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[4]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "missing",
+    "symbol": "",
+    "verification_kind": "missing_target",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "cbbdedfe94d6ad095e3dd5a030880d249a9beeaca41d2bdf245a9280fbcaae3e",
+    "evidence_type": "source",
+    "id": "ev:source:discovery_engine",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: derive_actions,evaluate_change_readiness,load_effective_candidates,resolve_review_feedback,classify_entry_intent,rank_knowledge_gaps,extend_research_budget",
+    "path": "scripts/discovery_engine.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[3]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "derive_actions,evaluate_change_readiness,load_effective_candidates,resolve_review_feedback,classify_entry_intent,rank_knowledge_gaps,extend_research_budget",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "058bffd747371f8b8d2d8ca5167e8d56dcf4416e9b5c7ac2ab7f18de70512225",
+    "evidence_type": "source",
+    "id": "ev:source:ephemeral_engine",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: cmd_fold,cmd_synth,amend_leaves_v3,export_blind_contract",
+    "path": "scripts/ephemeral_engine.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[4]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "cmd_fold,cmd_synth,amend_leaves_v3,export_blind_contract",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "32b0e51df7c1515abf1957784c64d7cc86411f51229a55c8e0b92d51d45eb57c",
+    "evidence_type": "source",
+    "id": "ev:source:leaf",
+    "kind": "evidence",
+    "note": "",
+    "path": "scripts/leaf.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[5]",
+      "quote": "",
+      "source_kind": "source_scan"
+    },
+    "status": "verified",
+    "symbol": "read_ledger",
+    "verification_kind": "symbol_verified",
+    "verified_at": "2026-12-30T10:40:10Z"
+  },
+  {
+    "command": "",
+    "content_sha256": "ac565822c845d551c6ae5de8e0e058bdb2b48282d59a25a2accfe525cf5edc08",
+    "evidence_type": "source",
+    "id": "ev:source:logical_view",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: render_html,render_model_html,lock_status_of",
+    "path": "scripts/logical_view.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[6]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "render_html,render_model_html,lock_status_of",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "e6de8a12904660653c5310e8875030948348c787feaa8374b2d4327813efb2ec",
+    "evidence_type": "source",
+    "id": "ev:source:model_delta",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: apply_delta,detect_drift,record_evidence_execution,compute_model_quality,audit_model_depth",
+    "path": "scripts/model_delta.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[7]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "apply_delta,detect_drift,record_evidence_execution,compute_model_quality,audit_model_depth",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "513cc20465179af021f0b2fb16c2e8807bf56876861e56aa952fd4a65107eaff",
+    "evidence_type": "source",
+    "id": "ev:source:model_fold",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: publish_model,recover_publish,writeback_execution_receipts",
+    "path": "scripts/model_fold.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[8]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "publish_model,recover_publish,writeback_execution_receipts",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "491679ab3a4815ad0dc89f17a5b0ce9419180bcfc7d526e622965dca8ba500e4",
+    "evidence_type": "source",
+    "id": "ev:source:model_projection",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: project_views,build_layered_reading_index,project_plan_via_model",
+    "path": "scripts/model_projection.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[9]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "project_views,build_layered_reading_index,project_plan_via_model",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "6da61c4b51463ba315fc93e4f685ace1f32e11bdf863d3fb3a53d5bca3e7dee6",
+    "evidence_type": "source",
+    "id": "ev:source:osmp",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: cmd_step,cmd_model,cmd_amend_leaves,create_model_review_http_server",
+    "path": "scripts/osmp.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[10]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "cmd_step,cmd_model,cmd_amend_leaves,create_model_review_http_server",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "24defb8c8e53c1a0e612d4fd43f5d5c718f015b89b3ca7e168217629c1d196d2",
+    "evidence_type": "source",
+    "id": "ev:source:plan_compile",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: compile_change,check_drift",
+    "path": "scripts/plan_compile.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[11]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "compile_change,check_drift",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "5a339ef7e7ac28a2c709cfbdb8119bd3b2f15ca0e6cb3bfc1f29b209ae05d812",
+    "evidence_type": "source",
+    "id": "ev:source:plan_ir",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: build_canonical_review_projection,compile_target_to_plan,architectural_hash,validate_leaf_amendment",
+    "path": "scripts/plan_ir.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[12]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "build_canonical_review_projection,compile_target_to_plan,architectural_hash,validate_leaf_amendment",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "c11e559c0e1edb37b6dbd2262bc65e0e2630ab8f25aec80740d6acedc73d25f7",
+    "evidence_type": "source",
+    "id": "ev:source:project_model",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: load_model,import_from_plan,record_evidence_execution,compute_model_quality,audit_model_depth",
+    "path": "scripts/project_model.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[13]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "load_model,import_from_plan,record_evidence_execution,compute_model_quality,audit_model_depth",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "f799f7f6ac192ebbd9281c6ee9d63e300f9b6c8fc9d06d4338054ce8b4f99b28",
+    "evidence_type": "source",
+    "id": "ev:source:verdict",
+    "kind": "evidence",
+    "note": "源码文件存在，但未检出符号: fail,ok",
+    "path": "scripts/verdict.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[14]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "fail,ok",
+    "verification_kind": "symbol_missing",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "cc41e55fbafd99a71f05d1fb1d814472fa8fa2904be8093258d57a42470c847a",
+    "evidence_type": "source",
+    "id": "ev:source:witness",
+    "kind": "evidence",
+    "note": "",
+    "path": "scripts/witness.py",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.modules[15]",
+      "quote": "",
+      "source_kind": "source_scan"
+    },
+    "status": "verified",
+    "symbol": "check_change",
+    "verification_kind": "symbol_verified",
+    "verified_at": "2026-12-30T10:40:10Z"
+  },
+  {
+    "command": "",
+    "content_sha256": "d1049b6d0996f2a569bfe415dc3ba281c6280cba512977673d12c8657e0704ec",
+    "evidence_type": "test",
+    "id": "ev:test:test_v5_battle_hardening-dc82e70e45",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_battle_hardening.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#leaf:05-engine-hardening#05.3",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "061b1242bdb1b2f5b7df28ee9a24181f9093fb36310ce8697a5646376670a456",
+    "evidence_type": "test",
+    "id": "ev:test:test_v5_discovery_and_scoping-c0ea86472d",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_discovery_and_scoping.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#leaf:01-discovery-state#01.2",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "b9b6021051564c3962b3fb07a63ba325d121ff009958494ec6ad57321e067a3c",
+    "evidence_type": "test",
+    "id": "ev:test:test_v5_model_and_evidence-5f0876fcb1",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_model_and_evidence.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#leaf:02-model-semantics#02.4",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "13c8446e695a5b45833a2f0ff42de9c1c3d62421c78e5df41b4f39c592ff5d0b",
+    "evidence_type": "test",
+    "id": "ev:test:test_v5_persistence_and_evolution-fa988bab80",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_persistence_and_evolution.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#leaf:04-fold-and-docs#04.4",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "ac87b8b6ff5bbd554699897dfb3573df0a11407a67c4bd16e38e177502ebbd5a",
+    "evidence_type": "test",
+    "id": "ev:test:test_v5_review_and_decision_loop-3432600e7b",
+    "kind": "evidence",
+    "note": "verification command declared without execution receipt",
+    "path": "tests/test_v5_review_and_decision_loop.py",
+    "provenance": {
+      "confidence": "medium",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#leaf:03-review-workbench#03.3",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "status": "inferred",
+    "symbol": "",
+    "verification_kind": "command_declared",
+    "verified_at": ""
+  },
+  {
+    "command": "",
+    "content_sha256": "9d50e8f55f278150fe529e1235133c40d4b8a591eb079a7464e745c68aa83fb9",
+    "evidence_type": "topology",
+    "id": "ev:topology:main",
+    "kind": "evidence",
+    "note": "",
+    "path": "openspec/topology.json",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/topology.json",
+      "quote": "",
+      "source_kind": "topology_scan"
+    },
+    "status": "verified",
+    "symbol": "",
+    "verification_kind": "structure_checked",
+    "verified_at": "2026-12-30T10:40:10Z"
+  }
+]

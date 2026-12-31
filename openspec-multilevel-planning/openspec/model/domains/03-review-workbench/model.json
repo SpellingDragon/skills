@@ -1,0 +1,86 @@
+{
+  "capability": "interactive-review",
+  "components": [
+    "logical_view",
+    "osmp"
+  ],
+  "concepts": [
+    "concept:domain:03-review-workbench",
+    "concept:quote:S5"
+  ],
+  "contracts": [
+    "C4"
+  ],
+  "decisions": [],
+  "depends_on": [],
+  "design_notes": "先完成视图工作台与锁状态识别，再统一接入控制器与本地回环审阅服务。反馈按候选和对象共同定位。仅当前候选及明确全局的阻塞反馈参与准备度判断。",
+  "evidence": [
+    "ev:source:logical_view",
+    "ev:source:osmp",
+    "ev:test:test_v5_review_and_decision_loop-3432600e7b"
+  ],
+  "forbidden": "禁止服务端硬覆盖前端候选标识，禁止跨候选混杂反馈历史或截断关键原话",
+  "id": "03-review-workbench",
+  "interface": "logical_view.render_model_html / osmp.create_model_review_http_server / osmp.cmd_amend_leaves",
+  "kind": "domain",
+  "leaves": [
+    {
+      "depends_on": [
+        "01-discovery-state#01.1",
+        "02-model-semantics#02.3",
+        "05-engine-hardening#05.1"
+      ],
+      "goal": "剥离越界手搓替代阅读面板将排版与多图表交互交还 Archify 原生渲染，注入极薄首屏决策摘要与模式互链条、多候选对比与原位取舍拍板动作坞、候选分桶草稿与高层架构锁识别",
+      "id": "03-review-workbench#03.1",
+      "symptom_ids": [
+        "S4",
+        "S5"
+      ],
+      "touches": [
+        "scripts/logical_view.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "03-review-workbench#03.1",
+        "04-fold-and-docs#04.1",
+        "05-engine-hardening#05.2"
+      ],
+      "goal": "接入单一准备度门禁与签核期绑定模型一致性联检，新增 model compile/explore-plan/feedback-resolve 与模块内 amend-leaves 子命令，支持多候选动态审阅、反馈候选保持与 doctor 运行副本漂移检查。确保审阅、步进、编译和签署按当前候选读取阻塞项",
+      "id": "03-review-workbench#03.2",
+      "symptom_ids": [
+        "S1",
+        "S3",
+        "S4",
+        "S5"
+      ],
+      "touches": [
+        "scripts/osmp.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "03-review-workbench#03.2"
+      ],
+      "goal": "补齐五百对象级 Archify 原生多图表三态审阅、薄桥接多候选切换对比、原位取舍拍板、模型编译签核联检与反馈闭环端到端测试套件。同一对象在 A 有开放阻塞批注时切换到 B 可编译，切回 A 仍阻塞，另验全局阻塞不丢失",
+      "id": "03-review-workbench#03.3",
+      "symptom_ids": [
+        "S4"
+      ],
+      "touches": [
+        "tests/test_v5_review_and_decision_loop.py"
+      ]
+    }
+  ],
+  "milestone": "M3: 三态审阅工作台重构、多候选切换对比与原位决策回流",
+  "provenance": {
+    "confidence": "high",
+    "contributor": "plan-import",
+    "origin": "openspec/changes/delta-import/plan.json#domains[2]",
+    "quote": "重构首屏决策摘要与三态审阅界面，打通多候选实时切换、原位拍板取舍、反馈闭环及命令行入口",
+    "source_kind": "plan_import"
+  },
+  "responsibility": "重构首屏决策摘要与三态审阅界面，打通多候选实时切换、原位拍板取舍、反馈闭环及命令行入口",
+  "specs": [],
+  "title": "M3: 三态审阅工作台重构、多候选切换对比与原位决策回流"
+}

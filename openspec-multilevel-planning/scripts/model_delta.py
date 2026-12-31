@@ -23,6 +23,7 @@ from project_model import (  # noqa: E402
     BASELINE_STATES,
     EVIDENCE_STATUSES,
     MANIFEST_FILENAME,
+    VERIFICATION_KINDS,
     MODEL_DIR_REL,
     SCHEMA_VERSION,
     SPECS_DIR_REL,
@@ -82,32 +83,12 @@ _TOP_LEVEL_LIST_BY_KIND = {
     "decision": "decisions",
     "evidence": "evidence",
 }
-_SCALAR_REF_FIELDS = (
-    "domain",
-    "spec_ref",
-    "topology_ref",
-    "owner_module",
-    "data_ref",
-    "diagram_ref",
-)
-_LIST_REF_FIELDS = (
-    "related",
-    "relates_to",
-    "depends_on",
-    "components",
-    "concepts",
-    "mechanisms",
-    "scenarios",
-    "contracts",
-    "decisions",
-    "evidence",
-    "specs",
-    "participants",
-)
 _VOLATILE_KEYS = frozenset({
     "updated_at",
     "recorded_at",
     "verified_at",
+    "executed_at",
+    "duration_sec",
     "display",
     "style",
     "theme",
@@ -365,7 +346,7 @@ def _model_has_objects(model: dict[str, Any]) -> bool:
     return False
 
 
-def _sync_manifest_state(model: dict[str, Any]) -> None:
+def _sync_manifest_state(model: dict[str, Any], *, root: Path | str | None = None) -> None:
     _ensure_model_skeleton(model)
     manifest = model["manifest"]
     unknown_scopes = manifest.get("unknown_scopes")
@@ -375,6 +356,7 @@ def _sync_manifest_state(model: dict[str, Any]) -> None:
         manifest["baseline_state"] = "complete"
     else:
         manifest["baseline_state"] = "empty"
+    manifest["quality_metrics"] = project_model.compute_model_quality(model, root=root)
     manifest["revision"] = compute_model_revision(model)
 
 
@@ -654,6 +636,36 @@ def _find_soft_dangling_refs(model: dict[str, Any], removed_ids: set[str]) -> li
                             ref=p,
                         )
                     )
+        invariant_refs = obj.get("invariant_refs")
+        if isinstance(invariant_refs, list):
+            for ref in invariant_refs:
+                if isinstance(ref, str) and ref in removed_ids:
+                    errors.append(
+                        _make_error(
+                            "dangling_ref",
+                            f"{oid}.invariant_refs references removed id: {ref}",
+                            object_id=oid,
+                            field="invariant_refs",
+                            ref=ref,
+                        )
+                    )
+        if kind == "mechanism":
+            steps = obj.get("steps")
+            if isinstance(steps, list):
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    actor = step.get("actor_component")
+                    if isinstance(actor, str) and actor in removed_ids:
+                        errors.append(
+                            _make_error(
+                                "dangling_ref",
+                                f"{oid}.steps.actor_component references removed id: {actor}",
+                                object_id=oid,
+                                field="steps.actor_component",
+                                ref=actor,
+                            )
+                        )
         if kind == "scenario":
             step_groups = [
                 ("shared_prefix", obj.get("shared_prefix")),
@@ -735,6 +747,7 @@ def _rewrite_all_refs(
         "mechanisms": {"mechanism"},
         "scenarios": {"scenario"},
         "contracts": {"constraint"},
+        "invariant_refs": {"constraint"},
         "decisions": {"decision"},
         "evidence": {"evidence"},
         "depends_on": {"domain", "component", "capability", "data_object", "constraint", "decision"},
@@ -767,6 +780,15 @@ def _rewrite_all_refs(
         if kind == "state_ownership" and obj.get("derived_from") == old_id:
             if not target_kind or target_kind in ("state_ownership", "data_object", "component"):
                 obj["derived_from"] = "-" if remove_mode else new_id
+        if kind == "mechanism" and (not target_kind or target_kind == "component"):
+            steps = obj.get("steps")
+            if isinstance(steps, list):
+                for step in steps:
+                    if isinstance(step, dict) and step.get("actor_component") == old_id:
+                        if remove_mode:
+                            step["actor_component"] = ""
+                        elif new_id is not None:
+                            step["actor_component"] = new_id
         if kind == "scenario" and (not target_kind or target_kind == "component"):
             for fld in ("shared_prefix", "shared_suffix", "exception_paths"):
                 if isinstance(obj.get(fld), list):
@@ -826,7 +848,7 @@ def _deep_merge_dict(target: dict[str, Any], patch: dict[str, Any]) -> dict[str,
 
 def _apply_modify_fields(target: dict[str, Any], op: dict[str, Any], object_id: str) -> None:
     deep_merge = bool(op.get("deep_merge", False))
-    for source_name in ("patch", "set"):
+    for source_name in ("patch", "set", "changes"):
         raw = op.get(source_name)
         if raw is None:
             continue
@@ -845,7 +867,7 @@ def _apply_modify_fields(target: dict[str, Any], op: dict[str, Any], object_id: 
                 f"modify cannot change immutable field 'kind' for {object_id}",
                 errors=[_make_error("immutable_field", "cannot modify field kind", object_id=object_id, field="kind")],
             )
-        if deep_merge and source_name == "patch":
+        if deep_merge and source_name in ("patch", "changes"):
             _deep_merge_dict(target, raw)
         else:
             for k, v in raw.items():
@@ -1223,7 +1245,7 @@ def _apply_delta_internal(
                 errors=[_make_error("invalid_op", f"unsupported op: {op_name!r}", field=f"operations[{idx}].op")],
             )
 
-    _sync_manifest_state(candidate)
+    _sync_manifest_state(candidate, root=root)
     if validate:
         report = validate_model(candidate, root=root)
         extra_errors = _find_soft_dangling_refs(candidate, removed_non_cascade_ids)
@@ -1590,6 +1612,15 @@ def _build_reverse_graph(models: list[dict[str, Any]]) -> tuple[dict[str, dict[s
                     for p in item.get("participants") or []:
                         if isinstance(p, str) and p in by_id:
                             add_dep(item_id, p)
+                    if sub_key == "mechanisms":
+                        for step in item.get("steps") or []:
+                            if isinstance(step, dict):
+                                actor = str(step.get("actor_component") or "").strip()
+                                if actor and actor in by_id:
+                                    add_dep(item_id, actor)
+                        for iref in item.get("invariant_refs") or []:
+                            if isinstance(iref, str) and iref in by_id:
+                                add_dep(item_id, iref)
     return by_id, rev
 
 
@@ -1710,7 +1741,7 @@ def _summarize_delta_ops(delta: dict[str, Any]) -> dict[str, Any]:
                 if not oid:
                     continue
                 entry = modifies.setdefault(oid, {"fields": set(), "values": {}, "remove_fields": set()})
-                for src in ("patch", "set"):
+                for src in ("patch", "set", "changes"):
                     raw = op.get(src)
                     if isinstance(raw, dict):
                         for k, v in raw.items():
@@ -1777,7 +1808,7 @@ def _summarize_delta_ops(delta: dict[str, Any]) -> dict[str, Any]:
 
 def _op_summary_fields(op: dict[str, Any]) -> dict[str, Any]:
     fields: dict[str, Any] = {}
-    for src in ("patch", "set"):
+    for src in ("patch", "set", "changes"):
         raw = op.get(src)
         if isinstance(raw, dict):
             fields.update(raw)
@@ -2411,11 +2442,66 @@ def _scan_disk_specs(root_path: Path) -> dict[str, str]:
     return out
 
 
+def extract_delta_target_ids(model: dict[str, Any], delta: dict[str, Any] | None) -> set[str]:
+    if not isinstance(delta, dict):
+        return set()
+    edge_by_key: dict[str, dict[str, Any]] = {}
+    arch = model.get("architecture") if isinstance(model.get("architecture"), dict) else {}
+    for list_key, is_forbid in (("edges", False), ("forbidden_edges", True)):
+        for edge in arch.get(list_key) or []:
+            if isinstance(edge, dict):
+                edge_by_key[_edge_key(edge, forbidden=is_forbid)] = edge
+
+    seed_ids: set[str] = set()
+    for op in delta.get("operations") or []:
+        if not isinstance(op, dict):
+            continue
+        for key in ("id", "new_id", "from", "to", "contract"):
+            val = op.get(key)
+            if isinstance(val, str) and val.strip():
+                tok = val.strip()
+                seed_ids.add(tok)
+                if tok in edge_by_key:
+                    edge = edge_by_key[tok]
+                    for ek in ("from", "to", "contract"):
+                        ev = edge.get(ek)
+                        if isinstance(ev, str) and ev.strip():
+                            seed_ids.add(ev.strip())
+        match = op.get("match")
+        if isinstance(match, dict):
+            for key in ("id", "from", "to", "contract"):
+                val = match.get(key)
+                if isinstance(val, str) and val.strip():
+                    seed_ids.add(val.strip())
+        for payload_key in ("object", "value", "data"):
+            raw = op.get(payload_key)
+            if isinstance(raw, dict):
+                for key in ("id", "from", "to", "contract"):
+                    val = raw.get(key)
+                    if isinstance(val, str) and val.strip():
+                        seed_ids.add(val.strip())
+
+    if not seed_ids:
+        return set()
+    closure = compute_impact_closure(model, seed_ids)
+    result: set[str] = set(closure["seed_ids"]) | set(closure["impacted_ids"])
+    idx = index_model(model)
+    for sid in seed_ids:
+        frefs = idx["forward_refs"].get(sid) or {}
+        for ref_field in ("components", "evidence"):
+            for ref_id in frefs.get(ref_field) or []:
+                if isinstance(ref_id, str) and ref_id.strip():
+                    result.add(ref_id.strip())
+    return result
+
+
 def detect_drift(
     model: dict[str, Any],
     root: Path | str,
     *,
     scan_dirs: list[str] | None = None,
+    impact_object_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    delta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     root_path = Path(root).resolve(strict=False)
     revision = compute_model_revision(model)
@@ -2437,6 +2523,7 @@ def detect_drift(
 
     modeled_files: set[str] = set()
     modeled_dirs: set[str] = set()
+    comp_dir_prefixes: dict[str, set[str]] = {}
     comp_py_files: dict[str, list[str]] = {}
     exact_mod_map: dict[str, str] = {}
     suffix_mod_map: dict[str, set[str]] = {}
@@ -2455,14 +2542,20 @@ def detect_drift(
             if norm_prefix.endswith(".py"):
                 _register_module_lookup(norm_prefix, cid, exact_mod_map, suffix_mod_map)
             if not resolved_prefix.exists():
+                dir_cand = norm_prefix.rstrip("/")
+                if dir_cand and dir_cand != "." and PurePosixPath(norm_prefix).suffix not in _SOURCE_EXTENSIONS:
+                    comp_dir_prefixes.setdefault(cid, set()).add(dir_cand)
                 record("deleted_component_source", {
                     "object_id": cid,
                     "path": norm_prefix,
                     "detail": f"component '{cid}' path_prefix does not exist on disk: {norm_prefix}",
                 })
             elif resolved_prefix.is_dir():
-                modeled_dirs.add(norm_prefix.rstrip("/"))
-                inferred_scan_dirs.add(norm_prefix.rstrip("/"))
+                dir_cand = norm_prefix.rstrip("/")
+                if dir_cand and dir_cand != ".":
+                    comp_dir_prefixes.setdefault(cid, set()).add(dir_cand)
+                modeled_dirs.add(dir_cand)
+                inferred_scan_dirs.add(dir_cand)
                 for dirpath, dirnames, filenames in os.walk(resolved_prefix):
                     dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_SCAN_DIRS)
                     for fname in sorted(filenames):
@@ -2740,19 +2833,96 @@ def detect_drift(
             "detail": f"mounted '{TOPOLOGY_REL}' is missing on disk",
         })
 
+    topo_ref_comp_ids = {str(comp["id"]) for comp in components if comp.get("topology_ref")}
     seed_id_set: set[str] = {str(f["object_id"]) for f in findings if f.get("object_id")} | stale_evidence_ids
     if any(
         f.get("drift_kind") in ("modified_topology", "missing_topology")
         for f in by_category.get("spec_or_topology_drift") or []
     ):
-        for comp in components:
-            if comp.get("topology_ref"):
-                seed_id_set.add(str(comp["id"]))
+        seed_id_set.update(topo_ref_comp_ids)
     seed_ids = sorted(seed_id_set)
     closure = compute_impact_closure(model, seed_ids)
-    all_model_ids = set(index_model(model)["by_id"].keys())
+    model_index = index_model(model)
+    all_model_ids = set(model_index["by_id"].keys())
     impacted_object_ids = sorted((set(seed_ids) | set(closure["impacted_ids"])) & all_model_ids)
     unaffected_object_ids = sorted(all_model_ids - set(impacted_object_ids))
+
+    scoped = impact_object_ids is not None or delta is not None
+    effective_scope_ids: set[str] = set()
+    blocking_findings: list[dict[str, Any]] = []
+    background_findings: list[dict[str, Any]] = []
+    blocking_affected_union: set[str] = set()
+
+    if not scoped:
+        for finding in findings:
+            finding["drift_severity"] = "blocking"
+            blocking_findings.append(finding)
+        blocking_impacted_object_ids = list(impacted_object_ids)
+    else:
+        raw_scope_ids: set[str] = set()
+        if impact_object_ids is not None:
+            raw_scope_ids.update(str(x).strip() for x in impact_object_ids if str(x).strip())
+        if delta is not None:
+            raw_scope_ids.update(extract_delta_target_ids(model, delta))
+        if raw_scope_ids:
+            scope_closure = compute_impact_closure(model, raw_scope_ids)
+            effective_scope_ids = set(scope_closure["seed_ids"]) | set(scope_closure["impacted_ids"])
+            for sid in raw_scope_ids:
+                frefs = model_index["forward_refs"].get(sid) or {}
+                for ref_field in ("components", "evidence"):
+                    for ref_id in frefs.get(ref_field) or []:
+                        if isinstance(ref_id, str) and ref_id.strip():
+                            effective_scope_ids.add(ref_id.strip())
+
+        _by_id, rev_graph = _build_reverse_graph([model])
+
+        def _rev_closure(f_seeds: set[str]) -> set[str]:
+            visited = set(f_seeds)
+            frontier = sorted(f_seeds)
+            while frontier:
+                cur = frontier.pop(0)
+                for nxt in sorted(rev_graph.get(cur, set())):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        frontier.append(nxt)
+            return visited
+
+        for finding in findings:
+            cat = str(finding.get("category") or "")
+            f_seeds: set[str] = set()
+            oid = str(finding.get("object_id") or "").strip()
+            if oid:
+                f_seeds.add(oid)
+            if cat == "dependency_edge_drift":
+                for ep_key in ("from", "to"):
+                    ep_val = str(finding.get(ep_key) or "").strip()
+                    if ep_val:
+                        f_seeds.add(ep_val)
+            if finding.get("drift_kind") in ("modified_topology", "missing_topology"):
+                f_seeds.update(topo_ref_comp_ids)
+
+            is_blocking = False
+            f_closure: set[str] = set()
+            if f_seeds:
+                f_closure = _rev_closure(f_seeds)
+                is_blocking = bool(f_closure & effective_scope_ids)
+            elif cat == "unmodeled_source_file":
+                rel_file = str(finding.get("path") or "").strip().replace("\\", "/").lstrip("./")
+                if rel_file:
+                    for cid in effective_scope_ids:
+                        if any(d and rel_file.startswith(d + "/") for d in comp_dir_prefixes.get(cid, ())):
+                            is_blocking = True
+                            break
+
+            if is_blocking:
+                finding["drift_severity"] = "blocking"
+                blocking_findings.append(finding)
+                blocking_affected_union.update(f_closure)
+            else:
+                finding["drift_severity"] = "background"
+                background_findings.append(finding)
+
+        blocking_impacted_object_ids = sorted(blocking_affected_union & all_model_ids)
 
     recommendations: list[str] = []
     if by_category["deleted_component_source"]:
@@ -2777,6 +2947,13 @@ def detect_drift(
         "impacted_object_ids": impacted_object_ids,
         "unaffected_object_ids": unaffected_object_ids,
         "recommendations": recommendations,
+        "scoped": bool(scoped),
+        "scope_object_ids": sorted(effective_scope_ids) if scoped else [],
+        "blocking_findings": blocking_findings,
+        "background_findings": background_findings,
+        "has_blocking_drift": bool(blocking_findings),
+        "has_background_drift": bool(background_findings),
+        "blocking_impacted_object_ids": blocking_impacted_object_ids,
     }
 
 
@@ -2831,9 +3008,9 @@ def _stage_plan_root(tmp_root: Path, plan: dict[str, Any], src_root: Path | None
         if isinstance(contract, dict):
             cmd = str(contract.get("command") or "").strip()
             if cmd:
-                first_tok = cmd.split()[0]
-                if "/" in first_tok or first_tok.endswith(".py") or first_tok.endswith(".sh"):
-                    rel_candidates.add(first_tok)
+                cmd_path = project_model._extract_command_path(cmd, root_path=root_resolved)
+                if cmd_path:
+                    rel_candidates.add(cmd_path)
     for rel in sorted(rel_candidates):
         _copy_if_within_root(root_resolved, tmp_root, rel)
     return plan_path
@@ -2845,6 +3022,7 @@ def _merge_object_preserving_base(
     *,
     kind: str,
     valid_specs: set[str],
+    has_disk_root: bool = True,
 ) -> dict[str, Any]:
     patch: dict[str, Any] = {}
     b_clean = _strip_volatile(base_obj)
@@ -2854,7 +3032,30 @@ def _merge_object_preserving_base(
         if kind == "domain" else
         {"evidence", "leaves"}
     )
+    base_receipt = base_obj.get("execution_receipt")
+    inc_receipt = incoming_obj.get("execution_receipt")
+    base_sha = str(base_obj.get("content_sha256") or "").strip()
+    inc_sha = str(incoming_obj.get("content_sha256") or "").strip()
+    inc_vk = incoming_obj.get("verification_kind")
+    inc_is_static_unverified = (
+        inc_vk == "command_declared"
+        or (not has_disk_root and inc_vk == "missing_target")
+    )
+    preserve_tested_evidence = (
+        kind == "evidence"
+        and base_obj.get("verification_kind") == "behavior_tested"
+        and project_model._has_passing_execution_receipt(base_receipt, evidence=base_obj)
+        and inc_is_static_unverified
+        and not isinstance(inc_receipt, dict)
+        and str(base_obj.get("command") or "").strip() == str(incoming_obj.get("command") or "").strip()
+        and str(base_obj.get("path") or "").strip() == str(incoming_obj.get("path") or "").strip()
+        and not (base_sha and inc_sha and base_sha != inc_sha)
+    )
     skip_fields = {"id", "kind", "mechanisms", "scenarios"} if kind == "domain" else {"id", "kind"}
+    if preserve_tested_evidence:
+        skip_fields = skip_fields | {"status", "verification_kind", "execution_receipt", "verified_at", "note", "provenance"}
+        if base_sha and not inc_sha:
+            skip_fields = skip_fields | {"content_sha256"}
     for key in sorted(set(i_clean.keys()) - skip_fields):
         val_in = copy.deepcopy(incoming_obj.get(key))
         if key == "specs" and isinstance(val_in, list):
@@ -2956,7 +3157,7 @@ def delta_from_plan(
             operations.append({"op": "add", "kind": kind, "id": oid, "object": payload})
         else:
             _bkind, bobj = base_records[oid]
-            patch = _merge_object_preserving_base(bobj, payload, kind=kind, valid_specs=valid_specs)
+            patch = _merge_object_preserving_base(bobj, payload, kind=kind, valid_specs=valid_specs, has_disk_root=src_root is not None)
             if patch:
                 operations.append({"op": "modify", "kind": kind, "id": oid, "patch": patch})
 
@@ -3079,11 +3280,24 @@ def delta_from_plan(
     }
 
 
+def record_evidence_execution(model: dict[str, Any], evidence_id: str, **kwargs: Any) -> dict[str, Any]:
+    return project_model.record_evidence_execution(model, evidence_id, **kwargs)
+
+
+def compute_model_quality(model: dict[str, Any], *, root: Path | str | None = None) -> dict[str, Any]:
+    return project_model.compute_model_quality(model, root=root)
+
+
+def audit_model_depth(model: dict[str, Any], root: Path | str | None = None) -> dict[str, Any]:
+    return project_model.audit_model_depth(model, root=root)
+
+
 __all__ = [
     # Re-exports from project_model
     "BASELINE_STATES",
     "EVIDENCE_STATUSES",
     "MANIFEST_FILENAME",
+    "VERIFICATION_KINDS",
     "MODEL_DIR_REL",
     "SCHEMA_VERSION",
     "SPECS_DIR_REL",
@@ -3111,14 +3325,18 @@ __all__ = [
     "DeltaError",
     "StaleBaseRevisionError",
     "apply_delta",
+    "audit_model_depth",
     "check_base_freshness",
     "compare_candidates",
     "compute_impact_closure",
+    "compute_model_quality",
     "create_candidate",
     "delta_from_plan",
     "detect_conflicts",
     "detect_drift",
     "diff_models",
+    "extract_delta_target_ids",
     "load_delta",
+    "record_evidence_execution",
     "save_delta",
 ]

@@ -1,0 +1,158 @@
+[
+  {
+    "components": [
+      "ephemeral_engine",
+      "logical_view",
+      "model_fold",
+      "osmp",
+      "plan_ir",
+      "project_model"
+    ],
+    "contracts": [
+      "C2",
+      "C3",
+      "C4",
+      "C5",
+      "C6"
+    ],
+    "decisions": [
+      "ADR-1",
+      "ADR-2",
+      "ADR-3"
+    ],
+    "diagram_ref": "",
+    "domain": "03-review-workbench",
+    "evidence": [
+      "ev:cmd:C2",
+      "ev:cmd:C3",
+      "ev:cmd:C4",
+      "ev:cmd:C5",
+      "ev:cmd:C6",
+      "ev:source:ephemeral_engine",
+      "ev:source:logical_view",
+      "ev:source:model_fold",
+      "ev:source:osmp",
+      "ev:source:plan_ir",
+      "ev:source:project_model",
+      "ev:topology:main"
+    ],
+    "exceptions": [
+      {
+        "disk": "越界或架构契约变动时原签字锁与计划文件零改写",
+        "memory": "精确报告越界路径或契约差异项",
+        "retry": "收窄至已签模块内或回退高层审阅重签后可继续推进",
+        "transition": "T-AMEND-LEAVES"
+      },
+      {
+        "disk": "任一核验或交换阶段失败均保留原基线、事务日志与变更目录不误删",
+        "memory": "明确区分快筛拦截、写面越界或发布中断阶段",
+        "retry": "执行恢复命令回滚一致基线后可幂等重跑折叠",
+        "transition": "T-SYNTH-AND-FOLD"
+      }
+    ],
+    "failure_post": [
+      {
+        "disk": "越界或架构契约变动时原签字锁与计划文件零改写",
+        "memory": "精确报告越界路径或契约差异项",
+        "retry": "收窄至已签模块内或回退高层审阅重签后可继续推进",
+        "transition": "T-AMEND-LEAVES"
+      },
+      {
+        "disk": "任一核验或交换阶段失败均保留原基线、事务日志与变更目录不误删",
+        "memory": "明确区分快筛拦截、写面越界或发布中断阶段",
+        "retry": "执行恢复命令回滚一致基线后可幂等重跑折叠",
+        "transition": "T-SYNTH-AND-FOLD"
+      }
+    ],
+    "id": "SM-EXEC-AND-FOLD",
+    "invariant_refs": [],
+    "invariants": [
+      "越出已签活跃模块前缀或改变高层架构契约的修改一律不得免重签放行",
+      "仅完成快筛水印的变更或存在未证写面篡改的候选树一律不得进入折叠发布"
+    ],
+    "kind": "mechanism",
+    "mechanism_kind": "state_machine",
+    "participants": [
+      "ephemeral_engine",
+      "logical_view",
+      "model_fold",
+      "osmp",
+      "plan_ir",
+      "project_model"
+    ],
+    "preconditions": "",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#core_logic.state_machines[1]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "recovery_strategy": "T-AMEND-LEAVES: 收窄至已签模块内或回退高层审阅重签后可继续推进 / 越界或架构契约变动时原签字锁与计划文件零改写; T-SYNTH-AND-FOLD: 执行恢复命令回滚一致基线后可幂等重跑折叠 / 任一核验或交换阶段失败均保留原基线、事务日志与变更目录不误删",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH",
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "states": [
+      "SIGNED_LOCKED",
+      "SANDBOX_PROVEN",
+      "SCREENED_ONLY",
+      "SYNTH_VERIFIED",
+      "MODEL_FOLDED"
+    ],
+    "steps": [
+      "SIGNED_LOCKED --[执行模块内叶写面事务修订]--> SIGNED_LOCKED",
+      "SANDBOX_PROVEN --[通过写面闭合分层合成并执行原子折叠]--> MODEL_FOLDED"
+    ],
+    "title": "模块内叶修订、分层合成与实测回写折叠状态机",
+    "transitions": [
+      {
+        "action": "原子更新计划与签字锁叶摘要并自动重开受波及已证工单",
+        "event": "执行模块内叶写面事务修订",
+        "failure_post": {
+          "disk": "越界或架构契约变动时原签字锁与计划文件零改写",
+          "memory": "精确报告越界路径或契约差异项",
+          "retry": "收窄至已签模块内或回退高层审阅重签后可继续推进"
+        },
+        "from_state": "SIGNED_LOCKED",
+        "guard": "高层架构哈希与签字锁完全一致且新增写面严格属于已签活跃模块前缀",
+        "id": "T-AMEND-LEAVES",
+        "leaves": [
+          "03-review-workbench#03.1",
+          "03-review-workbench#03.2",
+          "05-engine-hardening#05.1",
+          "05-engine-hardening#05.2"
+        ],
+        "op": "add",
+        "to_state": "SIGNED_LOCKED"
+      },
+      {
+        "action": "仅将命令与被测内容摘要均匹配的成功回执回写至持久模型，发布成功后清理临时沙箱与派生缓存",
+        "event": "通过写面闭合分层合成并执行原子折叠",
+        "failure_post": {
+          "disk": "任一核验或交换阶段失败均保留原基线、事务日志与变更目录不误删",
+          "memory": "明确区分快筛拦截、写面越界或发布中断阶段",
+          "retry": "执行恢复命令回滚一致基线后可幂等重跑折叠"
+        },
+        "from_state": "SANDBOX_PROVEN",
+        "guard": "已证源码和验证脚本摘要匹配，正式全量覆盖全部差异块和生产分支，有效击杀率至少 80%，关键端口零幸存，四类长期产物回读一致",
+        "id": "T-SYNTH-AND-FOLD",
+        "leaves": [
+          "02-model-semantics#02.1",
+          "04-fold-and-docs#04.1",
+          "05-engine-hardening#05.2"
+        ],
+        "op": "modify",
+        "to_state": "MODEL_FOLDED"
+      }
+    ],
+    "trigger": "执行模块内叶写面事务修订",
+    "verification": [
+      "python3 -B -m unittest tests.test_v5_model_and_evidence",
+      "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+      "python3 -B -m unittest tests.test_v5_review_and_decision_loop",
+      "python3 -B -m unittest tests.test_v5_battle_hardening",
+      "python3 -B -m unittest tests.test_v5_battle_hardening"
+    ]
+  }
+]

@@ -1,0 +1,63 @@
+{
+  "assumptions": [],
+  "components": [
+    "discovery_engine",
+    "osmp",
+    "plan_ir"
+  ],
+  "context": "导致双源候选失步、空记录或假设全灭时误入编译，且模型侧新增反馈或切换候选后旧计划仍可绕过门禁签字。",
+  "contracts": [
+    "C1",
+    "C3",
+    "C4"
+  ],
+  "decision": "将变更期协作与候选文件统一收敛至变更 model 目录（自动兼容迁移旧嵌套目录），新变更启动时继承基线未知域、决策失效条件与证据缺口；以零阻断加有效目标增量双条件判定可编译态（增设纯探索完成终态），反证严格限缩于显式绑定假设或对象交集，确认与反馈按候选加对象复合键隔离，并由单一准备度门禁统一管控步进、审阅、模型编译命令与计划签核联检。",
+  "domain": "01-discovery-state",
+  "evidence": [
+    "ev:cmd:C1",
+    "ev:cmd:C3",
+    "ev:cmd:C4",
+    "ev:source:discovery_engine",
+    "ev:source:osmp",
+    "ev:source:plan_ir",
+    "ev:topology:main"
+  ],
+  "high_risk": true,
+  "id": "ADR-1",
+  "invalidated_if": [],
+  "kind": "decision",
+  "leaves": [
+    "01-discovery-state#01.1",
+    "01-discovery-state#01.2",
+    "03-review-workbench#03.2",
+    "05-engine-hardening#05.1"
+  ],
+  "provenance": {
+    "confidence": "high",
+    "contributor": "plan-import",
+    "origin": "openspec/changes/delta-import/plan.json#adrs[0]",
+    "quote": "将变更期协作与候选文件统一收敛至变更 model 目录（自动兼容迁移旧嵌套目录），新变更启动时继承基线未知域、决策失效条件与证据缺口；以零阻断加有效目标增量双条件判定可编译态（增设纯探索完成终态），反证严格限缩于显式绑定假设或对象交集，确认与反馈按候选加对象复合键隔离，并由单一准备度门禁统一管控步进、审阅、模型编译命令与计划签核联检。",
+    "source_kind": "plan_import"
+  },
+  "rejected_alternatives": [
+    {
+      "option": "维持嵌套双目录分散存储候选，无阻塞即放行编译，且落盘计划后不再复核协作态",
+      "reason": "导致双源候选失步、空记录或假设全灭时误入编译，且模型侧新增反馈或切换候选后旧计划仍可绕过门禁签字。"
+    }
+  ],
+  "relates_to": [
+    "C1",
+    "C3",
+    "C4",
+    "discovery_engine",
+    "osmp",
+    "plan_ir"
+  ],
+  "scenarios": [
+    "SEQ-AMEND-AND-SYNTH",
+    "SEQ-DISCOVERY-TO-COMPILE"
+  ],
+  "status": "accepted",
+  "title": "统一变更模型目录、跨会话认知继承与探索编译签核单一门禁",
+  "tradeoffs": "增加模型绑定修订号与签核期一致性联检，换取探索到执行全链路零脱钩与多方案隔离确定性。"
+}

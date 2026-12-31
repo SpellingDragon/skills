@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import ast
 import copy
 from datetime import datetime, timezone
 import hashlib
@@ -9,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import shlex
 import tempfile
 from typing import Any
 
@@ -19,11 +21,25 @@ SPECS_DIR_REL = "openspec/specs"
 TOPOLOGY_REL = "openspec/topology.json"
 BASELINE_STATES = ("empty", "partial", "complete")
 EVIDENCE_STATUSES = ("verified", "inferred", "missing", "stale")
+VERIFICATION_KINDS = (
+    "file_exists",
+    "symbol_verified",
+    "symbol_missing",
+    "directory_only",
+    "structure_checked",
+    "command_declared",
+    "behavior_tested",
+    "stale_hash",
+    "counter_example",
+    "missing_target",
+)
 
 _VOLATILE_KEYS = frozenset({
     "updated_at",
     "recorded_at",
     "verified_at",
+    "executed_at",
+    "duration_sec",
     "display",
     "style",
     "theme",
@@ -1011,6 +1027,25 @@ def validate_model(model: dict[str, Any], root: Path | str | None = None) -> dic
                 _check_refs(mech.get("evidence"), known_ids, errors=errors, object_id=mid, field="evidence")
                 if mech.get("diagram_ref"):
                     _check_refs(mech["diagram_ref"], known_ids, errors=errors, object_id=mid, field="diagram_ref")
+                mech_steps = mech.get("steps")
+                if isinstance(mech_steps, list):
+                    for sidx, step in enumerate(mech_steps):
+                        if isinstance(step, dict) and step.get("actor_component"):
+                            _check_refs(
+                                step["actor_component"],
+                                component_ids,
+                                errors=errors,
+                                object_id=mid,
+                                field=f"steps[{sidx}].actor_component",
+                            )
+                if mech.get("invariant_refs"):
+                    _check_refs(
+                        mech["invariant_refs"],
+                        known_ids,
+                        errors=errors,
+                        object_id=mid,
+                        field="invariant_refs",
+                    )
 
             for sc in dobj.get("scenarios") or []:
                 if not isinstance(sc, dict):
@@ -1041,6 +1076,32 @@ def validate_model(model: dict[str, Any], root: Path | str | None = None) -> dic
         if not isinstance(obj, dict):
             continue
         oid = str(obj.get("id", ""))
+        vk = obj.get("verification_kind")
+        vk_str = ""
+        if vk is not None and str(vk).strip() != "":
+            vk_str = str(vk)
+            if vk_str not in VERIFICATION_KINDS:
+                errors.append(
+                    _make_error(
+                        "invalid_verification_kind",
+                        f"{oid} invalid verification_kind {vk!r}",
+                        object_id=oid,
+                        field="verification_kind",
+                    )
+                )
+        ev_type = str(obj.get("evidence_type") or "")
+        ev_status = obj.get("status")
+        if vk_str == "behavior_tested" or (ev_type in ("command", "test") and ev_status == "verified"):
+            receipt_eval = _evaluate_execution_receipt(obj, root_path)
+            if not receipt_eval["passed"]:
+                errors.append(
+                    _make_error(
+                        "unverified_command_evidence",
+                        f"{oid} {receipt_eval['message']}",
+                        object_id=oid,
+                        field="execution_receipt",
+                    )
+                )
         ev_path = str(obj.get("path") or "").strip()
         if ev_path:
             safe = _validate_path_value(ev_path, root=root_path, errors=errors, object_id=oid, field="path")
@@ -1087,6 +1148,7 @@ def _collect_object_refs(obj: dict[str, Any]) -> dict[str, list[str]]:
         "decisions",
         "evidence",
         "specs",
+        "invariant_refs",
     )
     for field in scalar_fields:
         val = obj.get(field)
@@ -1096,6 +1158,18 @@ def _collect_object_refs(obj: dict[str, Any]) -> dict[str, list[str]]:
         vals = _ensure_str_list(obj.get(field))
         if vals:
             refs[field] = _dedupe_sorted(vals)
+    steps = obj.get("steps")
+    if isinstance(steps, list):
+        actors = [
+            step["actor_component"].strip()
+            for step in steps
+            if isinstance(step, dict)
+            and isinstance(step.get("actor_component"), str)
+            and step["actor_component"].strip()
+            and step["actor_component"].strip() != "-"
+        ]
+        if actors:
+            refs["components"] = _dedupe_sorted(refs.get("components", []) + actors)
     return refs
 
 
@@ -1241,6 +1315,7 @@ def trace_indexed_object(idx: dict[str, Any], object_id: str, *, root: Path | st
         "spec_ref",
         "owner_module",
         "data_ref",
+        "invariant_refs",
     )
     reverse_expand_kinds = frozenset({"component", "constraint", "decision", "mechanism", "concept", "scenario"})
     reverse_source_kinds = frozenset({"scenario", "mechanism", "constraint", "decision"})
@@ -1650,6 +1725,7 @@ def save_model(root: Path | str, model: dict[str, Any], *, validate: bool = True
 
     planned = _plan_persistence_files(saved)
     manifest["files"] = sorted(planned.keys())
+    manifest["quality_metrics"] = compute_model_quality(saved, root=root_path)
     manifest["revision"] = compute_model_revision(saved)
 
     if validate:
@@ -1698,6 +1774,405 @@ def save_model(root: Path | str, model: dict[str, Any], *, validate: bool = True
     return saved
 
 
+def _collect_assign_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_assign_target_names(elt, out)
+
+
+def _strip_single_line_comments(text: str) -> str:
+    kept: list[str] = []
+    for line in text.splitlines():
+        lstr = line.lstrip()
+        if lstr.startswith(("//", "#", "--")):
+            continue
+        kept.append(re.sub(r"(?<!:)//.*$", "", line))
+    return "\n".join(kept)
+
+
+def _strip_comments_and_strings(
+    text: str,
+    *,
+    backtick_raw: bool = False,
+    hash_comments: bool = False,
+) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if hash_comments and ch == "#":
+            i += 1
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            out.append(" ")
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n and text[i] != quote:
+                if text[i] == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            if i < n:
+                out.append(quote)
+                i += 1
+            continue
+        if backtick_raw and ch == "`":
+            out.append("``")
+            i += 1
+            while i < n and text[i] != "`":
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _match_go_type_member(cleaned_go: str, recv: str, member: str) -> bool:
+    method_pat = (
+        rf"\bfunc\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*{re.escape(recv)}"
+        rf"(?:\s*\[[^\]]*\])?\s*\)\s*{re.escape(member)}\s*(?:\[[^\]]*\])?\s*\("
+    )
+    if re.search(method_pat, cleaned_go):
+        return True
+    type_hdr_re = re.compile(
+        rf"\btype\s+{re.escape(recv)}(?:\s*\[[^\]]*\])?\s+(?:struct|interface)\s*\{{",
+    )
+    for m in type_hdr_re.finditer(cleaned_go):
+        depth = 1
+        pos = m.end()
+        body_chars: list[str] = []
+        while pos < len(cleaned_go) and depth > 0:
+            c = cleaned_go[pos]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            if depth == 1:
+                body_chars.append(c)
+            pos += 1
+        body_level1 = "".join(body_chars)
+        if re.search(rf"(?m)^\s*{re.escape(member)}\b", body_level1):
+            return True
+    return False
+
+
+def _verify_go_symbol(cleaned_go: str, sym: str, file_stem: str) -> bool:
+    if "." not in sym:
+        return re.search(rf"\b{re.escape(sym)}\b", cleaned_go) is not None
+    pkg_m = re.search(r"\bpackage\s+([A-Za-z_]\w*)\b", cleaned_go)
+    pkg_name = pkg_m.group(1) if pkg_m else ""
+    parts = [p.strip() for p in sym.split(".") if p.strip()]
+    if len(parts) == 3 and parts[0] in (pkg_name, file_stem):
+        return _match_go_type_member(cleaned_go, parts[1], parts[2])
+    if len(parts) == 2:
+        lhs, rhs = parts
+        if _match_go_type_member(cleaned_go, lhs, rhs):
+            return True
+        has_lhs_type = re.search(rf"\btype\s+{re.escape(lhs)}\b", cleaned_go) is not None
+        if not has_lhs_type and lhs in (pkg_name, file_stem):
+            return re.search(rf"\b{re.escape(rhs)}\b", cleaned_go) is not None
+        return False
+    return False
+
+
+def _verify_symbol_in_file(resolved: Path, symbol: str) -> bool:
+    sym = symbol.strip()
+    if not sym or not resolved.is_file():
+        return False
+    try:
+        text = resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+    if resolved.suffix.lower() == ".py":
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            stripped = _strip_single_line_comments(text)
+            return re.search(rf"\b{re.escape(sym)}\b", stripped) is not None
+
+        names: set[str] = set()
+        qual_names: set[str] = set()
+
+        def _visit(node: ast.AST, prefix: tuple[str, ...]) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+                new_prefix = (*prefix, node.name)
+                if prefix:
+                    qual_names.add(".".join(new_prefix))
+                for child in ast.iter_child_nodes(node):
+                    _visit(child, new_prefix)
+                return
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    assigned: set[str] = set()
+                    _collect_assign_target_names(tgt, assigned)
+                    for nm in assigned:
+                        names.add(nm)
+                        if prefix:
+                            qual_names.add(".".join((*prefix, nm)))
+            elif isinstance(node, ast.AnnAssign):
+                assigned = set()
+                _collect_assign_target_names(node.target, assigned)
+                for nm in assigned:
+                    names.add(nm)
+                    if prefix:
+                        qual_names.add(".".join((*prefix, nm)))
+            for child in ast.iter_child_nodes(node):
+                _visit(child, prefix)
+
+        _visit(tree, ())
+        if "." not in sym:
+            return sym in names
+        if sym in qual_names or any(qn.endswith("." + sym) for qn in qual_names):
+            return True
+        parts = sym.split(".")
+        if len(parts) >= 2 and parts[0] == resolved.stem:
+            tail = ".".join(parts[1:])
+            if "." not in tail:
+                return tail in names
+            return tail in qual_names or any(qn.endswith("." + tail) for qn in qual_names)
+        return False
+
+    suffix = resolved.suffix.lower()
+    if suffix == ".go":
+        cleaned_go = _strip_comments_and_strings(text, backtick_raw=True)
+        return _verify_go_symbol(cleaned_go, sym, resolved.stem)
+
+    stripped = _strip_comments_and_strings(
+        text,
+        backtick_raw=suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"},
+        hash_comments=suffix in {".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".rb"},
+    )
+    if re.search(rf"\b{re.escape(sym)}\b", stripped):
+        return True
+    if "." in sym:
+        leaf_sym = sym.rsplit(".", 1)[-1].strip()
+        if leaf_sym and re.search(rf"\b{re.escape(leaf_sym)}\b", stripped):
+            return True
+    return False
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_UNSET = object()
+
+
+def _is_sha256_hex(value: str) -> bool:
+    return bool(_SHA256_HEX_RE.match(value))
+
+
+def _evaluate_execution_receipt(
+    ev: dict[str, Any],
+    root_path: Path | None = None,
+    *,
+    receipt_override: Any = _UNSET,
+) -> dict[str, Any]:
+    receipt = ev.get("execution_receipt") if receipt_override is _UNSET else receipt_override
+    if not isinstance(receipt, dict):
+        return {
+            "passed": False,
+            "reason_code": "missing_receipt",
+            "status": "inferred",
+            "verification_kind": "command_declared",
+            "message": "requires execution_receipt with strict integer exit_code == 0 and matching command/subject digests",
+        }
+    exit_code = receipt.get("exit_code")
+    if type(exit_code) is not int:
+        return {
+            "passed": False,
+            "reason_code": "invalid_exit_code",
+            "status": "inferred",
+            "verification_kind": "command_declared",
+            "message": f"execution_receipt requires strict integer exit_code, got {exit_code!r}",
+        }
+    if exit_code != 0:
+        return {
+            "passed": False,
+            "reason_code": "nonzero_exit_code",
+            "status": "stale",
+            "verification_kind": "counter_example",
+            "message": f"execution_receipt recorded non-zero exit_code={exit_code}",
+        }
+
+    ev_type = str(ev.get("evidence_type") or "")
+    ev_path = str(ev.get("path") or "").strip()
+    ev_cmd = str(ev.get("command") or "").strip()
+    ev_content_sha = str(ev.get("content_sha256") or "").strip().lower()
+    disk_sha = ""
+    if root_path is not None and ev_path:
+        try:
+            resolved = ensure_within_root(ev_path, root_path)
+        except PathEscapeError:
+            return {
+                "passed": False,
+                "reason_code": "missing_target",
+                "status": "missing",
+                "verification_kind": "missing_target",
+                "message": f"execution_receipt target path escapes root: {ev_path}",
+            }
+        if not resolved.is_file():
+            return {
+                "passed": False,
+                "reason_code": "missing_target",
+                "status": "missing",
+                "verification_kind": "missing_target",
+                "message": f"execution_receipt target file missing: {ev_path}",
+            }
+        disk_sha = _sha256_file(resolved)
+
+    has_rec_cmd = "command" in receipt and receipt.get("command") is not None
+    rec_cmd = str(receipt.get("command") or "").strip() if has_rec_cmd else ""
+    rec_cmd_sha = str(receipt.get("command_sha256") or "").strip().lower()
+    if ev_cmd:
+        if has_rec_cmd and rec_cmd != ev_cmd:
+            return {
+                "passed": False,
+                "reason_code": "command_mismatch",
+                "status": "stale",
+                "verification_kind": "stale_hash",
+                "message": "execution_receipt command does not match evidence command",
+            }
+        if not rec_cmd_sha:
+            return {
+                "passed": False,
+                "reason_code": "missing_command_digest",
+                "status": "inferred",
+                "verification_kind": "command_declared",
+                "message": "execution_receipt missing command_sha256",
+            }
+        expected_cmd_sha = _sha256_bytes(ev_cmd.encode("utf-8"))
+        if rec_cmd_sha != expected_cmd_sha:
+            return {
+                "passed": False,
+                "reason_code": "command_mismatch",
+                "status": "stale",
+                "verification_kind": "stale_hash",
+                "message": "execution_receipt command_sha256 does not match evidence command",
+            }
+    else:
+        if ev_type == "command" or not rec_cmd_sha:
+            return {
+                "passed": False,
+                "reason_code": "missing_command_digest",
+                "status": "inferred",
+                "verification_kind": "command_declared",
+                "message": "execution_receipt requires non-empty command and matching command_sha256",
+            }
+        if not _is_sha256_hex(rec_cmd_sha):
+            return {
+                "passed": False,
+                "reason_code": "command_mismatch",
+                "status": "stale",
+                "verification_kind": "stale_hash",
+                "message": "execution_receipt command_sha256 is not a valid sha256 hex digest",
+            }
+        if has_rec_cmd and (not rec_cmd or _sha256_bytes(rec_cmd.encode("utf-8")) != rec_cmd_sha):
+            return {
+                "passed": False,
+                "reason_code": "command_mismatch",
+                "status": "stale",
+                "verification_kind": "stale_hash",
+                "message": "execution_receipt command_sha256 does not match receipt command",
+            }
+
+    rec_subj_sha = str(receipt.get("subject_sha256") or "").strip().lower()
+    if not rec_subj_sha:
+        return {
+            "passed": False,
+            "reason_code": "missing_subject_digest",
+            "status": "inferred",
+            "verification_kind": "command_declared",
+            "message": "execution_receipt missing subject_sha256",
+        }
+    if not _is_sha256_hex(rec_subj_sha):
+        return {
+            "passed": False,
+            "reason_code": "stale_hash",
+            "status": "stale",
+            "verification_kind": "stale_hash",
+            "message": "execution_receipt subject_sha256 is not a valid sha256 hex digest",
+        }
+    if ev_content_sha and rec_subj_sha != ev_content_sha:
+        return {
+            "passed": False,
+            "reason_code": "stale_hash",
+            "status": "stale",
+            "verification_kind": "stale_hash",
+            "message": "execution_receipt subject_sha256 does not match evidence content_sha256",
+        }
+    if disk_sha and (rec_subj_sha != disk_sha or (ev_content_sha and ev_content_sha != disk_sha)):
+        return {
+            "passed": False,
+            "reason_code": "stale_hash",
+            "status": "stale",
+            "verification_kind": "stale_hash",
+            "message": "execution_receipt subject_sha256 or content_sha256 does not match file on disk",
+        }
+
+    return {
+        "passed": True,
+        "reason_code": "ok",
+        "status": "verified",
+        "verification_kind": "behavior_tested",
+        "message": "",
+    }
+
+
+def _has_passing_execution_receipt(
+    receipt: Any,
+    *,
+    evidence: dict[str, Any] | None = None,
+    root: Path | str | None = None,
+) -> bool:
+    if evidence is not None:
+        root_path = Path(root).resolve(strict=False) if root is not None else None
+        return _evaluate_execution_receipt(evidence, root_path, receipt_override=receipt)["passed"]
+    if not isinstance(receipt, dict):
+        return False
+    exit_code = receipt.get("exit_code")
+    if type(exit_code) is not int or exit_code != 0:
+        return False
+    rec_cmd_sha = str(receipt.get("command_sha256") or "").strip().lower()
+    rec_subj_sha = str(receipt.get("subject_sha256") or "").strip().lower()
+    if not _is_sha256_hex(rec_cmd_sha) or not _is_sha256_hex(rec_subj_sha):
+        return False
+    if "command" in receipt and receipt.get("command") is not None:
+        rec_cmd = str(receipt.get("command") or "").strip()
+        if not rec_cmd or _sha256_bytes(rec_cmd.encode("utf-8")) != rec_cmd_sha:
+            return False
+    return True
+
+
 def _build_file_evidence(
     ev_id: str,
     rel_path: str,
@@ -1710,23 +2185,88 @@ def _build_file_evidence(
     command: str = "",
     note: str = "",
     verified_at: str,
+    execution_receipt: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     norm_rel = normalize_rel_path(rel_path, root_path)
     resolved = ensure_within_root(norm_rel, root_path)
-    if resolved.is_file():
-        status = "verified"
-        sha = _sha256_file(resolved)
-        ts = verified_at
-    elif evidence_type == "source" and resolved.is_dir():
-        status = "inferred"
-        sha = ""
-        ts = ""
-        note = note or "源码目录存在，尚未核验具体文件与符号"
+    sym_clean = symbol.strip()
+    refuted_flag = False
+    if evidence_type in ("command", "test"):
+        cur_sha = _sha256_file(resolved) if resolved.is_file() else ""
+        if execution_receipt is None:
+            if resolved.is_file():
+                status = "inferred"
+                verification_kind = "command_declared"
+                sha = cur_sha
+                ts = ""
+                note = note or "verification command declared without execution receipt"
+            else:
+                status = "missing"
+                verification_kind = "missing_target"
+                sha = ""
+                ts = ""
+        else:
+            probe_ev = {
+                "evidence_type": evidence_type,
+                "path": norm_rel,
+                "command": command,
+                "content_sha256": cur_sha,
+                "execution_receipt": execution_receipt,
+            }
+            receipt_eval = _evaluate_execution_receipt(probe_ev, root_path)
+            if receipt_eval["passed"]:
+                status = "verified"
+                verification_kind = "behavior_tested"
+                sha = cur_sha
+                ts = str(execution_receipt.get("executed_at") or verified_at)
+            else:
+                status = receipt_eval["status"]
+                verification_kind = receipt_eval["verification_kind"]
+                sha = "" if status == "missing" else cur_sha
+                ts = ""
+                if receipt_eval["reason_code"] == "nonzero_exit_code":
+                    refuted_flag = True
+                note = note or receipt_eval["message"]
+    elif evidence_type == "source":
+        if resolved.is_file():
+            sha = _sha256_file(resolved)
+            if not sym_clean:
+                status = "verified"
+                verification_kind = "file_exists"
+                ts = verified_at
+            elif _verify_symbol_in_file(resolved, sym_clean):
+                status = "verified"
+                verification_kind = "symbol_verified"
+                ts = verified_at
+            else:
+                status = "inferred"
+                verification_kind = "symbol_missing"
+                ts = ""
+                note = note or f"源码文件存在，但未检出符号: {sym_clean}"
+        elif resolved.is_dir():
+            status = "inferred"
+            verification_kind = "directory_only"
+            sha = ""
+            ts = ""
+            note = note or "源码目录存在，尚未核验具体文件与符号"
+        else:
+            status = "missing"
+            verification_kind = "missing_target"
+            sha = ""
+            ts = ""
     else:
-        status = "missing"
-        sha = ""
-        ts = ""
-    return {
+        if resolved.is_file():
+            status = "verified"
+            verification_kind = "structure_checked"
+            sha = _sha256_file(resolved)
+            ts = verified_at
+        else:
+            status = "missing"
+            verification_kind = "missing_target"
+            sha = ""
+            ts = ""
+
+    item: dict[str, Any] = {
         "id": ev_id,
         "kind": "evidence",
         "evidence_type": evidence_type,
@@ -1734,6 +2274,7 @@ def _build_file_evidence(
         "symbol": symbol,
         "command": command,
         "status": status,
+        "verification_kind": verification_kind,
         "content_sha256": sha,
         "verified_at": ts,
         "note": note,
@@ -1745,20 +2286,61 @@ def _build_file_evidence(
             recorded_at=verified_at,
         ),
     }
+    if execution_receipt is not None:
+        item["execution_receipt"] = copy.deepcopy(execution_receipt)
+    if refuted_flag:
+        item["refuted"] = True
+    return item
 
 
-def _extract_command_path(command: str) -> str:
+def _extract_command_path(command: str, root_path: Path | None = None) -> str:
     if not command or command.strip() == "-":
         return ""
-    tokens = command.strip().split()
-    for tok in tokens:
-        cleaned = tok.strip("'\"")
-        if not cleaned or cleaned.startswith("-"):
+    try:
+        tokens = shlex.split(command.strip())
+    except ValueError:
+        tokens = command.strip().split()
+    i = 0
+    while i < len(tokens):
+        cleaned = tokens[i].strip("'\"")
+        if not cleaned:
+            i += 1
             continue
-        if cleaned in ("python", "python3", "bash", "sh", "pytest", "node", "go"):
+        if cleaned == "-m" and i + 2 < len(tokens) and tokens[i + 1].strip("'\"") == "unittest":
+            j = i + 2
+            while j < len(tokens):
+                mod_tok = tokens[j].strip("'\"")
+                if not mod_tok or mod_tok.startswith("-") or mod_tok == "discover":
+                    j += 1
+                    continue
+                if "/" not in mod_tok and not mod_tok.endswith(".py") and "." in mod_tok:
+                    parts = [p for p in mod_tok.split(".") if p]
+                    if root_path is not None:
+                        for k in range(len(parts), 0, -1):
+                            cand = "/".join(parts[:k]) + ".py"
+                            try:
+                                resolved = ensure_within_root(cand, root_path)
+                            except PathEscapeError:
+                                continue
+                            if resolved.is_file():
+                                return cand
+                        return ""
+                    return "/".join(parts) + ".py"
+                break
+            i = j
+            continue
+        if cleaned.startswith("-"):
+            i += 1
+            continue
+        if cleaned in ("python", "python3", "bash", "sh", "pytest", "node", "go", "unittest"):
+            i += 1
+            continue
+        if "://" in cleaned or cleaned == "..." or cleaned.endswith("/..."):
+            i += 1
             continue
         if "/" in cleaned or _FILE_LIKE_EXT_RE.search(cleaned):
             return cleaned
+        i += 1
     return ""
 
 
@@ -1850,6 +2432,7 @@ def import_from_plan(
             "symbol": "",
             "command": "",
             "status": "verified",
+            "verification_kind": "structure_checked",
             "content_sha256": topology["content_sha256"],
             "verified_at": now,
             "note": "",
@@ -2123,38 +2706,51 @@ def import_from_plan(
             ev_ids.extend(comp_to_ev.get(mid, []))
         cmd = str(c.get("command") or "").strip()
         if cmd and cmd != "-":
-            cmd_path = _extract_command_path(cmd)
+            ev_cmd_id = f"ev:cmd:{_slugify(cid)}"
+            cmd_path = _extract_command_path(cmd, root_path=root_path)
             if cmd_path:
-                ev_cmd_id = f"ev:cmd:{_slugify(cid)}"
                 norm_cmd_path = normalize_rel_path(cmd_path, root_path)
                 resolved_cmd = ensure_within_root(norm_cmd_path, root_path)
                 if resolved_cmd.is_file():
-                    ev_status = "verified"
+                    ev_status = "inferred"
+                    ev_vk = "command_declared"
                     ev_sha = _sha256_file(resolved_cmd)
-                    ev_ts = now
+                    ev_ts = ""
+                    ev_note = "verification command declared without execution receipt"
                 else:
                     ev_status = "missing"
+                    ev_vk = "missing_target"
                     ev_sha = ""
                     ev_ts = ""
-                evidence_by_id[ev_cmd_id] = {
-                    "id": ev_cmd_id,
-                    "kind": "evidence",
-                    "evidence_type": "command",
-                    "path": norm_cmd_path,
-                    "symbol": str(c.get("test") or ""),
-                    "command": cmd,
-                    "status": ev_status,
-                    "content_sha256": ev_sha,
-                    "verified_at": ev_ts,
-                    "note": "" if ev_status == "verified" else "verification command target not present in project root",
-                    "provenance": _make_provenance(
-                        source_kind="plan_import",
-                        contributor=contributor,
-                        origin=f"{plan_origin}#contracts[{i}]",
-                        recorded_at=now,
-                    ),
-                }
-                ev_ids.append(ev_cmd_id)
+                    ev_note = "verification command target not present in project root"
+                ev_path_val = norm_cmd_path
+            else:
+                ev_status = "inferred"
+                ev_vk = "command_declared"
+                ev_sha = ""
+                ev_ts = ""
+                ev_note = "verification command declared without execution receipt"
+                ev_path_val = ""
+            evidence_by_id[ev_cmd_id] = {
+                "id": ev_cmd_id,
+                "kind": "evidence",
+                "evidence_type": "command",
+                "path": ev_path_val,
+                "symbol": str(c.get("test") or ""),
+                "command": cmd,
+                "status": ev_status,
+                "verification_kind": ev_vk,
+                "content_sha256": ev_sha,
+                "verified_at": ev_ts,
+                "note": ev_note,
+                "provenance": _make_provenance(
+                    source_kind="plan_import",
+                    contributor=contributor,
+                    origin=f"{plan_origin}#contracts[{i}]",
+                    recorded_at=now,
+                ),
+            }
+            ev_ids.append(ev_cmd_id)
         constraints.append({
             "id": cid,
             "kind": "constraint",
@@ -2216,6 +2812,11 @@ def import_from_plan(
             rejected = adr.get("rejected_alternatives") or []
             reasons = [str(r.get("reason") or "") for r in rejected if isinstance(r, dict) and r.get("reason")]
             context_text = "; ".join(reasons)
+        raw_invalidated = adr.get("invalidated_if")
+        if isinstance(raw_invalidated, str):
+            invalidated_if = [raw_invalidated.strip()] if raw_invalidated.strip() else []
+        else:
+            invalidated_if = _ensure_str_list(raw_invalidated)
         relates = _dedupe_sorted(d_comps + d_contracts)
         decisions.append({
             "id": aid,
@@ -2225,6 +2826,8 @@ def import_from_plan(
             "decision": str(adr.get("decision") or ""),
             "context": context_text,
             "rejected_alternatives": copy.deepcopy(adr.get("rejected_alternatives") or []),
+            "assumptions": _ensure_str_list(adr.get("assumptions")),
+            "invalidated_if": invalidated_if,
             "tradeoffs": tradeoffs,
             "high_risk": bool(adr.get("high_risk", False)),
             "domain": dom,
@@ -2276,6 +2879,14 @@ def import_from_plan(
             for tr in transitions
             if isinstance(tr, dict) and isinstance(tr.get("failure_post"), dict)
         ]
+        recovery_parts: list[str] = []
+        for fp in failure_posts:
+            segs = [str(fp.get(k) or "").strip() for k in ("retry", "disk") if str(fp.get(k) or "").strip()]
+            if segs:
+                tr_name = str(fp.get("transition") or "").strip()
+                joined = " / ".join(segs)
+                recovery_parts.append(f"{tr_name}: {joined}" if tr_name else joined)
+        recovery_strategy = "; ".join(recovery_parts)
         ev_ids: list[str] = []
         for comp_id in m_comps:
             ev_ids.extend(comp_to_ev.get(comp_id, []))
@@ -2298,7 +2909,9 @@ def import_from_plan(
             "states": _ensure_str_list(sm.get("states")),
             "transitions": transitions,
             "failure_post": failure_posts,
+            "recovery_strategy": recovery_strategy,
             "invariants": _ensure_str_list(sm.get("invariants")),
+            "invariant_refs": _ensure_str_list(sm.get("invariant_refs")),
             "exceptions": [fp for fp in failure_posts if fp.get("disk") or fp.get("retry")],
             "preconditions": "",
             "diagram_ref": "",
@@ -2352,7 +2965,9 @@ def import_from_plan(
             "states": [],
             "transitions": [],
             "failure_post": [],
+            "recovery_strategy": str(algo.get("recovery_strategy") or "").strip(),
             "invariants": invariants_list,
+            "invariant_refs": _ensure_str_list(algo.get("invariant_refs")),
             "exceptions": [],
             "preconditions": str(algo.get("preconditions") or ""),
             "diagram_ref": diagram_ref,
@@ -2426,6 +3041,7 @@ def import_from_plan(
                         "symbol": "",
                         "command": "",
                         "status": "verified",
+                        "verification_kind": "structure_checked",
                         "content_sha256": spec_obj["content_sha256"],
                         "verified_at": now,
                         "note": "",
@@ -2509,6 +3125,7 @@ def import_from_plan(
                     "symbol": "",
                     "command": "",
                     "status": "verified",
+                    "verification_kind": "structure_checked",
                     "content_sha256": spec_obj["content_sha256"],
                     "verified_at": now,
                     "note": "",
@@ -2736,6 +3353,7 @@ def import_from_plan(
     else:
         model["manifest"]["baseline_state"] = "empty"
 
+    model["manifest"]["quality_metrics"] = compute_model_quality(model, root=root_path)
     model["manifest"]["revision"] = compute_model_revision(model)
     if save:
         return save_model(root_path, model, validate=True)
@@ -2785,6 +3403,7 @@ def init_model(
             "symbol": "",
             "command": "",
             "status": "verified",
+            "verification_kind": "structure_checked",
             "content_sha256": topology["content_sha256"],
             "verified_at": now,
             "note": "",
@@ -2846,6 +3465,7 @@ def init_model(
             "symbol": "",
             "command": "",
             "status": "verified",
+            "verification_kind": "structure_checked",
             "content_sha256": spec["content_sha256"],
             "verified_at": now,
             "note": "",
@@ -2912,6 +3532,420 @@ def init_model(
     return save_model(root_path, model, validate=True)
 
 
+def _mechanism_has_failure_recovery(mech: dict[str, Any]) -> bool:
+    if str(mech.get("recovery_strategy") or "").strip():
+        return True
+    if mech.get("failure_post"):
+        return True
+    if mech.get("exceptions"):
+        return True
+    steps = mech.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, dict) and str(step.get("failure_branch") or "").strip():
+                return True
+    return False
+
+
+def _evaluate_evidence_item(ev: dict[str, Any], root_path: Path | None) -> dict[str, Any]:
+    raw_status = str(ev.get("status") or "inferred")
+    ev_type = str(ev.get("evidence_type") or "")
+    vk = str(ev.get("verification_kind") or "").strip()
+    ev_path = str(ev.get("path") or "").strip()
+    symbol = str(ev.get("symbol") or "").strip()
+    receipt_eval = _evaluate_execution_receipt(ev, root_path)
+    has_pass_receipt = receipt_eval["passed"]
+    has_fail_receipt = receipt_eval["reason_code"] == "nonzero_exit_code"
+    refuted = bool(ev.get("refuted"))
+
+    if not vk:
+        if raw_status == "missing":
+            eff_status, eff_kind = "missing", "missing_target"
+        elif raw_status == "stale":
+            eff_status = "stale"
+            eff_kind = "counter_example" if (refuted or has_fail_receipt) else "stale_hash"
+        elif raw_status == "inferred":
+            eff_status = "inferred"
+            eff_kind = "command_declared" if ev_type in ("command", "test") else "directory_only"
+        elif raw_status == "verified":
+            if ev_type in ("command", "test"):
+                eff_status, eff_kind = receipt_eval["status"], receipt_eval["verification_kind"]
+            elif ev_type == "source":
+                eff_status, eff_kind = "verified", "file_exists"
+            else:
+                eff_status, eff_kind = "verified", "structure_checked"
+        else:
+            eff_status, eff_kind = raw_status, "directory_only"
+    else:
+        eff_status, eff_kind = raw_status, vk
+        if (eff_kind == "behavior_tested" or (ev_type in ("command", "test") and eff_status == "verified")) and not has_pass_receipt:
+            eff_status, eff_kind = receipt_eval["status"], receipt_eval["verification_kind"]
+
+    if root_path is not None and ev_path:
+        try:
+            resolved = ensure_within_root(ev_path, root_path)
+        except PathEscapeError:
+            eff_status, eff_kind = "missing", "missing_target"
+        else:
+            if not resolved.exists():
+                if not has_fail_receipt:
+                    eff_status, eff_kind = "missing", "missing_target"
+            elif resolved.is_file():
+                recorded_sha = str(ev.get("content_sha256") or "").strip().lower()
+                if recorded_sha and _sha256_file(resolved) != recorded_sha:
+                    eff_status, eff_kind = "stale", "stale_hash"
+                elif eff_status != "stale" and not refuted and ev_type == "source" and symbol:
+                    if not _verify_symbol_in_file(resolved, symbol):
+                        eff_status, eff_kind = "inferred", "symbol_missing"
+            elif resolved.is_dir() and ev_type == "source" and eff_status == "verified":
+                eff_status, eff_kind = "inferred", "directory_only"
+
+    if eff_kind in ("counter_example", "stale_hash") or eff_status == "stale" or refuted:
+        tier = "stale_or_refuted"
+    elif eff_kind == "missing_target" or eff_status == "missing":
+        tier = "missing"
+    elif eff_kind == "behavior_tested" and eff_status == "verified" and has_pass_receipt:
+        tier = "behavior_tested"
+    elif eff_status == "verified":
+        tier = "source_verified"
+    else:
+        tier = "inferred_or_declared"
+
+    return {
+        "status": eff_status,
+        "verification_kind": eff_kind,
+        "tier": tier,
+        "is_behavior_tested": tier == "behavior_tested",
+        "is_symbol_verified": tier == "source_verified" and eff_kind == "symbol_verified",
+        "is_file_exists_only": tier == "source_verified" and eff_kind == "file_exists",
+        "is_command_declared": tier == "inferred_or_declared" and eff_kind == "command_declared",
+        "is_stale_or_missing_symbol": tier == "stale_or_refuted" or eff_kind == "symbol_missing",
+    }
+
+
+def _evaluate_model_quality_bundle(model: dict[str, Any], root: Path | str | None = None) -> dict[str, Any]:
+    root_path = Path(root).resolve(strict=False) if root is not None else None
+    evidence_items = [ev for ev in (model.get("evidence") or []) if isinstance(ev, dict)]
+    tiers = {
+        "behavior_tested": 0,
+        "source_verified": 0,
+        "inferred_or_declared": 0,
+        "missing": 0,
+        "stale_or_refuted": 0,
+        "symbol_verified": 0,
+        "file_exists_only": 0,
+        "command_declared": 0,
+    }
+    ev_states: dict[str, dict[str, Any]] = {}
+    declared_unexecuted_ids: list[str] = []
+    stale_or_sym_ids: list[str] = []
+
+    for ev in evidence_items:
+        st = _evaluate_evidence_item(ev, root_path)
+        tiers[st["tier"]] += 1
+        if st["is_symbol_verified"]:
+            tiers["symbol_verified"] += 1
+        if st["is_file_exists_only"]:
+            tiers["file_exists_only"] += 1
+        if st["is_command_declared"]:
+            tiers["command_declared"] += 1
+        eid = str(ev.get("id") or "").strip()
+        if eid:
+            ev_states[eid] = st
+            if st["is_command_declared"]:
+                declared_unexecuted_ids.append(eid)
+            if st["is_stale_or_missing_symbol"]:
+                stale_or_sym_ids.append(eid)
+
+    arch = model.get("architecture") if isinstance(model.get("architecture"), dict) else {}
+    components = [c for c in (arch.get("components") or []) if isinstance(c, dict) and c.get("id")]
+    unanchored_comp_ids: list[str] = []
+    anchored_count = 0
+    for comp in components:
+        cid = str(comp["id"])
+        c_evs = _ensure_str_list(comp.get("evidence"))
+        if any(eid in ev_states and ev_states[eid]["tier"] in ("behavior_tested", "source_verified") for eid in c_evs):
+            anchored_count += 1
+        else:
+            unanchored_comp_ids.append(cid)
+
+    domains = model.get("domains") if isinstance(model.get("domains"), dict) else {}
+    covered_domains = 0
+    mechs_missing_recovery: list[str] = []
+    for _did, dobj in sorted(domains.items()):
+        if not isinstance(dobj, dict):
+            continue
+        mechs = [m for m in (dobj.get("mechanisms") or []) if isinstance(m, dict)]
+        has_covered_mech = False
+        for mech in mechs:
+            has_recovery = _mechanism_has_failure_recovery(mech)
+            if mech.get("steps") and has_recovery:
+                has_covered_mech = True
+            if not has_recovery and mech.get("id"):
+                mechs_missing_recovery.append(str(mech["id"]))
+        if has_covered_mech:
+            covered_domains += 1
+
+    must_constraints = [
+        c for c in (model.get("constraints") or [])
+        if isinstance(c, dict) and c.get("id") and str(c.get("rule_kind") or "MUST").upper() == "MUST"
+    ]
+    untested_must_ids: list[str] = []
+    tested_must = 0
+    for con in must_constraints:
+        cid = str(con["id"])
+        c_evs = _ensure_str_list(con.get("evidence"))
+        if any(eid in ev_states and ev_states[eid]["is_behavior_tested"] for eid in c_evs):
+            tested_must += 1
+        else:
+            untested_must_ids.append(cid)
+
+    manifest = model.get("manifest") if isinstance(model.get("manifest"), dict) else {}
+    unknown_scopes = manifest.get("unknown_scopes") if isinstance(manifest.get("unknown_scopes"), list) else []
+
+    quality_metrics: dict[str, Any] = {
+        "evidence_tiers": tiers,
+        "total_evidence": len(evidence_items),
+        "code_anchoring_rate": round(anchored_count / len(components), 4) if components else 0.0,
+        "dynamic_mechanism_coverage": round(covered_domains / len(domains), 4) if domains else 0.0,
+        "behavior_test_coverage": round(tested_must / len(must_constraints), 4) if must_constraints else 0.0,
+        "unknown_scope_ratio": round(len(unknown_scopes) / max(1, len(domains) + len(unknown_scopes)), 4),
+    }
+    return {
+        "quality_metrics": quality_metrics,
+        "components": components,
+        "unanchored_component_ids": sorted(set(unanchored_comp_ids)),
+        "mechanisms_missing_failure_recovery": sorted(set(mechs_missing_recovery)),
+        "untested_must_constraint_ids": sorted(set(untested_must_ids)),
+        "declared_unexecuted_command_ids": sorted(set(declared_unexecuted_ids)),
+        "stale_or_missing_symbol_evidence_ids": sorted(set(stale_or_sym_ids)),
+    }
+
+
+def compute_model_quality(model: dict[str, Any], *, root: Path | str | None = None) -> dict[str, Any]:
+    return _evaluate_model_quality_bundle(model, root=root)["quality_metrics"]
+
+
+def audit_model_depth(model: dict[str, Any], root: Path | str | None = None) -> dict[str, Any]:
+    bundle = _evaluate_model_quality_bundle(model, root=root)
+    components = bundle["components"]
+    concepts = [c for c in (model.get("concepts") or []) if isinstance(c, dict) and c.get("id")]
+    decisions = [d for d in (model.get("decisions") or []) if isinstance(d, dict) and d.get("id")]
+
+    hollow_ids: list[str] = []
+    for comp in components:
+        cid = str(comp["id"]).strip()
+        label = str(comp.get("label") or "").strip()
+        role_txt = str(comp.get("role") or "").strip()
+        same_as_name = role_txt.lower() in {tok.lower() for tok in (cid, label) if tok}
+        if len(role_txt) < 4 or same_as_name:
+            hollow_ids.append(cid)
+
+    for concept in concepts:
+        cid = str(concept["id"]).strip()
+        if not str(concept.get("summary") or "").strip() and not str(concept.get("purpose") or "").strip():
+            hollow_ids.append(cid)
+
+    for dec in decisions:
+        did = str(dec["id"]).strip()
+        ctx = str(dec.get("context") or "").strip()
+        to = dec.get("tradeoffs")
+        has_tradeoffs = (isinstance(to, str) and bool(to.strip())) or (isinstance(to, (list, dict)) and bool(to))
+        if not ctx and not has_tradeoffs:
+            hollow_ids.append(did)
+
+    hollow_object_ids = sorted(set(hollow_ids))
+    audited_count = len(components) + len(concepts) + len(decisions)
+    hollow_summary_ratio = round(len(hollow_object_ids) / max(1, audited_count), 4)
+
+    findings: list[dict[str, str]] = []
+    for oid in hollow_object_ids:
+        findings.append({
+            "code": "hollow_object",
+            "severity": "info",
+            "object_id": oid,
+            "message": f"object {oid} lacks substantive description/context",
+        })
+    for oid in bundle["unanchored_component_ids"]:
+        findings.append({
+            "code": "unanchored_component",
+            "severity": "warning",
+            "object_id": oid,
+            "message": f"component {oid} has no valid verified evidence",
+        })
+    for oid in bundle["mechanisms_missing_failure_recovery"]:
+        findings.append({
+            "code": "mechanism_missing_failure_recovery",
+            "severity": "warning",
+            "object_id": oid,
+            "message": f"mechanism {oid} lacks failure post-state, failure branch, or recovery strategy",
+        })
+    for oid in bundle["untested_must_constraint_ids"]:
+        findings.append({
+            "code": "untested_must_constraint",
+            "severity": "warning",
+            "object_id": oid,
+            "message": f"MUST constraint {oid} lacks behavior_tested evidence",
+        })
+    for oid in bundle["declared_unexecuted_command_ids"]:
+        findings.append({
+            "code": "declared_unexecuted_command",
+            "severity": "info",
+            "object_id": oid,
+            "message": f"command evidence {oid} is declared without execution receipt",
+        })
+    for oid in bundle["stale_or_missing_symbol_evidence_ids"]:
+        findings.append({
+            "code": "stale_or_missing_symbol_evidence",
+            "severity": "warning",
+            "object_id": oid,
+            "message": f"evidence {oid} is stale, refuted, or missing expected symbol",
+        })
+
+    return {
+        "quality_metrics": bundle["quality_metrics"],
+        "hollow_object_ids": hollow_object_ids,
+        "hollow_summary_ratio": hollow_summary_ratio,
+        "unanchored_component_ids": bundle["unanchored_component_ids"],
+        "mechanisms_missing_failure_recovery": bundle["mechanisms_missing_failure_recovery"],
+        "untested_must_constraint_ids": bundle["untested_must_constraint_ids"],
+        "declared_unexecuted_command_ids": bundle["declared_unexecuted_command_ids"],
+        "stale_or_missing_symbol_evidence_ids": bundle["stale_or_missing_symbol_evidence_ids"],
+        "findings": findings,
+    }
+
+
+def record_evidence_execution(
+    model: dict[str, Any],
+    evidence_id: str,
+    *,
+    exit_code: int,
+    executed_at: str = "",
+    subject_sha256: str = "",
+    command_sha256: str = "",
+    runner: str = "osmp",
+    command: str = "",
+    duration_sec: float | None = None,
+    output_excerpt: str = "",
+    root: Path | str | None = None,
+    create_if_missing: bool = False,
+    path: str = "",
+    symbol: str = "",
+    contributor: str = "osmp-fold",
+    origin: str = "execution_receipt",
+) -> dict[str, Any]:
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        raise ModelValidationError(f"exit_code must be an integer, got {exit_code!r}")
+    root_path = Path(root).resolve(strict=False) if root is not None else None
+    ev_list = model.setdefault("evidence", [])
+    ev: dict[str, Any] | None = None
+    for item in ev_list:
+        if isinstance(item, dict) and item.get("id") == evidence_id:
+            ev = item
+            break
+
+    if ev is None:
+        if not create_if_missing:
+            raise ModelValidationError(f"evidence not found: {evidence_id}")
+        norm_path = ""
+        if path:
+            norm_path = normalize_rel_path(path, root_path)
+            if root_path is not None:
+                ensure_within_root(norm_path, root_path)
+        ev = {
+            "id": evidence_id,
+            "kind": "evidence",
+            "evidence_type": "command",
+            "path": norm_path,
+            "symbol": symbol,
+            "command": command,
+            "status": "inferred",
+            "verification_kind": "command_declared",
+            "content_sha256": "",
+            "verified_at": "",
+            "note": "",
+            "provenance": _make_provenance(
+                source_kind="execution_receipt",
+                contributor=contributor,
+                origin=origin,
+                recorded_at=executed_at or _utc_now(),
+            ),
+        }
+        ev_list.append(ev)
+
+    ts = executed_at or _utc_now()
+    ev_path_str = str(ev.get("path") or "").strip()
+    disk_sha = ""
+    if root_path is not None and ev_path_str:
+        resolved = ensure_within_root(ev_path_str, root_path)
+        if resolved.is_file():
+            disk_sha = _sha256_file(resolved)
+
+    ev_cmd_existing = str(ev.get("command") or "").strip()
+    arg_cmd = str(command or "").strip()
+    arg_cmd_sha = str(command_sha256 or "").strip().lower()
+    arg_subj_sha = str(subject_sha256 or "").strip().lower()
+
+    eff_subject_sha = arg_subj_sha or disk_sha or str(ev.get("content_sha256") or "").strip().lower()
+    eff_cmd = arg_cmd or ev_cmd_existing
+    eff_cmd_sha = arg_cmd_sha or (_sha256_bytes(eff_cmd.encode("utf-8")) if eff_cmd else "")
+
+    receipt: dict[str, Any] = {
+        "exit_code": int(exit_code),
+        "executed_at": ts,
+        "subject_sha256": eff_subject_sha,
+        "command_sha256": eff_cmd_sha,
+        "runner": str(runner),
+    }
+    if ev_cmd_existing and arg_cmd and arg_cmd != ev_cmd_existing:
+        receipt["command"] = arg_cmd
+    if duration_sec is not None:
+        receipt["duration_sec"] = round(float(duration_sec), 4)
+    if output_excerpt:
+        receipt["output_excerpt"] = str(output_excerpt)[:1000]
+
+    ev["execution_receipt"] = receipt
+    if arg_cmd and not ev_cmd_existing:
+        ev["command"] = arg_cmd
+
+    eval_ev = ev
+    if int(exit_code) == 0 and disk_sha and not arg_subj_sha:
+        eval_ev = dict(ev, content_sha256=disk_sha)
+    receipt_eval = _evaluate_execution_receipt(eval_ev, root_path)
+
+    if receipt_eval["passed"]:
+        ev["status"] = "verified"
+        ev["verification_kind"] = "behavior_tested"
+        ev["verified_at"] = ts
+        ev["content_sha256"] = disk_sha or eff_subject_sha
+        ev.pop("refuted", None)
+    elif receipt_eval["reason_code"] == "nonzero_exit_code":
+        ev["status"] = "stale"
+        ev["verification_kind"] = "counter_example"
+        ev["refuted"] = True
+        ev["verified_at"] = ""
+    elif receipt_eval["reason_code"] == "missing_target":
+        ev["status"] = "missing"
+        ev["verification_kind"] = "missing_target"
+        ev["verified_at"] = ""
+    elif receipt_eval["reason_code"] == "stale_hash":
+        ev["status"] = "stale"
+        ev["verification_kind"] = "stale_hash"
+        if disk_sha:
+            ev["content_sha256"] = disk_sha
+        ev["verified_at"] = ""
+    else:
+        ev["status"] = receipt_eval["status"]
+        ev["verification_kind"] = receipt_eval["verification_kind"]
+        ev["verified_at"] = ""
+
+    model["evidence"] = sorted(ev_list, key=lambda x: str(x.get("id", "")) if isinstance(x, dict) else "")
+    manifest = model.setdefault("manifest", {})
+    manifest["quality_metrics"] = compute_model_quality(model, root=root_path)
+    manifest["revision"] = compute_model_revision(model)
+    return ev
+
+
 __all__ = [
     "BASELINE_STATES",
     "EVIDENCE_STATUSES",
@@ -2920,8 +3954,11 @@ __all__ = [
     "SCHEMA_VERSION",
     "SPECS_DIR_REL",
     "TOPOLOGY_REL",
+    "VERIFICATION_KINDS",
     "ModelValidationError",
     "PathEscapeError",
+    "audit_model_depth",
+    "compute_model_quality",
     "compute_model_revision",
     "empty_model",
     "ensure_within_root",
@@ -2931,6 +3968,7 @@ __all__ = [
     "load_model",
     "normalize_rel_path",
     "query_model",
+    "record_evidence_execution",
     "save_model",
     "trace_object",
     "validate_model",

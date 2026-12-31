@@ -1,0 +1,138 @@
+[
+  {
+    "components": [
+      "ephemeral_engine",
+      "model_fold",
+      "osmp",
+      "plan_ir",
+      "project_model"
+    ],
+    "contracts": [
+      "C2",
+      "C3",
+      "C4",
+      "C5",
+      "C6"
+    ],
+    "decisions": [
+      "ADR-1",
+      "ADR-2",
+      "ADR-3"
+    ],
+    "domain": "04-fold-and-docs",
+    "evidence": [
+      "ev:cmd:C2",
+      "ev:cmd:C3",
+      "ev:cmd:C4",
+      "ev:cmd:C5",
+      "ev:cmd:C6",
+      "ev:source:ephemeral_engine",
+      "ev:source:model_fold",
+      "ev:source:osmp",
+      "ev:source:plan_ir",
+      "ev:source:project_model",
+      "ev:topology:main"
+    ],
+    "evidence_status": "verified",
+    "exception_paths": [
+      {
+        "divergence_point": "高层架构哈希核验与大变更变异调度",
+        "guard": "旧逻辑任何叶写面微调均破坏签字锁打回重签，且合成漏验已证写面、串行穷举无关脚本与哨兵文案变异",
+        "steps": [
+          {
+            "action": "频繁中断等待人类重签并在大变更上耗时数天",
+            "from": "ephemeral_engine",
+            "note": "高摩擦低信噪比",
+            "to": "Omega"
+          }
+        ]
+      }
+    ],
+    "fork": {
+      "branch_after": [
+        {
+          "action": "校验高层架构哈希不变且新写面严格落在已签活跃模块内",
+          "from": "osmp",
+          "note": "越界即拦回重签",
+          "to": "plan_ir"
+        },
+        {
+          "action": "事务化刷新叶锁、核验已证文件哈希闭合、剥离哨兵文案等价变异并按关键全跑加分层封顶执行合成",
+          "from": "osmp",
+          "note": "高信噪比闭环",
+          "to": "ephemeral_engine"
+        }
+      ],
+      "branch_before": [
+        {
+          "action": "频繁中断等待人类重签并在大变更上耗时数天",
+          "from": "ephemeral_engine",
+          "note": "高摩擦低信噪比",
+          "to": "Omega"
+        }
+      ],
+      "divergence_point": "高层架构哈希核验与大变更变异调度",
+      "equivalence": "behavioral_change",
+      "guard_after": "新逻辑核验高层架构哈希恒等与已签模块前缀边界后免重签刷新叶锁，并在合成期强验写面闭合、导出盲审契约及执行关键全跑加分层封顶",
+      "guard_before": "旧逻辑任何叶写面微调均破坏签字锁打回重签，且合成漏验已证写面、串行穷举无关脚本与哨兵文案变异"
+    },
+    "id": "SEQ-AMEND-AND-SYNTH",
+    "inputs": [
+      "在实施期提交模块内叶拆分或触发对抗合成"
+    ],
+    "kind": "scenario",
+    "leaves": [
+      "03-review-workbench#03.2",
+      "04-fold-and-docs#04.1",
+      "04-fold-and-docs#04.2",
+      "04-fold-and-docs#04.3",
+      "05-engine-hardening#05.1",
+      "05-engine-hardening#05.2",
+      "01-discovery-state#01.2",
+      "02-model-semantics#02.1",
+      "02-model-semantics#02.4",
+      "03-review-workbench#03.3",
+      "04-fold-and-docs#04.4",
+      "05-engine-hardening#05.3"
+    ],
+    "mechanisms": [
+      "SM-EXEC-AND-FOLD",
+      "SM-EXPLORATION-CONVERGENCE",
+      "algo:ALG-AMEND-SYNTH",
+      "algo:ALG-ARCHIFY-PROJECTION",
+      "algo:ALG-CONVERGENCE"
+    ],
+    "outputs": [
+      "输出校准后反例账本并在折叠期回写实测证据回执至长期模型"
+    ],
+    "participants": [
+      "Omega",
+      "osmp",
+      "plan_ir",
+      "ephemeral_engine"
+    ],
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#core_logic.sequences[1]",
+      "quote": "模块内叶写面免重签修订与分层变异对抗合成流转",
+      "source_kind": "plan_import"
+    },
+    "shared_prefix": [
+      {
+        "action": "在实施期提交模块内叶拆分或触发对抗合成",
+        "from": "Omega",
+        "to": "osmp"
+      }
+    ],
+    "shared_suffix": [
+      {
+        "action": "输出校准后反例账本并在折叠期回写实测证据回执至长期模型",
+        "from": "ephemeral_engine",
+        "to": "Omega"
+      }
+    ],
+    "specs": [],
+    "title": "模块内叶写面免重签修订与分层变异对抗合成流转"
+  }
+]

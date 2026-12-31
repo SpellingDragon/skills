@@ -1,0 +1,49 @@
+{
+  "baseline_state": "complete",
+  "files": [
+    "architecture.json",
+    "capabilities.json",
+    "concepts.json",
+    "constraints.json",
+    "data-model.json",
+    "decisions/ADR-1.json",
+    "decisions/ADR-2.json",
+    "decisions/ADR-3.json",
+    "domains/01-discovery-state/mechanisms.json",
+    "domains/01-discovery-state/model.json",
+    "domains/02-model-semantics/mechanisms.json",
+    "domains/02-model-semantics/model.json",
+    "domains/02-model-semantics/scenarios.json",
+    "domains/03-review-workbench/mechanisms.json",
+    "domains/03-review-workbench/model.json",
+    "domains/04-fold-and-docs/model.json",
+    "domains/04-fold-and-docs/scenarios.json",
+    "domains/05-engine-hardening/mechanisms.json",
+    "domains/05-engine-hardening/model.json",
+    "evidence/index.json",
+    "overview.json"
+  ],
+  "project": "openspec-multilevel-planning",
+  "quality_metrics": {
+    "behavior_test_coverage": 0.0,
+    "code_anchoring_rate": 1.0,
+    "dynamic_mechanism_coverage": 0.4,
+    "evidence_tiers": {
+      "behavior_tested": 0,
+      "command_declared": 0,
+      "file_exists_only": 0,
+      "inferred_or_declared": 5,
+      "missing": 5,
+      "source_verified": 4,
+      "stale_or_refuted": 21,
+      "symbol_verified": 3
+    },
+    "total_evidence": 35,
+    "unknown_scope_ratio": 0.0
+  },
+  "revision": "301858649f2ed043586b1266a5657f6536283daa0649c37bad3430d127a29193",
+  "schema_version": 1,
+  "source_summary": {},
+  "unknown_scopes": [],
+  "updated_at": "2026-12-31T08:26:48Z"
+}

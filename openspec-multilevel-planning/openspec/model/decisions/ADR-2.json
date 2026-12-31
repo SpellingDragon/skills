@@ -1,0 +1,67 @@
+{
+  "assumptions": [],
+  "components": [
+    "logical_view",
+    "model_delta",
+    "model_fold",
+    "model_projection",
+    "project_model"
+  ],
+  "context": "违背 OpenSpec 建模与 Archify 渲染分权原则，无法直观展现架构机制与行为差异，且手搓 DOM 易引发截断变形。",
+  "contracts": [
+    "C2"
+  ],
+  "decision": "严格分离命令声明与真实运行回执，仅零退出码且摘要匹配的回执可晋升行为实测并在折叠期自动回写持久模型（支持按需模型自举且不污染纯拓扑极简仓库）；将项目模型与变更计划同源投影为 Archify 原生内嵌多图表（tree / architecture 一跳超集 / sequence 分叉 / lifecycle 状态机 / workflow / erd / metric + nodeSources 源码定位），剥离 logical_view 越界手搓替代面板，仅保留极薄态势互链与原位拍板回流坞。",
+  "domain": "02-model-semantics",
+  "evidence": [
+    "ev:cmd:C2",
+    "ev:source:logical_view",
+    "ev:source:model_delta",
+    "ev:source:model_fold",
+    "ev:source:model_projection",
+    "ev:source:project_model",
+    "ev:topology:main"
+  ],
+  "high_risk": false,
+  "id": "ADR-2",
+  "invalidated_if": [],
+  "kind": "decision",
+  "leaves": [
+    "02-model-semantics#02.1",
+    "02-model-semantics#02.2",
+    "02-model-semantics#02.3",
+    "02-model-semantics#02.4",
+    "03-review-workbench#03.1",
+    "03-review-workbench#03.3",
+    "04-fold-and-docs#04.1",
+    "04-fold-and-docs#04.4"
+  ],
+  "provenance": {
+    "confidence": "high",
+    "contributor": "plan-import",
+    "origin": "openspec/changes/delta-import/plan.json#adrs[1]",
+    "quote": "严格分离命令声明与真实运行回执，仅零退出码且摘要匹配的回执可晋升行为实测并在折叠期自动回写持久模型（支持按需模型自举且不污染纯拓扑极简仓库）；将项目模型与变更计划同源投影为 Archify 原生内嵌多图表（tree / architecture 一跳超集 / sequence 分叉 / lifecycle 状态机 / workflow / erd / metric + nodeSources 源码定位），剥离 logical_view 越界手搓替代面板，仅保留极薄态势互链与原位拍板回流坞。",
+    "source_kind": "plan_import"
+  },
+  "rejected_alternatives": [
+    {
+      "option": "按脚本文件在盘即标实测，将场景与机制压成文字表格并在 Python 中手搓整套替代审阅前端外壳",
+      "reason": "违背 OpenSpec 建模与 Archify 渲染分权原则，无法直观展现架构机制与行为差异，且手搓 DOM 易引发截断变形。"
+    }
+  ],
+  "relates_to": [
+    "C2",
+    "logical_view",
+    "model_delta",
+    "model_fold",
+    "model_projection",
+    "project_model"
+  ],
+  "scenarios": [
+    "SEQ-AMEND-AND-SYNTH",
+    "SEQ-DISCOVERY-TO-COMPILE"
+  ],
+  "status": "accepted",
+  "title": "五档真实证据分层、Archify 全原生多图表同源投影与极薄回流桥接",
+  "tradeoffs": "严格遵循 Archify 原生多图表 Schema 组织语义投影并保持既有回流接口兼容，彻底根除双轨手搓渲染维护债。"
+}

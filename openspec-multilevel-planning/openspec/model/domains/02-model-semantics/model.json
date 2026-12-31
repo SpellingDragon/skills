@@ -1,0 +1,96 @@
+{
+  "capability": "project-modeling",
+  "components": [
+    "model_delta",
+    "model_projection",
+    "project_model"
+  ],
+  "concepts": [
+    "concept:domain:02-model-semantics",
+    "concept:quote:S2"
+  ],
+  "contracts": [
+    "C2"
+  ],
+  "decisions": [
+    "ADR-2"
+  ],
+  "depends_on": [],
+  "design_notes": "自底向上依次推进模型真源、增量漂移与分层投影。匹配实际执行命令、参数与当前被测内容，缺失、失配或过期不得标记为已实测。",
+  "evidence": [
+    "ev:source:model_delta",
+    "ev:source:model_projection",
+    "ev:source:project_model",
+    "ev:test:test_v5_model_and_evidence-5f0876fcb1"
+  ],
+  "forbidden": "禁止把未执行脚本标为实测，禁止无关背景漂移无差别锁死局部变更",
+  "id": "02-model-semantics",
+  "interface": "project_model.record_evidence_execution / compute_model_quality / model_delta.detect_drift / model_projection.project_views",
+  "kind": "domain",
+  "leaves": [
+    {
+      "depends_on": [],
+      "goal": "引入证据验证细分类与执行回执、符号存在核验、动态机制因果字段及模型深度质量审计。统一校验退出码、命令与被测内容摘要，读入、分级及晋升采用同一判据",
+      "id": "02-model-semantics#02.1",
+      "symptom_ids": [
+        "S2"
+      ],
+      "touches": [
+        "scripts/project_model.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "02-model-semantics#02.1"
+      ],
+      "goal": "透传证据回执与机制扩展字段，并在代码漂移检测中支持按变更影响闭包区分阻断漂移与背景告警。仅在排除动态读取与外部引用后删除无消费者的字段常量",
+      "id": "02-model-semantics#02.2",
+      "symptom_ids": [
+        "S2",
+        "S3"
+      ],
+      "touches": [
+        "scripts/model_delta.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "02-model-semantics#02.2"
+      ],
+      "goal": "将项目模型与变更增量编译为 Archify 原生内嵌多图表（tree/architecture一跳超集/sequence分叉/lifecycle状态机/workflow/erd）、五档证据 metric 与 nodeSources 源码定位，并提供 project_plan_via_model 同源投影桥接",
+      "id": "02-model-semantics#02.3",
+      "symptom_ids": [
+        "S2",
+        "S4"
+      ],
+      "touches": [
+        "scripts/model_projection.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "02-model-semantics#02.3"
+      ],
+      "goal": "补齐证据真实性分层、符号校验、Archify 原生多图表同源投影与影响域漂移回归测试套件。补测零退出码但摘要缺失、错配及内容变更，完整匹配才可认定实测",
+      "id": "02-model-semantics#02.4",
+      "symptom_ids": [
+        "S2",
+        "S3"
+      ],
+      "touches": [
+        "tests/test_v5_model_and_evidence.py"
+      ]
+    }
+  ],
+  "milestone": "M2: 证据真实性分层、六层认知机制建模与影响域漂移分级",
+  "provenance": {
+    "confidence": "high",
+    "contributor": "plan-import",
+    "origin": "openspec/changes/delta-import/plan.json#domains[1]",
+    "quote": "分离命令声明与实测回执、强化动态机制因果与异常恢复表达、按影响闭包分级代码漂移",
+    "source_kind": "plan_import"
+  },
+  "responsibility": "分离命令声明与实测回执、强化动态机制因果与异常恢复表达、按影响闭包分级代码漂移",
+  "specs": [],
+  "title": "M2: 证据真实性分层、六层认知机制建模与影响域漂移分级"
+}

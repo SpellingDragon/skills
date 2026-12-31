@@ -48,6 +48,7 @@ DEFAULT_SYNTH_PILOT_SIZE = 12
 DEFAULT_SYNTH_PILOT_THRESHOLD = 24
 DEFAULT_MAX_MUTANTS_PER_BRANCH = 2
 DEFAULT_SYNTH_DENSITY_CAP_THRESHOLD = 64
+DEFAULT_STRATIFIED_MUTANT_CAP = 400
 SYNTH_CHECKPOINT_SCHEMA_VERSION = 2
 SYNTH_VERDICT_TAXONOMY_VERSION = 2
 SYNTH_VERIFY_SCHEDULER_VERSION = 1
@@ -68,7 +69,25 @@ RESOURCE_UTIL_LIMIT = 0.80
 RESOURCE_RESERVE_RATIO = 1.0 - RESOURCE_UTIL_LIMIT
 RESOURCE_MEM_CRITICAL_USED = 0.90
 RESOURCE_SCALE_UP_MEM_HEADROOM = 0.05
+RESOURCE_SCALE_UP_CPU_MAX = 0.65
+RESOURCE_LIVE_PRESSURE_CPU_MIN = 0.85
+SYNTH_CORE_RESERVE_RATIO = 0.15
+SYNTH_CPU_SATURATION_RATIO = 0.92
+SYNTH_CPU_SCALE_UP_MAX = 0.82
+SYNTH_MEM_PRESSURE_RATIO = 0.82
+SYNTH_MEM_SCALE_UP_MAX = 0.78
+CPU_UTIL_EMA_ALPHA = 0.30
+DEFAULT_HEALTHY_LIVE_TICKS_REQUIRED = 3
+DEFAULT_SOFT_CEILING_BACKOFF_SEC = 60.0
+MAX_SOFT_CEILING_BACKOFF_SEC = 300.0
+DEFAULT_SCALE_UP_COOLDOWN_SEC = 20.0
+DEFAULT_SCALE_DOWN_COOLDOWN_SEC = 20.0
 _CACHED_MEM_TOTAL_MB: float | None = None
+_CPU_TICKS_LOCK = threading.RLock()
+_LAST_CPU_TICKS: tuple[int, int, int, int] | None = None
+_LAST_CPU_TICKS_TS: float | None = None
+_LAST_CPU_UTIL: float | None = None
+_DARWIN_LIBC = None
 
 _CODE_EXTS = frozenset({
     ".py", ".go", ".rs", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx",
@@ -338,12 +357,14 @@ def sandbox_env(eph_root: Path, extra: dict = None) -> dict:
     cache_dir = Path(eph_root).resolve() / "cache"
     build_seed_dir = cache_dir / "build-seed"
     ccache_dir = cache_dir / "ccache"
+    pycache_dir = cache_dir / "pycache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     build_seed_dir.mkdir(parents=True, exist_ok=True)
     ccache_dir.mkdir(parents=True, exist_ok=True)
+    pycache_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPYCACHEPREFIX"] = str(cache_dir / "pycache")
+    env["PYTHONPYCACHEPREFIX"] = str(pycache_dir)
     env["GOCACHE"] = str(cache_dir / "gocache")
     env["CCACHE_DIR"] = str(ccache_dir)
     env["CARGO_TARGET_DIR"] = str(cache_dir / "cargo-target")
@@ -489,6 +510,7 @@ def _build_worker_mutant_env(
         "CARGO_INCREMENTAL": inc_val,
         "CARGO_BUILD_JOBS": jobs_s,
         "CMAKE_BUILD_PARALLEL_LEVEL": jobs_s,
+        "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPYCACHEPREFIX": str(slot_dirs["pycache"]),
     }
     if mut is not None:
@@ -961,6 +983,34 @@ def _resolve_script_argv(script_path: Path, args: list[str]) -> tuple[list[str] 
     return None, f"脚本无可执行权限且缺少 shebang 或 .py/.sh 扩展名: {script_path}"
 
 
+def _resolve_synth_nice_prefix() -> list[str]:
+    """返回并行变异评估子进程的 POSIX nice 增量前缀（幂等补足至目标 nice 值），经 argv 注入以兼容 posix_spawn。"""
+    if os.name != "posix":
+        return []
+    raw = os.environ.get("OSMP_SYNTH_NICE", "10").strip()
+    if raw == "":
+        raw = "10"
+    try:
+        target_nice = int(raw)
+    except ValueError:
+        return []
+    if target_nice <= 0:
+        return []
+    try:
+        cur_nice = os.getpriority(os.PRIO_PROCESS, 0)
+    except (AttributeError, OSError):
+        cur_nice = 0
+    delta = target_nice - cur_nice
+    if delta <= 0:
+        return []
+    nice_bin = shutil.which("nice")
+    if not nice_bin and os.path.isfile("/usr/bin/nice") and os.access("/usr/bin/nice", os.X_OK):
+        nice_bin = "/usr/bin/nice"
+    if not nice_bin:
+        return []
+    return [nice_bin, "-n", str(delta)]
+
+
 def run_harness_script(
     script_path: Path,
     args: list[str],
@@ -968,6 +1018,7 @@ def run_harness_script(
     eph_root: Path,
     timeout: int = 120,
     extra_env: dict = None,
+    low_priority: bool = False,
 ) -> tuple[int, str, str]:
     """校验并执行仓外 harness 脚本，返回 (returncode, stdout, stderr)。"""
     sp = Path(script_path)
@@ -977,6 +1028,10 @@ def run_harness_script(
     argv, err = _resolve_script_argv(sp, list(args))
     if argv is None:
         return 126, "", f"UNEXECUTABLE_SCRIPT: {err}"
+    if low_priority:
+        nice_prefix = _resolve_synth_nice_prefix()
+        if nice_prefix:
+            argv = [*nice_prefix, *argv]
     env = sandbox_env(eph_root, extra=extra_env)
     try:
         if os.name != "nt":
@@ -1244,6 +1299,11 @@ def cmd_probe(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         encoding="utf-8",
     )
     record_attempt(cdir, "probe", True, f"base={base_commit[:12]}")
+    if any((cdir / name).is_file() for name in ("plan.json", "plan.yaml", "plan.yml")):
+        try:
+            export_blind_contract(cdir, repo_root=repo)
+        except Exception:
+            pass
     _try_render_html(cdir)
     ok(
         lines,
@@ -1478,12 +1538,16 @@ def sign_v3(change_dir, given_sha: str, given_ack: str, repo_root=None) -> tuple
             return 1, lines
         return 0, lines
 
+    norm_signed_plan = plan_ir.normalize_plan(plan)
+    arch_sha = plan_ir.architectural_hash(norm_signed_plan)
     lock_data = {
         "schema_version": 3,
         "change": plan["change"],
         "base_commit": head_commit,
         "semantic_sha256": actual_sha,
         "ack_digest": expected_ack,
+        "architectural_sha256": arch_sha,
+        "signed_plan_snapshot": norm_signed_plan,
         "probe_sha256": _sha256_file(probe_file),
         "symptom_sha256": _sha256_file(sym_script),
         "base_red_exit_code": sym_rc,
@@ -1491,10 +1555,11 @@ def sign_v3(change_dir, given_sha: str, given_ack: str, repo_root=None) -> tuple
     }
     osmp_dir = cdir / ".osmp"
     osmp_dir.mkdir(parents=True, exist_ok=True)
-    (osmp_dir / "plan.lock.json").write_text(
-        json.dumps(lock_data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    _atomic_write_json(osmp_dir / "plan.lock.json", lock_data)
+    try:
+        export_blind_contract(cdir, repo_root=repo)
+    except Exception:
+        pass
     record_attempt(cdir, "sign", True, f"sha={actual_sha[:12]}")
     _try_render_html(cdir)
     ok(
@@ -1503,6 +1568,489 @@ def sign_v3(change_dir, given_sha: str, given_ack: str, repo_root=None) -> tuple
         "osmp:签字完成",
     )
     return 0, lines
+
+
+def _atomic_write_json(path: Path, data) -> None:
+    """在同一目录写入临时文件后通过 os.replace 原子落盘 JSON。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def export_blind_contract(change_dir: str | Path, repo_root: str | Path | None = None) -> tuple[int, list[str], dict]:
+    """仅从计划与锁/探针元数据导出脱敏盲审契约 .osmp/blind_contract.json，严禁读取候选业务源码。"""
+    cdir = Path(change_dir).resolve()
+    repo = _infer_repo_root(cdir, repo_root)
+    lines: list[str] = []
+
+    try:
+        plan = plan_ir.load_plan(str(cdir))
+    except Exception as exc:
+        lines.append(f"FAIL osmp:计划加载失败 {exc} [osmp:盲审契约导出失败]")
+        return 1, lines, {}
+
+    change_name = str(plan.get("change") or _resolve_change_name(cdir))
+    osmp_dir = cdir / ".osmp"
+    base_commit = ""
+    for meta_name in ("plan.lock.json", "probe.json"):
+        mp = osmp_dir / meta_name
+        if mp.is_file():
+            try:
+                mobj = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(mobj, dict) and isinstance(mobj.get("base_commit"), str) and mobj["base_commit"].strip():
+                    base_commit = mobj["base_commit"].strip()
+                    break
+            except (OSError, ValueError):
+                continue
+
+    eph_root = ephemeral_root_of(repo, change_name)
+    tree_base_dir = str(_worktree_project_root(eph_root / "tree-base", repo))
+
+    symptom = plan.get("symptom") if isinstance(plan.get("symptom"), dict) else {}
+    symptom_quotes = [
+        {"id": str(q.get("id") or ""), "quote": str(q.get("quote") or "")}
+        for q in (symptom.get("user_quotes") or [])
+        if isinstance(q, dict)
+    ]
+
+    arch = plan.get("architecture") if isinstance(plan.get("architecture"), dict) else {}
+    public_ports: list[dict] = []
+    for mod in (arch.get("modules") or []):
+        if not isinstance(mod, dict):
+            continue
+        mod_ports = []
+        for port in (mod.get("ports") or []):
+            if not isinstance(port, dict):
+                continue
+            mod_ports.append({
+                "name": str(port.get("name") or ""),
+                "signature": str(port.get("signature") or ""),
+                "symbols": [str(s) for s in (port.get("symbols") or []) if isinstance(s, str)],
+                "op": str(port.get("op") or ""),
+                "breaking": bool(port.get("breaking", False)),
+            })
+        public_ports.append({
+            "module_id": str(mod.get("id") or ""),
+            "path_prefix": str(mod.get("path_prefix") or ""),
+            "op": str(mod.get("op") or ""),
+            "ports": mod_ports,
+        })
+
+    contracts_out: list[dict] = []
+    forbidden_constraints: list[dict] = []
+    for c_item in (plan.get("contracts") or []):
+        if not isinstance(c_item, dict):
+            continue
+        contracts_out.append({
+            "id": str(c_item.get("id") or ""),
+            "kind": str(c_item.get("kind") or ""),
+            "capability": str(c_item.get("capability") or ""),
+            "domain": str(c_item.get("domain") or ""),
+            "title": str(c_item.get("title") or ""),
+            "when": str(c_item.get("when") or ""),
+            "then": str(c_item.get("then") or ""),
+            "require": str(c_item.get("require") or ""),
+            "forbid": str(c_item.get("forbid") or ""),
+        })
+        forbid_val = str(c_item.get("forbid") or "").strip()
+        if forbid_val and forbid_val != "-":
+            forbidden_constraints.append({
+                "source": "contract",
+                "id": str(c_item.get("id") or ""),
+                "constraint": forbid_val,
+            })
+
+    for edge in (arch.get("forbidden_edges") or []):
+        forbidden_constraints.append({
+            "source": "architecture.forbidden_edges",
+            "constraint": copy.deepcopy(edge),
+        })
+    for dom in (plan.get("domains") or []):
+        if not isinstance(dom, dict):
+            continue
+        dom_forb = str(dom.get("forbidden") or "").strip()
+        if dom_forb and dom_forb != "-":
+            forbidden_constraints.append({
+                "source": "domain",
+                "id": str(dom.get("id") or ""),
+                "constraint": dom_forb,
+            })
+
+    raw_sms: list = []
+    core_logic = plan.get("core_logic") if isinstance(plan.get("core_logic"), dict) else {}
+    if isinstance(core_logic.get("state_machines"), list):
+        raw_sms.extend(core_logic["state_machines"])
+    if isinstance(plan.get("state_machine"), dict):
+        raw_sms.append(plan["state_machine"])
+    elif isinstance(plan.get("state_machine"), list):
+        raw_sms.extend(plan["state_machine"])
+    if isinstance(arch.get("state_machine"), dict):
+        raw_sms.append(arch["state_machine"])
+    state_machine_checklist: list[dict] = []
+    for sm in raw_sms:
+        if not isinstance(sm, dict):
+            continue
+        transitions = []
+        for tr in (sm.get("transitions") or []):
+            if not isinstance(tr, dict):
+                continue
+            transitions.append({
+                "id": str(tr.get("id") or ""),
+                "from_state": str(tr.get("from_state") or tr.get("from") or ""),
+                "to_state": str(tr.get("to_state") or tr.get("to") or ""),
+                "event": str(tr.get("event") or ""),
+                "guard": str(tr.get("guard") or ""),
+            })
+        state_machine_checklist.append({
+            "id": str(sm.get("id") or ""),
+            "title": str(sm.get("title") or ""),
+            "states": [str(s) for s in (sm.get("states") or [])],
+            "invariants": [str(inv) for inv in (sm.get("invariants") or [])],
+            "transitions": transitions,
+        })
+
+    payload: dict = {
+        "schema_version": 1,
+        "change": change_name,
+        "base_commit": base_commit,
+        "tree_base_dir": tree_base_dir,
+        "symptom_quotes": symptom_quotes,
+        "public_ports": public_ports,
+        "expected_breaks": copy.deepcopy(plan.get("expected_breaks") or []),
+        "applicable_scenarios": [str(s) for s in (plan.get("applicable_scenarios") or [])],
+        "contracts": contracts_out,
+        "state_machine_checklist": state_machine_checklist,
+        "forbidden_constraints": forbidden_constraints,
+    }
+    mb = plan_ir.plan_model_binding_of(plan)
+    if isinstance(mb, dict):
+        payload["model_binding_summary"] = {
+            "base_revision": str(mb.get("base_revision") or ""),
+            "selected_candidate": str(mb.get("selected_candidate") or ""),
+            "target_revision": str(mb.get("target_revision") or ""),
+            "high_level_decisions": [
+                {
+                    "id": str(d.get("id") or ""),
+                    "title": str(d.get("title") or ""),
+                    "choice": str(d.get("choice") or ""),
+                }
+                for d in (mb.get("high_level_decisions") or [])
+                if isinstance(d, dict)
+            ],
+        }
+
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    leak_markers = ("@@ -", "+++ b/", "--- a/", "diff --git ")
+    found_leaks = [mk for mk in leak_markers if mk in serialized]
+    if found_leaks:
+        fail(
+            lines,
+            f"osmp:盲对抗视野泄露 盲审契约导出检测到疑似 diff/源码标记 ({', '.join(found_leaks)}) (✗R47)",
+            "osmp:盲对抗视野泄露",
+        )
+        return 1, lines, {}
+
+    out_path = osmp_dir / "blind_contract.json"
+    _atomic_write_json(out_path, payload)
+    ok(lines, f"osmp:盲审脱敏契约已导出 {out_path}", "osmp:盲审契约导出完成")
+    return 0, lines, payload
+
+
+def _load_candidate_plan_arg(cdir: Path, candidate_plan_or_path) -> tuple[dict | None, bool, str]:
+    """加载 amend_leaves_v3 传入的候选计划，返回 (plan_dict, needs_writeback, err)。"""
+    if candidate_plan_or_path is None:
+        try:
+            return plan_ir.load_plan(str(cdir)), False, ""
+        except Exception as exc:
+            return None, False, f"加载当前计划失败: {exc}"
+    if isinstance(candidate_plan_or_path, dict):
+        return copy.deepcopy(candidate_plan_or_path), True, ""
+    cand_path = Path(candidate_plan_or_path).resolve()
+    try:
+        if cand_path.is_dir():
+            plan_obj = plan_ir.load_plan(str(cand_path))
+            return plan_obj, cand_path != cdir.resolve(), ""
+        if cand_path.suffix.lower() in (".yaml", ".yml"):
+            plan_obj = plan_ir.safe_load_yaml(cand_path.read_text(encoding="utf-8"))
+        else:
+            plan_obj = json.loads(cand_path.read_text(encoding="utf-8"))
+        if not isinstance(plan_obj, dict):
+            return None, False, "候选计划根结构必须为 JSON/YAML 对象"
+        is_same_file = cand_path == (cdir / "plan.json").resolve()
+        return plan_obj, not is_same_file, ""
+    except Exception as exc:
+        return None, False, f"加载候选计划失败 ({cand_path}): {exc}"
+
+
+def amend_leaves_v3(
+    change_dir: str | Path,
+    candidate_plan_or_path: dict | str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> tuple[int, list[str]]:
+    """模块内叶写面免重签事务修订：强验高层架构哈希恒等与模块前缀边界，刷新锁并精准失效受影响叶凭据。"""
+    cdir = Path(change_dir).resolve()
+    repo = _infer_repo_root(cdir, repo_root)
+    lines: list[str] = []
+
+    lock_file = cdir / ".osmp" / "plan.lock.json"
+    if not lock_file.is_file():
+        lines.append("FAIL osmp:变更未签核 缺失 .osmp/plan.lock.json，无法执行模块内叶修订，请先走 osmp review 人类签核 (✗R18) [osmp:变更未签核]")
+        return 1, lines
+
+    try:
+        lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        lines.append(f"FAIL osmp:锁文件损坏 .osmp/plan.lock.json 解析失败: {exc} (✗R17) [osmp:锁文件损坏]")
+        return 1, lines
+
+    locked_sha = str(lock.get("semantic_sha256") or "").strip()
+    if not isinstance(lock, dict) or not locked_sha or not str(lock.get("base_commit") or "").strip():
+        lines.append("FAIL osmp:锁文件失格 plan.lock.json 缺少 semantic_sha256 或 base_commit，请走 osmp review 重签 (✗R18) [osmp:锁文件失格]")
+        return 1, lines
+
+    candidate_plan, needs_writeback, load_err = _load_candidate_plan_arg(cdir, candidate_plan_or_path)
+    if candidate_plan is None:
+        lines.append(f"FAIL osmp:计划加载失败 {load_err} (✗R18) [osmp:计划加载失败]")
+        return 1, lines
+
+    signed_plan = lock.get("signed_plan_snapshot") if isinstance(lock.get("signed_plan_snapshot"), dict) else None
+    if signed_plan is None:
+        # 兼容无快照旧锁：仅当外部传入候选计划且磁盘现行 plan.json 哈希与锁完全匹配时方可用作基准
+        if candidate_plan_or_path is not None and needs_writeback:
+            try:
+                disk_plan = plan_ir.load_plan(str(cdir))
+                if plan_ir.semantic_hash(disk_plan) == locked_sha:
+                    signed_plan = disk_plan
+            except Exception:
+                signed_plan = None
+    if signed_plan is None:
+        lines.append(
+            "FAIL osmp:架构锁缺少基准快照 旧锁不含 signed_plan_snapshot 且现行 plan.json 与锁哈希不符，禁止免重签修订，请走 osmp review 人类重签 (✗R18) [osmp:架构锁缺少基准快照]"
+        )
+        return 1, lines
+
+    locked_arch_sha = str(lock.get("architectural_sha256") or "").strip()
+    computed_signed_arch_sha = plan_ir.architectural_hash(signed_plan)
+    if locked_arch_sha and locked_arch_sha != computed_signed_arch_sha:
+        lines.append(
+            f"FAIL osmp:架构锁被篡改 锁中 architectural_sha256 ({locked_arch_sha[:12]}) 与快照 ({computed_signed_arch_sha[:12]}) 不符，请走 osmp review 人类重签 (✗R17) [osmp:架构锁被篡改]"
+        )
+        return 1, lines
+
+    ok_amend, a_lines, report = plan_ir.validate_leaf_amendment(
+        signed_plan,
+        candidate_plan,
+        repo_root=repo,
+        change_dir=cdir,
+    )
+    if not ok_amend:
+        reason = str((report or {}).get("reason") or "amendment_rejected")
+        tag = "R17" if reason == "touches_outside_signed_modules" else "R18"
+        lines.extend(a_lines)
+        lines.append(
+            f"FAIL osmp:免重签叶修订被拒 reason={reason}，请走 osmp review 人类重签 (✗{tag}) [osmp:免重签叶修订被拒]"
+        )
+        return 1, lines
+
+    v_rc, v_lines = plan_ir.validate_plan(candidate_plan, repo_root=str(repo), change_dir=str(cdir))
+    if v_rc != 0:
+        lines.extend(v_lines)
+        return 1, lines
+
+    if needs_writeback:
+        _atomic_write_json(cdir / "plan.json", candidate_plan)
+
+    norm_cand = plan_ir.normalize_plan(candidate_plan)
+    new_leaf_touches: dict[str, set[str]] = {}
+    for dom in norm_cand.get("domains") or []:
+        if not isinstance(dom, dict) or not dom.get("id"):
+            continue
+        did = str(dom["id"])
+        for leaf in dom.get("leaves") or []:
+            if not isinstance(leaf, dict) or not leaf.get("id"):
+                continue
+            fid = f"{did}#{leaf['id']}"
+            new_leaf_touches[fid] = {
+                _norm_rel(t) for t in (leaf.get("touches") or []) if isinstance(t, str) and _norm_rel(t)
+            }
+
+    affected_leaf_ids = set(report.get("affected_leaf_ids") or ())
+    proven_dir = cdir / ".osmp" / "proven"
+    invalidated_orders: list[str] = []
+    preserved_orders: list[str] = []
+    ts_tag = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_dir = cdir / ".osmp" / "proven_backup" / ts_tag
+
+    if proven_dir.is_dir():
+        for pf in sorted(proven_dir.glob("*.json")):
+            try:
+                rec = json.loads(pf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rec = {}
+            wo_id = str(rec.get("wo_id") or pf.stem)
+            rec_leaves = {str(x).strip() for x in (rec.get("leaves") or ()) if isinstance(x, str) and x.strip()}
+            rec_touches = {_norm_rel(t) for t in (rec.get("touches") or ()) if isinstance(t, str) and _norm_rel(t)}
+            should_invalidate = bool(rec_leaves & affected_leaf_ids)
+            if not should_invalidate:
+                if not rec_leaves or any(lf not in new_leaf_touches for lf in rec_leaves):
+                    should_invalidate = True
+                else:
+                    expected_union: set[str] = set()
+                    for lf in rec_leaves:
+                        expected_union.update(new_leaf_touches[lf])
+                    if rec_touches != expected_union:
+                        should_invalidate = True
+            if should_invalidate:
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(pf), str(backup_dir / pf.name))
+                invalidated_orders.append(wo_id)
+            else:
+                preserved_orders.append(wo_id)
+
+    amended_at = _utc_now()
+    history_entry = {
+        "amended_at": amended_at,
+        "old_semantic_sha256": str(report.get("old_semantic_sha256") or locked_sha),
+        "new_semantic_sha256": str(report["new_semantic_sha256"]),
+        "architectural_sha256": str(report["architectural_sha256"]),
+        "affected_leaf_ids": sorted(affected_leaf_ids),
+        "added_touches": list(report.get("added_touches") or []),
+        "removed_touches": list(report.get("removed_touches") or []),
+        "invalidated_orders": invalidated_orders,
+        "preserved_orders": preserved_orders,
+    }
+    history = list(lock.get("amendment_history") or [])
+    history.append(history_entry)
+
+    updated_lock = dict(lock)
+    updated_lock["semantic_sha256"] = report["new_semantic_sha256"]
+    updated_lock["ack_digest"] = report["new_ack_digest"]
+    updated_lock["architectural_sha256"] = report["architectural_sha256"]
+    updated_lock["signed_plan_snapshot"] = norm_cand
+    updated_lock["amended_at"] = amended_at
+    updated_lock["amendment_history"] = history
+    _atomic_write_json(lock_file, updated_lock)
+
+    ledger_path = cdir / ".osmp" / "amendment_ledger.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a", encoding="utf-8") as lfh:
+        lfh.write(json.dumps(history_entry, ensure_ascii=False, sort_keys=True) + "\n")
+
+    try:
+        export_blind_contract(cdir, repo_root=repo)
+    except Exception:
+        pass
+    _try_render_html(cdir)
+    ok(
+        lines,
+        (
+            f"osmp:模块内叶修订完成 old_sha={history_entry['old_semantic_sha256'][:12]} "
+            f"new_sha={history_entry['new_semantic_sha256'][:12]} "
+            f"arch_sha={history_entry['architectural_sha256'][:12]} "
+            f"invalidated={len(invalidated_orders)} preserved={len(preserved_orders)}"
+        ),
+        "osmp:叶修订完成",
+    )
+    return 0, lines
+
+
+def _verify_proven_write_surface_closure(
+    cdir: Path,
+    plan: dict,
+    repo: Path,
+    base_commit: str,
+    *,
+    rel_cdir: str = "",
+    allow_extra_files: set[str] | None = None,
+    strict_unhashed_touches: bool = False,
+    harness_dir: Path | None = None,
+) -> tuple[int, list[str], dict[str, dict], set[str]]:
+    """核验已证叶完备性、已证收据 file_hashes 实时一致性及候选树脏文件写面闭合（✗R17）。"""
+    lines: list[str] = []
+    all_leaf_ids = set(plan_ir.leaf_graph(plan).keys())
+    proven_orders = proven_orders_v3(cdir)
+    proven_set = proven_leaves_v3(cdir)
+    if not all_leaf_ids.issubset(proven_set):
+        missing = sorted(all_leaf_ids - proven_set)
+        fail(
+            lines,
+            f"osmp:沙箱写面越界 尚有未证叶工单 {', '.join(missing)}，禁止继续 (✗R17)",
+            "osmp:沙箱写面越界",
+        )
+        return 1, lines, proven_orders, proven_set
+
+    allow_extra = {_norm_rel(p) for p in (allow_extra_files or set()) if _norm_rel(p)}
+    tampered = 0
+    for wo_id in sorted(proven_orders.keys()):
+        rec = proven_orders[wo_id]
+        fhashes = rec.get("file_hashes")
+        has_fhashes = isinstance(fhashes, dict) and bool(fhashes)
+        if harness_dir is not None:
+            verify_scripts = _resolve_wo_verify_scripts(harness_dir, wo_id, list(rec.get("leaves") or []))
+            rec_vsha = str(rec.get("verify_sha256") or "").strip()
+            cur_vsha = _compute_verify_scripts_digest(verify_scripts)
+            must_have_vsha = bool(rec_vsha) or (rec.get("schema_version") == 3 and has_fhashes)
+            if must_have_vsha and (not verify_scripts or not rec_vsha or cur_vsha != rec_vsha):
+                tampered += fail(
+                    lines,
+                    f"osmp:沙箱写面越界 已证工单 {wo_id} 验证脚本聚合摘要已漂移 "
+                    f"(recorded={rec_vsha[:12] or 'missing'}, current={cur_vsha[:12] or 'missing'})，"
+                    f"请运行 osmp reopen --order {wo_id} 复验后重跑 (✗R17)",
+                    "osmp:沙箱写面越界",
+                )
+        if not has_fhashes:
+            continue
+        for raw_rel, expected_hash in sorted(fhashes.items()):
+            rel = _norm_rel(str(raw_rel))
+            if not rel or rel in allow_extra:
+                continue
+            cur_hash = _file_hash_or_absent(repo / rel)
+            if cur_hash != str(expected_hash):
+                tampered += fail(
+                    lines,
+                    f"osmp:沙箱写面越界 已证工单 {wo_id} 文件 {rel} 交单后被修改或删除，请运行 osmp reopen --order {wo_id} 或重跑 osmp done (✗R17)",
+                    "osmp:沙箱写面越界",
+                )
+
+    has_real_v3_receipt = any(
+        (isinstance(rec.get("file_hashes"), dict) and bool(rec.get("file_hashes")))
+        or rec.get("schema_version") == 3
+        for rec in proven_orders.values()
+    )
+    if strict_unhashed_touches or has_real_v3_receipt:
+        all_touches: list[str] = []
+        seen_touches: set[str] = set()
+        for wo_id in sorted(proven_orders.keys()):
+            for raw_t in (proven_orders[wo_id].get("touches") or []):
+                nt = _norm_rel(str(raw_t))
+                if nt and nt not in seen_touches:
+                    seen_touches.add(nt)
+                    all_touches.append(nt)
+
+        changed = _candidate_changed_files(repo, base_commit, rel_cdir=rel_cdir)
+        for rel in changed:
+            if rel in allow_extra or _is_model_publish_internal_rel(rel):
+                continue
+            if not _matches_whitelist(rel, all_touches):
+                tampered += fail(
+                    lines,
+                    f"osmp:沙箱写面越界 候选树存在未授权改动文件 {rel}（不在任何已证工单 touches 并集内） (✗R17)",
+                    "osmp:沙箱写面越界",
+                )
+
+    return (1 if tampered else 0), lines, proven_orders, proven_set
 
 
 # ---------------------------------------------------------------------------
@@ -1679,6 +2227,16 @@ def _resolve_wo_verify_scripts(harness_dir: Path, order_id: str, leaves: list[st
             per_leaf.append(found)
         return per_leaf
     return []
+
+
+def _compute_verify_scripts_digest(verify_scripts: list[Path]) -> str:
+    """对工单验证脚本列表计算确定性聚合 SHA-256 摘要（与 proven 收据 verify_sha256 同源）。"""
+    if not verify_scripts:
+        return ""
+    vh = hashlib.sha256()
+    for vscript in verify_scripts:
+        vh.update(_sha256_file(vscript).encode("ascii"))
+    return vh.hexdigest()
 
 
 _COMPILED_PROJECT_MARKERS = (
@@ -2208,12 +2766,7 @@ def done_v3(change_dir, order_id: str, repo_root=None) -> tuple[int, list[str], 
             if not any(k.startswith(prefix) for k in file_hashes):
                 file_hashes[norm_t] = "__ABSENT__"
 
-    verify_sha = ""
-    if verify_scripts:
-        vh = hashlib.sha256()
-        for vscript in verify_scripts:
-            vh.update(_sha256_file(vscript).encode("ascii"))
-        verify_sha = vh.hexdigest()
+    verify_sha = _compute_verify_scripts_digest(verify_scripts)
 
     proven_dir = cdir / ".osmp" / "proven"
     proven_dir.mkdir(parents=True, exist_ok=True)
@@ -2298,49 +2851,117 @@ def cmd_reopen(
         return 1, lines, "REOPEN: REJECTED\n" + "\n".join(lines) + "\n"
 
     all_wos = logical_view.compute_work_orders(plan, proven_set=set())
-    wo_by_id = {w["wo_id"]: w for w in all_wos}
+    wo_by_id: dict[str, dict] = {w["wo_id"]: w for w in all_wos}
+    leaf_records, leaf_by_id, _ = logical_view._all_leaf_records(plan)
+    by_wave: dict[int, list[dict]] = {}
+    for rec in leaf_records:
+        by_wave.setdefault(rec["wave"], []).append(rec)
+    for w_num in sorted(by_wave):
+        for cwo in logical_view.group_touch_components(by_wave[w_num], proven_set=set()):
+            wo_by_id.setdefault(cwo["wo_id"], cwo)
+
+    proven_orders = proven_orders_v3(cdir)
+    proven_dir = cdir / ".osmp" / "proven"
+    proven_receipt_paths: dict[str, list[Path]] = {}
+    if proven_dir.is_dir():
+        for fp in sorted(proven_dir.glob("*.json")):
+            wid_key = ""
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    wid_key = str(data.get("wo_id") or "").strip()
+            except (OSError, ValueError):
+                data = {}
+            if wid_key:
+                proven_receipt_paths.setdefault(wid_key, []).append(fp)
+            if fp.stem and fp.stem != wid_key:
+                proven_receipt_paths.setdefault(fp.stem, []).append(fp)
+
+    for p_wid, rec in proven_orders.items():
+        rec_leaves = [
+            str(lf).strip()
+            for lf in (rec.get("leaves") or ())
+            if isinstance(lf, str) and str(lf).strip()
+        ]
+        rec_touches = [str(t) for t in (rec.get("touches") or ()) if isinstance(t, str) and str(t).strip()]
+        if not rec_touches and rec_leaves:
+            rec_touches = [
+                t
+                for lf in rec_leaves
+                for t in ((leaf_by_id.get(lf) or {}).get("touches") or ())
+            ]
+        if p_wid not in wo_by_id and rec_leaves:
+            wo_by_id[p_wid] = {"wo_id": p_wid, "leaves": rec_leaves, "touches": rec_touches}
+
     unknown = [wid for wid in req_ids if wid not in wo_by_id]
     if unknown:
         fail(lines, f"osmp:未知工单 {', '.join(unknown)}，无法重开", "osmp:工单不可执行")
         return 1, lines, "REOPEN: REJECTED\n" + "\n".join(lines) + "\n"
 
-    leaf_to_wo: dict[str, str] = {}
-    for w in all_wos:
-        for lf in w["leaves"]:
-            leaf_to_wo[lf] = w["wo_id"]
-
     lgraph = plan_ir.leaf_graph(plan)
-    wo_downstream: dict[str, set[str]] = {w["wo_id"]: set() for w in all_wos}
+    leaf_downstream: dict[str, set[str]] = {}
     for lf_id, info in lgraph.items():
-        dst_wo = leaf_to_wo.get(lf_id)
-        if not dst_wo:
-            continue
         deps = info.get("depends_on") or () if isinstance(info, dict) else (info or ())
         for dep_lf in deps:
-            src_wo = leaf_to_wo.get(dep_lf)
-            if src_wo and src_wo != dst_wo:
-                wo_downstream[src_wo].add(dst_wo)
+            leaf_downstream.setdefault(str(dep_lf), set()).add(str(lf_id))
 
     req_set = set(req_ids)
-    downstream_closure: set[str] = set()
-    q = deque(req_ids)
+    req_leaves = {
+        str(lf).strip()
+        for wid in req_ids
+        for lf in (wo_by_id[wid].get("leaves") or ())
+        if str(lf).strip()
+    }
+    reached_from_req: set[str] = set()
+    q = deque(sorted(req_leaves))
     while q:
-        cur = q.popleft()
-        for nxt in sorted(wo_downstream.get(cur) or ()):
-            if nxt not in downstream_closure and nxt not in req_set:
-                downstream_closure.add(nxt)
-                q.append(nxt)
+        cur_lf = q.popleft()
+        for nxt_lf in sorted(leaf_downstream.get(cur_lf) or ()):
+            if nxt_lf not in reached_from_req:
+                reached_from_req.add(nxt_lf)
+                q.append(nxt_lf)
+    downstream_leaves = reached_from_req - req_leaves
+    delayed_req_leaves = req_leaves & reached_from_req
+    root_req_leaves = req_leaves - delayed_req_leaves
 
-    proven_orders = proven_orders_v3(cdir)
-    proven_dir = cdir / ".osmp" / "proven"
-    proven_downstream = sorted(w for w in downstream_closure if w in proven_orders)
+    direct_proven_ids: list[str] = []
+    proven_downstream: list[str] = []
+    proven_leaves_map: dict[str, set[str]] = {}
+    for p_wid in sorted(proven_orders):
+        rec = proven_orders[p_wid]
+        p_leaves = {
+            str(lf).strip()
+            for lf in (rec.get("leaves") or ())
+            if isinstance(lf, str) and str(lf).strip()
+        }
+        proven_leaves_map[p_wid] = p_leaves
+        p_paths = proven_receipt_paths.get(p_wid) or []
+        stem_hit = p_wid in req_set or any(fp.stem in req_set for fp in p_paths)
+        if stem_hit or (p_leaves & req_leaves):
+            direct_proven_ids.append(p_wid)
+        elif p_leaves & downstream_leaves:
+            proven_downstream.append(p_wid)
+
+    extra_direct_stem_ids = sorted(
+        wid for wid in req_set if wid not in direct_proven_ids and (proven_receipt_paths.get(wid) or [])
+    )
+
     reopened_direct: list[str] = []
     reopened_cascade: list[str] = []
     preserved_downstream: list[str] = []
+    refrozen_unproven: list[str] = []
 
-    direct_touches = [t for wid in req_ids for t in wo_by_id[wid]["touches"]]
+    direct_touches = [t for wid in req_ids for t in (wo_by_id[wid].get("touches") or ())]
     frozen_map = _load_reopen_preserved_hashes(cdir)
-    frozen_added: list[str] = []
+    prior_frozen_wos = {
+        str(info.get("owner_wo") or "").strip()
+        for info in frozen_map.values()
+        if isinstance(info, dict) and str(info.get("owner_wo") or "").strip()
+    }
+    pre_proven_wo_ids = set(proven_orders.keys())
+    pre_proven_leaves = {lf for lfs in proven_leaves_map.values() for lf in lfs}
+    unlinked_paths: set[Path] = set()
+    frozen_from_receipts: set[str] = set()
 
     if cascade:
         for dw in proven_downstream:
@@ -2354,22 +2975,158 @@ def cmd_reopen(
                     "hash": cur_hash if cur_hash == fhash else str(fhash),
                     "owner_wo": dw,
                 }
-                frozen_added.append(norm_rel)
-            rp = proven_dir / f"{dw}.json"
-            if rp.is_file():
-                rp.unlink()
+                frozen_from_receipts.add(norm_rel)
+            cand_paths = proven_receipt_paths.get(dw) or [proven_dir / f"{dw}.json"]
+            removed = False
+            for rp in cand_paths:
+                if rp.is_file() and rp not in unlinked_paths:
+                    rp.unlink()
+                    unlinked_paths.add(rp)
+                    removed = True
+            if removed:
                 reopened_cascade.append(dw)
     else:
         preserved_downstream = list(proven_downstream)
 
-    for wid in req_ids:
-        rp = proven_dir / f"{wid}.json"
-        if rp.is_file():
-            rp.unlink()
+    for p_wid in direct_proven_ids:
+        cand_paths = proven_receipt_paths.get(p_wid) or [proven_dir / f"{p_wid}.json"]
+        removed = False
+        for rp in cand_paths:
+            if rp.is_file() and rp not in unlinked_paths:
+                rp.unlink()
+                unlinked_paths.add(rp)
+                removed = True
+        if removed:
+            reopened_direct.append(p_wid)
+
+    for wid in extra_direct_stem_ids:
+        removed = False
+        for rp in proven_receipt_paths.get(wid) or []:
+            if rp.is_file() and rp not in unlinked_paths:
+                rp.unlink()
+                unlinked_paths.add(rp)
+                removed = True
+        if removed:
             reopened_direct.append(wid)
-        for rel in list(frozen_map.keys()):
-            if frozen_map[rel].get("owner_wo") == wid or _matches_whitelist(rel, wo_by_id[wid]["touches"]):
-                frozen_map.pop(rel, None)
+
+    # 基于收据回退后的真实 DAG 就绪集划定冻结边界：就绪请求单解除冻结，被上游阻塞的下游一律按白名单冻结
+    post_proven_orders = proven_orders_v3(cdir)
+    post_proven_leaves = proven_leaves_v3(cdir)
+    post_proven_hashes = _merged_proven_file_hashes(post_proven_orders)
+    post_all_wos = logical_view.compute_work_orders(plan, proven_set=post_proven_leaves)
+    post_ready_wos = logical_view.ready_work_orders(plan, proven_set=post_proven_leaves)
+    post_ready_ids = {w["wo_id"] for w in post_ready_wos}
+    post_ready_leaves = {
+        str(lf).strip()
+        for w in post_ready_wos
+        for lf in (w.get("leaves") or ())
+        if str(lf).strip()
+    }
+    post_ready_touches = [
+        str(t)
+        for w in post_ready_wos
+        for t in (w.get("touches") or ())
+        if isinstance(t, str) and str(t).strip()
+    ]
+    ready_req_leaves = root_req_leaves & post_ready_leaves
+    ready_req_touches = [
+        str(t)
+        for lf in sorted(ready_req_leaves)
+        for t in ((leaf_by_id.get(lf) or {}).get("touches") or ())
+        if isinstance(t, str) and str(t).strip()
+    ]
+    ready_req_wos = {
+        wid for wid in req_ids
+        if (
+            wid in post_ready_ids
+            or bool(
+                {str(lf).strip() for lf in (wo_by_id[wid].get("leaves") or ()) if str(lf).strip()}
+                & ready_req_leaves
+            )
+        )
+    }
+
+    for rel in list(frozen_map.keys()):
+        owner = str(frozen_map[rel].get("owner_wo") or "").strip()
+        if (
+            rel in post_proven_hashes
+            or owner in post_proven_orders
+            or owner in ready_req_wos
+            or _matches_whitelist(rel, ready_req_touches)
+        ):
+            frozen_map.pop(rel, None)
+
+    for p_wid in direct_proven_ids:
+        freeze_leaves = proven_leaves_map.get(p_wid, set()) - ready_req_leaves
+        if freeze_leaves:
+            rec = proven_orders.get(p_wid) or {}
+            for rel, fhash in (rec.get("file_hashes") or {}).items():
+                norm_rel = _norm_rel(str(rel))
+                if not norm_rel or _matches_whitelist(norm_rel, ready_req_touches):
+                    continue
+                cur_hash = _file_hash_or_absent(repo / norm_rel)
+                frozen_map[norm_rel] = {
+                    "hash": cur_hash if cur_hash == fhash else str(fhash),
+                    "owner_wo": p_wid,
+                }
+                frozen_from_receipts.add(norm_rel)
+
+    lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    base_commit = str(lock.get("base_commit") or "").strip()
+    changed_now = _candidate_changed_files(repo, base_commit, rel_cdir=_rel_change(cdir, repo)) if base_commit else []
+
+    hist_done_wos: set[str] = set()
+    hist_done_leaves: set[str] = set()
+    for entry in _read_attempt_entries(cdir):
+        if entry.get("ok") is not True:
+            continue
+        stage = str(entry.get("stage") or "").strip()
+        if stage.startswith("done:"):
+            h_wid = stage[len("done:"):].strip()
+            if h_wid:
+                hist_done_wos.add(h_wid)
+                for lf in (wo_by_id.get(h_wid) or {}).get("leaves") or ():
+                    if isinstance(lf, str) and lf.strip():
+                        hist_done_leaves.add(lf.strip())
+
+    # 对已失收据但历史上曾落账或本次显式指定的被阻塞下游，按其合法 touches 内当前磁盘哈希补冻
+    for bw in post_all_wos:
+        bw_id = str(bw.get("wo_id") or "").strip()
+        if not bw_id or bw_id in post_ready_ids:
+            continue
+        bw_leaves = {str(lf).strip() for lf in (bw.get("leaves") or ()) if str(lf).strip()}
+        if bw_id in pre_proven_wo_ids or (bw_leaves and bw_leaves.issubset(pre_proven_leaves)):
+            continue
+        explicit_hit = bw_id in req_set or bool(bw_leaves & req_leaves)
+        downstream_hit = bool(bw_leaves & downstream_leaves) or cascade
+        proven_before = (
+            bw_id in hist_done_wos
+            or bool(bw_leaves & hist_done_leaves)
+            or bw_id in prior_frozen_wos
+        )
+        if not (explicit_hit or (downstream_hit and proven_before)):
+            continue
+        bw_touches = [str(t) for t in (bw.get("touches") or ()) if isinstance(t, str) and str(t).strip()]
+        if not bw_touches:
+            continue
+        added_for_bw = False
+        for rel in changed_now:
+            norm_rel = _norm_rel(rel)
+            if (
+                not norm_rel
+                or norm_rel in frozen_from_receipts
+                or norm_rel in post_proven_hashes
+                or _matches_whitelist(norm_rel, post_ready_touches)
+                or not _matches_whitelist(norm_rel, bw_touches)
+            ):
+                continue
+            frozen_map[norm_rel] = {
+                "hash": _file_hash_or_absent(repo / norm_rel),
+                "owner_wo": bw_id,
+            }
+            added_for_bw = True
+        if added_for_bw and bw_id not in refrozen_unproven:
+            refrozen_unproven.append(bw_id)
 
     _save_reopen_preserved_hashes(cdir, frozen_map)
 
@@ -2383,9 +3140,6 @@ def cmd_reopen(
 
     eph_root = ephemeral_root_of(repo, plan["change"])
     ensure_ephemeral_dirs(eph_root)
-    lock = json.loads(lock_file.read_text(encoding="utf-8"))
-    base_commit = str(lock.get("base_commit") or "").strip()
-    changed_now = _candidate_changed_files(repo, base_commit, rel_cdir=_rel_change(cdir, repo)) if base_commit else []
     _guard_and_refresh_stale_mtimes(
         repo, eph_root, tracked_rels=changed_now, focus_rels=set(), bump_watermark=True
     )
@@ -2405,8 +3159,13 @@ def cmd_reopen(
         f"PRESERVED_DOWNSTREAM_RECEIPTS: {', '.join(preserved_downstream) if preserved_downstream else 'none'}",
         f"FROZEN_DOWNSTREAM_FILES: {len(frozen_map)}",
         *(
-            ["NOTE: 下游已证文件哈希已冻结于 .osmp/reopen_preserved_hashes.json，修复上游交单免误报 R17，无需手动挪动或 cp -p 还原文件。"]
-            if cascade and frozen_map
+            [f"REFROZEN_UNPROVEN_ORDERS: {', '.join(refrozen_unproven)}"]
+            if refrozen_unproven
+            else []
+        ),
+        *(
+            ["NOTE: 下游待重证文件哈希已冻结于 .osmp/reopen_preserved_hashes.json，修复上游交单免误报 R17，无需手动挪动或 cp -p 还原文件。"]
+            if frozen_map
             else (
                 ["NOTE: 下游收据已自动保留，修复本单后可直接 osmp done；若改动了接口签名需连带重验下游，请加 --cascade。"]
                 if preserved_downstream
@@ -2455,7 +3214,12 @@ def _lines_have_substantive_code(added_lines: list[str]) -> bool:
     return False
 
 
-def _parse_unified0_diff(tree: Path, base_commit: str, rel_cdir: str = "") -> tuple[dict[str, list[dict]], set[str]]:
+def _parse_unified0_diff(
+    tree: Path,
+    base_commit: str,
+    rel_cdir: str = "",
+    py_tree_cache: dict[str, ast.AST | None] | None = None,
+) -> tuple[dict[str, list[dict]], set[str]]:
     """解析 tree 相对 base_commit 的 unified=0 Diff（含 untracked 新增文件）。"""
     hunks_by_file: dict[str, list[dict]] = {}
     new_files: set[str] = set()
@@ -2553,10 +3317,21 @@ def _parse_unified0_diff(tree: Path, base_commit: str, rel_cdir: str = "") -> tu
                 cur_text = cur_bytes.decode("utf-8", errors="replace")
                 try:
                     ast.parse(base_text)
-                    ast.parse(cur_text)
+                    if py_tree_cache is not None and b"\r" not in cur_bytes and rel_file in py_tree_cache:
+                        cur_tree = py_tree_cache[rel_file]
+                        if cur_tree is None:
+                            continue
+                    else:
+                        cur_tree = ast.parse(cur_text)
+                        if py_tree_cache is not None and b"\r" not in cur_bytes:
+                            py_tree_cache[rel_file] = cur_tree
                 except (SyntaxError, ValueError):
+                    if py_tree_cache is not None and b"\r" not in cur_bytes:
+                        py_tree_cache[rel_file] = None
                     continue
-                cur_norm = _normalized_code_sha256(cur_bytes, rel_file)
+                cur_norm = _sha256_bytes(
+                    ast.unparse(_strip_py_docstrings_and_annotations(copy.deepcopy(cur_tree))).encode("utf-8")
+                )
                 base_lines = base_text.splitlines()
                 cur_lines = cur_text.splitlines()
                 for h in hunks_by_file[rel_file]:
@@ -2576,10 +3351,13 @@ def _parse_unified0_diff(tree: Path, base_commit: str, rel_cdir: str = "") -> tu
                         continue
                     reverted_text = "\n".join(cur_lines[: c_start - 1] + base_slice + cur_lines[c_end:])
                     try:
-                        ast.parse(reverted_text)
+                        reverted_tree = ast.parse(reverted_text)
                     except (SyntaxError, ValueError):
                         continue
-                    if _normalized_code_sha256(reverted_text.encode("utf-8"), rel_file) == cur_norm:
+                    reverted_norm = _sha256_bytes(
+                        ast.unparse(_strip_py_docstrings_and_annotations(reverted_tree)).encode("utf-8")
+                    )
+                    if reverted_norm == cur_norm:
                         h["substantive"] = False
 
     untracked_proc = subprocess.run(
@@ -2612,7 +3390,13 @@ def _parse_unified0_diff(tree: Path, base_commit: str, rel_cdir: str = "") -> tu
                     "substantive": _lines_have_substantive_code(content_lines),
                 })
 
-    _annotate_diff_hunks_mutability(tree, hunks_by_file, base_commit=base_commit, new_files=new_files)
+    _annotate_diff_hunks_mutability(
+        tree,
+        hunks_by_file,
+        base_commit=base_commit,
+        new_files=new_files,
+        py_tree_cache=py_tree_cache,
+    )
     return hunks_by_file, new_files
 
 
@@ -3678,6 +4462,7 @@ def _annotate_diff_hunks_mutability(
     hunks_by_file: dict[str, list[dict]],
     base_commit: str = "",
     new_files: set[str] | None = None,
+    py_tree_cache: dict[str, ast.AST | None] | None = None,
 ) -> dict[str, list[tuple[int, int]]]:
     """为每个文件的 diff hunks 标注 inline_test_only、reformat_only 与 mutatable，并返回内联测试块区间表。"""
     inline_spans_by_file: dict[str, list[tuple[int, int]]] = {}
@@ -3713,10 +4498,15 @@ def _annotate_diff_hunks_mutability(
             inline_spans_by_file[rel_file] = inline_spans
         py_tree = None
         if ext == ".py":
-            try:
-                py_tree = ast.parse(file_text)
-            except (SyntaxError, ValueError):
-                py_tree = None
+            if py_tree_cache is not None and rel_file in py_tree_cache:
+                py_tree = py_tree_cache[rel_file]
+            else:
+                try:
+                    py_tree = ast.parse(file_text)
+                except (SyntaxError, ValueError):
+                    py_tree = None
+                if py_tree_cache is not None:
+                    py_tree_cache[rel_file] = py_tree
         non_exec_lines = None if ext == ".py" else _compute_non_exec_block_lines(file_lines, ext)
         for h in hlist:
             h["reformat_only"] = False
@@ -3750,19 +4540,20 @@ def _annotate_diff_hunks_mutability(
     return inline_spans_by_file
 
 
-def _apply_unified_patch_in_memory(orig_bytes: bytes, patch_text: str) -> tuple[bytes | None, bool]:
-    """在内存中精确应用单文件标准 unified diff 补丁；若上下文失配或含二进制/重命名头则返回 (None, False) 交 git apply 回退。"""
+def _apply_unified_patch_lines(
+    orig_lines: list[str],
+    orig_had_trailing_nl: bool,
+    patch_text: str,
+) -> tuple[list[str] | None, bool, bool, tuple[int, int] | None]:
+    """在已解码行数组上精确应用单文件标准 unified diff 补丁，并返回 (out_lines, final_no_nl, used_zero_ctx, dirty_span)。
+
+    dirty_span 为补丁全部实际变更操作（'-' 删除行或无 '-' 伴随的纯 '+' 插入点前后行）在原文件中覆盖的 1-based 区间 [lo, hi]。
+    """
     if not patch_text:
-        return None, False
+        return None, False, False, None
     patch_lines = patch_text.splitlines()
     if any(ln.startswith(("GIT binary patch", "rename from ", "rename to ", "copy from ")) for ln in patch_lines[:16]):
-        return None, False
-
-    has_crlf = b"\r\n" in orig_bytes
-    line_sep = "\r\n" if has_crlf else "\n"
-    orig_text = orig_bytes.decode("utf-8", errors="surrogateescape")
-    orig_had_trailing_nl = orig_text.endswith("\n")
-    orig_lines = orig_text.splitlines()
+        return None, False, False, None
 
     hunks: list[tuple[int, int, int, int, list[tuple[str, str, bool]]]] = []
     idx = 0
@@ -3812,44 +4603,87 @@ def _apply_unified_patch_in_memory(orig_bytes: bytes, patch_text: str) -> tuple[
                 ops.append(("+", body, False))
                 add_seen += 1
             else:
-                return None, False
+                return None, False, False, None
             idx += 1
         if (rem_seen + ctx_seen) != old_count or (add_seen + ctx_seen) != new_count:
-            return None, False
+            return None, False, False, None
         if ctx_seen == 0:
             used_zero_ctx = True
         hunks.append((old_start, old_count, new_start, new_count, ops))
 
     if not hunks:
-        return None, False
+        return None, False, False, None
 
     out_lines: list[str] = []
     cursor = 0
     final_no_nl = not orig_had_trailing_nl and bool(orig_lines)
+    dirty_lo: int | None = None
+    dirty_hi: int | None = None
+
+    def _mark_dirty(lo_1: int, hi_1: int) -> None:
+        nonlocal dirty_lo, dirty_hi
+        dirty_lo = lo_1 if dirty_lo is None else min(dirty_lo, lo_1)
+        dirty_hi = hi_1 if dirty_hi is None else max(dirty_hi, hi_1)
+
     for old_start, old_count, _new_start, _new_count, ops in hunks:
         pos = 0 if (old_count == 0 and old_start == 0) else (old_start if old_count == 0 else old_start - 1)
         if pos < cursor or pos > len(orig_lines):
-            return None, False
+            return None, False, False, None
         out_lines.extend(orig_lines[cursor:pos])
         src_i = pos
+        run_has_minus = False
+        run_has_plus = False
+        run_start_src = src_i
         for op, txt, no_nl in ops:
-            if op in (" ", "-"):
+            if op == " ":
+                if run_has_plus and not run_has_minus:
+                    _mark_dirty(run_start_src, run_start_src + 1)
+                run_has_minus = False
+                run_has_plus = False
                 if src_i >= len(orig_lines) or orig_lines[src_i] != txt:
-                    return None, False
-                if op == " ":
-                    out_lines.append(txt)
-                    if src_i == len(orig_lines) - 1:
-                        final_no_nl = no_nl
+                    return None, False, False, None
+                out_lines.append(txt)
+                if src_i == len(orig_lines) - 1:
+                    final_no_nl = no_nl
+                src_i += 1
+            elif op == "-":
+                if src_i >= len(orig_lines) or orig_lines[src_i] != txt:
+                    return None, False, False, None
+                _mark_dirty(src_i + 1, src_i + 1)
+                run_has_minus = True
                 src_i += 1
             elif op == "+":
+                if not run_has_minus and not run_has_plus:
+                    run_start_src = src_i
+                run_has_plus = True
                 out_lines.append(txt)
                 if src_i == len(orig_lines):
                     final_no_nl = no_nl
+        if run_has_plus and not run_has_minus:
+            _mark_dirty(run_start_src, run_start_src + 1)
         cursor = src_i
     if cursor < len(orig_lines):
         out_lines.extend(orig_lines[cursor:])
         final_no_nl = not orig_had_trailing_nl
 
+    dirty_span = (dirty_lo, dirty_hi) if (dirty_lo is not None and dirty_hi is not None) else None
+    return out_lines, final_no_nl, used_zero_ctx, dirty_span
+
+
+def _apply_unified_patch_in_memory(orig_bytes: bytes, patch_text: str) -> tuple[bytes | None, bool]:
+    """在内存中精确应用单文件标准 unified diff 补丁；若上下文失配或含二进制/重命名头则返回 (None, False) 交 git apply 回退。"""
+    if not patch_text:
+        return None, False
+    has_crlf = b"\r\n" in orig_bytes
+    line_sep = "\r\n" if has_crlf else "\n"
+    orig_text = orig_bytes.decode("utf-8", errors="surrogateescape")
+    orig_had_trailing_nl = orig_text.endswith("\n")
+    orig_lines = orig_text.splitlines()
+    out_lines, final_no_nl, used_zero_ctx, _ = _apply_unified_patch_lines(
+        orig_lines, orig_had_trailing_nl, patch_text
+    )
+    if out_lines is None:
+        return None, False
     if not out_lines:
         return b"", used_zero_ctx
     joined = line_sep.join(out_lines) + ("" if final_no_nl else line_sep)
@@ -4165,8 +4999,174 @@ def _detect_pair_equivalence_risk(rem_masked: str, add_masked: str) -> tuple[str
     return None
 
 
+_GO_SENTINEL_ERR_RE = re.compile(
+    r"^var\s+(Err[A-Z]\w*)\s*=\s*(errors\.New|fmt\.Errorf)\s*\((.*)\)\s*;?$"
+)
+_GO_STR_LIT_ONLY_RE = re.compile(r'^(?:"(?:\\.|[^"\\])*"|`[^`]*`)$')
+_GO_PRIVATE_STR_CONST_RE = re.compile(
+    r'^const\s+([a-z][A-Za-z0-9_]*)(?:\s+string)?\s*=\s*("(?:\\.|[^"\\])*"|`[^`]*`)\s*;?$'
+)
+_GO_PRIV_CONST_UNSAFE_RE = re.compile(
+    r'[/%\[\]{}:\\^$*+?()|]|\b(?:select|insert|update|delete|from|where|join|drop|alter|create|union)\b',
+    re.IGNORECASE,
+)
+
+
+def _split_go_top_level_args(arg_str: str) -> list[str] | None:
+    """按顶层逗号切分 Go 函数调用参数（正确跳过引号、反引号与嵌套括号）。"""
+    args: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_dq = False
+    in_raw = False
+    escaped = False
+    for ch in arg_str:
+        if in_dq:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+            continue
+        if in_raw:
+            buf.append(ch)
+            if ch == "`":
+                in_raw = False
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+        elif ch == "`":
+            in_raw = True
+            buf.append(ch)
+        elif ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return None
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if not part:
+                return None
+            args.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    if in_dq or in_raw or depth != 0:
+        return None
+    tail = "".join(buf).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _check_go_sentinel_or_private_const_equiv(
+    rem_raw: list[str],
+    add_raw: list[str],
+    ext: str,
+) -> dict | None:
+    """仅对 .go 文件识别严格静态等价的哨兵错误纯文案微调与未导出纯标识符字符串常量微调。"""
+    if ext != ".go":
+        return None
+    rem_code = [ln for ln in (_strip_c_style_comments(x).strip() for x in rem_raw) if ln]
+    add_code = [ln for ln in (_strip_c_style_comments(x).strip() for x in add_raw) if ln]
+    if len(rem_code) != 1 or len(add_code) != 1:
+        return None
+    r_line, a_line = rem_code[0], add_code[0]
+
+    mr_err = _GO_SENTINEL_ERR_RE.match(r_line)
+    ma_err = _GO_SENTINEL_ERR_RE.match(a_line)
+    if mr_err and ma_err and mr_err.group(1) == ma_err.group(1) and mr_err.group(2) == ma_err.group(2):
+        fn_name = mr_err.group(2)
+        r_args = _split_go_top_level_args(mr_err.group(3))
+        a_args = _split_go_top_level_args(ma_err.group(3))
+        if r_args and a_args and len(r_args) == len(a_args):
+            if _GO_STR_LIT_ONLY_RE.match(r_args[0]) and _GO_STR_LIT_ONLY_RE.match(a_args[0]):
+                if fn_name == "errors.New" and len(r_args) == 1 and r_args[0] != a_args[0]:
+                    return {
+                        "signal_priority": 1,
+                        "signal_tier": "medium",
+                        "mutant_category": "error_message",
+                        "equivalence_risk": "medium",
+                        "equivalence_reasons": [
+                            "Go sentinel errors.New message-only mutation preserves variable identity for errors.Is"
+                        ],
+                        "sentinel_or_const_equivalent": True,
+                        "non_scorable_equivalent": True,
+                    }
+                if fn_name == "fmt.Errorf" and r_args[0] != a_args[0]:
+                    rest_same = all(
+                        re.sub(r"\s+", " ", rx).strip() == re.sub(r"\s+", " ", ax).strip()
+                        for rx, ax in zip(r_args[1:], a_args[1:])
+                    )
+                    if rest_same and _extract_format_verbs([r_args[0]]) == _extract_format_verbs([a_args[0]]):
+                        return {
+                            "signal_priority": 1,
+                            "signal_tier": "medium",
+                            "mutant_category": "error_message",
+                            "equivalence_risk": "medium",
+                            "equivalence_reasons": [
+                                "Go sentinel fmt.Errorf message-only mutation preserves variable identity and format verbs"
+                            ],
+                            "sentinel_or_const_equivalent": True,
+                            "non_scorable_equivalent": True,
+                        }
+
+    mr_const = _GO_PRIVATE_STR_CONST_RE.match(r_line)
+    ma_const = _GO_PRIVATE_STR_CONST_RE.match(a_line)
+    if mr_const and ma_const and mr_const.group(1) == ma_const.group(1):
+        r_lit, a_lit = mr_const.group(2), ma_const.group(2)
+        if r_lit != a_lit:
+            r_inner = r_lit[1:-1]
+            a_inner = a_lit[1:-1]
+            if (
+                r_inner
+                and a_inner
+                and not _GO_PRIV_CONST_UNSAFE_RE.search(r_inner)
+                and not _GO_PRIV_CONST_UNSAFE_RE.search(a_inner)
+            ):
+                return {
+                    "signal_priority": 2,
+                    "signal_tier": "low",
+                    "mutant_category": "constant_or_sentinel",
+                    "equivalence_risk": "high",
+                    "equivalence_reasons": [
+                        "Go unexported pure string constant message-only mutation with no path/SQL/regex/JSON/format syntax"
+                    ],
+                    "sentinel_or_const_equivalent": True,
+                    "non_scorable_equivalent": True,
+                }
+    return None
+
+
 def _assess_mutant_signal_and_equivalence(patch_text: str, rel_file: str = "") -> dict:
-    """分析变异补丁的行为信号优先级、变异类别与等价风险（仅做排序与提示，绝不豁免任何变异体）。"""
+    """分析变异补丁的行为信号优先级、变异类别与等价风险（仅 Go 哨兵文案与未导出纯字符串常量判静态非计分等价）。"""
+    ext = Path(rel_file).suffix.lower() if rel_file else ""
+    rem_raw_top: list[str] = []
+    add_raw_top: list[str] = []
+    for ln in patch_text.splitlines():
+        if ln.startswith("---") or ln.startswith("+++"):
+            continue
+        if ln.startswith("-"):
+            rem_raw_top.append(ln[1:])
+        elif ln.startswith("+"):
+            add_raw_top.append(ln[1:])
+    go_equiv = _check_go_sentinel_or_private_const_equiv(rem_raw_top, add_raw_top, ext)
+    if go_equiv is not None:
+        return go_equiv
+    res = _assess_mutant_signal_and_equivalence_core(patch_text, rel_file=rel_file)
+    res.setdefault("sentinel_or_const_equivalent", False)
+    res.setdefault("non_scorable_equivalent", False)
+    return res
+
+
+def _assess_mutant_signal_and_equivalence_core(patch_text: str, rel_file: str = "") -> dict:
+    """分析变异补丁的行为信号优先级、变异类别与等价风险（仅做排序与提示，绝不豁免 Python 等通用常量）。"""
     ext = Path(rel_file).suffix.lower() if rel_file else ""
     is_c_style = (ext in _C_STYLE_EXTS_FOR_SIGNAL) if ext else ("::" in patch_text or "fmt." in patch_text or "log." in patch_text or "console." in patch_text or "=>" in patch_text or "&&" in patch_text or "||" in patch_text or "#[arg(" in patch_text)
     rem_raw: list[str] = []
@@ -4517,6 +5517,96 @@ def _prune_redundant_branch_mutants(
     return kept, len(validated_mutants) - len(kept)
 
 
+def _resolve_stratified_mutant_cap() -> tuple[int, bool]:
+    """返回 (分层封顶阈值, 是否由环境变量显式设置)。默认 400。"""
+    raw = os.environ.get("OSMP_STRATIFIED_MUTANT_CAP", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val, True
+        except ValueError:
+            pass
+    return DEFAULT_STRATIFIED_MUTANT_CAP, False
+
+
+def _apply_stratified_mutant_cap(
+    validated_mutants: list[dict],
+    req_branches: list[dict],
+    mutatable_hunks: list[dict],
+    critical_ports: list[str],
+    plan: dict,
+    cand_syms_by_file: dict[str, list[dict]],
+    cap: int,
+) -> tuple[list[dict], int]:
+    """超大变更分层封顶：关键路径 100% 全跑，每条生产分支/Hunk 至少保留最高信号代表，其余配额优先覆盖未出现代码行。"""
+    if cap <= 0 or len(validated_mutants) <= cap:
+        return validated_mutants, 0
+
+    branches_by_file: dict[str, list[dict]] = {}
+    for br in req_branches:
+        branches_by_file.setdefault(br["file"], []).append(br)
+    hunks_by_file: dict[str, list[tuple[int, dict]]] = {}
+    for h_idx, h in enumerate(mutatable_hunks):
+        hunks_by_file.setdefault(h["file"], []).append((h_idx, h))
+
+    annotated: list[tuple[bool, int, int, int, dict, list[str], list[int], tuple[str, int]]] = []
+    for orig_idx, m in enumerate(validated_mutants):
+        mfile = m["file"]
+        mline = int(m.get("line") or 1)
+        t_lines = m.get("touched_lines") or [mline]
+        cov_br = [
+            br["id"]
+            for br in branches_by_file.get(mfile, ())
+            if any(int(br["start_line"]) <= ln <= int(br["end_line"]) for ln in t_lines)
+        ]
+        cov_hk = [
+            h_idx
+            for h_idx, h in hunks_by_file.get(mfile, ())
+            if any(int(h["cand_start"]) <= ln <= int(h["cand_end"]) for ln in t_lines)
+        ]
+        is_crit = bool(_match_critical_port_for_mutant(m, critical_ports, plan, cand_syms_by_file))
+        sig_info = _assess_mutant_signal_and_equivalence(m.get("patch_text", ""), rel_file=mfile)
+        prio = int(sig_info["signal_priority"])
+        eq_rank = _EQUIV_RISK_RANK.get(sig_info["equivalence_risk"], 0)
+        annotated.append((is_crit, prio, eq_rank, orig_idx, m, cov_br, cov_hk, (mfile, mline)))
+
+    annotated.sort(key=lambda item: (0 if item[0] else 1, item[1], item[2], item[7][0], item[7][1], str(item[4]["id"])))
+
+    kept_indices: set[int] = set()
+    cov_br_set: set[str] = set()
+    cov_hk_set: set[int] = set()
+    pos_counts: dict[tuple[str, int], int] = {}
+
+    # 第一层（零生产分支/Hunk/关键端口漏检）：全部关键端口 + 每个分支/Hunk 至少留最高信号代表 1 个
+    for is_crit, _prio, _eq_rank, orig_idx, _m, cov_br, cov_hk, pos in annotated:
+        must_keep = (
+            is_crit
+            or any(bid not in cov_br_set for bid in cov_br)
+            or any(hid not in cov_hk_set for hid in cov_hk)
+        )
+        if must_keep:
+            kept_indices.add(orig_idx)
+            cov_br_set.update(cov_br)
+            cov_hk_set.update(cov_hk)
+            pos_counts[pos] = pos_counts.get(pos, 0) + 1
+
+    # 第二层：按信号优先级填充剩余配额（仍优先补每位置第 2 个代表，不超过 cap）
+    if len(kept_indices) < cap:
+        extras = [item for item in annotated if item[3] not in kept_indices]
+        extras.sort(key=lambda item: (pos_counts.get(item[7], 0), item[1], item[2], item[7][0], item[7][1], str(item[4]["id"])))
+        for _is_crit, _prio, _eq_rank, orig_idx, _m, cov_br, cov_hk, pos in extras:
+            if len(kept_indices) >= cap:
+                break
+            kept_indices.add(orig_idx)
+            cov_br_set.update(cov_br)
+            cov_hk_set.update(cov_hk)
+            pos_counts[pos] = pos_counts.get(pos, 0) + 1
+
+    kept = [m for i, m in enumerate(validated_mutants) if i in kept_indices]
+    return kept, len(validated_mutants) - len(kept)
+
+
 def _norm_diff_stmt(line: str, is_py: bool) -> str:
     cleaned = _strip_hash_comments(line) if is_py else _strip_c_style_comments(line)
     collapsed = re.sub(r"\s+", " ", cleaned).strip()
@@ -4532,11 +5622,14 @@ def _extract_production_diff_branches(
     repo: Path,
     substantive_hunks: list[dict],
     inline_test_spans_by_file: dict[str, list[tuple[int, int]]] | None = None,
+    py_tree_cache: dict[str, ast.AST | None] | None = None,
 ) -> list[dict]:
     branches: list[dict] = []
     seen_keys: set[tuple[str, int, int, str]] = set()
     bare_keywords = frozenset({"else:", "else", "try:", "try", "finally:", "finally"})
     spans_cache: dict[str, list[tuple[int, int]]] = dict(inline_test_spans_by_file or {})
+    tree_cache: dict[str, ast.AST | None] = py_tree_cache if py_tree_cache is not None else {}
+    file_text_cache: dict[str, tuple[str, list[str]]] = {}
 
     for shunk in substantive_hunks:
         if not shunk.get("mutatable", True):
@@ -4544,11 +5637,16 @@ def _extract_production_diff_branches(
         rel_file = _norm_rel(shunk["file"])
         if not _is_code_file(rel_file) or _is_test_file(rel_file):
             continue
-        fpath = repo / rel_file
-        if not fpath.is_file():
-            continue
-        file_text = fpath.read_text(encoding="utf-8", errors="replace")
-        file_lines = file_text.splitlines()
+        cached_txt = file_text_cache.get(rel_file)
+        if cached_txt is None:
+            fpath = repo / rel_file
+            if not fpath.is_file():
+                continue
+            file_text = fpath.read_text(encoding="utf-8", errors="replace")
+            file_lines = file_text.splitlines()
+            file_text_cache[rel_file] = (file_text, file_lines)
+        else:
+            file_text, file_lines = cached_txt
         if not file_lines:
             continue
         if rel_file not in spans_cache:
@@ -4585,10 +5683,14 @@ def _extract_production_diff_branches(
 
         raw_arms: list[tuple[int, int, str]] = []
         if is_py:
-            try:
-                tree = ast.parse(file_text)
-            except (SyntaxError, ValueError):
-                tree = None
+            if rel_file in tree_cache:
+                tree = tree_cache[rel_file]
+            else:
+                try:
+                    tree = ast.parse(file_text)
+                except (SyntaxError, ValueError):
+                    tree = None
+                tree_cache[rel_file] = tree
             if tree is not None:
                 def _walk_stmts(stmts: list[ast.stmt]) -> list[tuple[int, int, str]]:
                     found: list[tuple[int, int, str]] = []
@@ -4978,12 +6080,141 @@ def _hash_and_check_mutated_bytes(raw_bytes: bytes, rel_file: str) -> tuple[str,
     return norm, syn_ok, syn_err
 
 
+_PREVALIDATE_ORIG_AST_CACHE: dict[
+    tuple[str, str, str],
+    tuple[bool, str, bool, list[str], list[tuple[int, int, type, ast.stmt]], dict[int, str]],
+] = {}
+_PREVALIDATE_ORIG_AST_CACHE_LIMIT = 32
+
+
 def _prevalidate_mutant_chunk_worker(
     task: tuple[str, bytes, str, list[tuple[int, str, bool]]],
 ) -> list[tuple[int, bool, bool, bool, bool, str]]:
-    """顶层可序列化预检 worker：在内存中应用补丁并执行归一化哈希与语法预检。"""
+    """顶层可序列化预检 worker：在内存中应用补丁并执行归一化哈希与语法预检（进程内按文件复用原始 AST 与顶层定义）。"""
     rel_file, orig_bytes, before_norm, items = task
     out: list[tuple[int, bool, bool, bool, bool, str]] = []
+
+    fast_enabled = False
+    line_sep = "\n"
+    orig_had_trailing_nl = False
+    orig_lines: list[str] = []
+    top_defs: list[tuple[int, int, type, ast.stmt]] = []
+    orig_norm_cache: dict[int, str] = {}
+
+    if Path(rel_file).suffix.lower() == ".py" and len(orig_bytes) >= 16384:
+        cache_key = (rel_file, before_norm, _sha256_bytes(orig_bytes))
+        cached_meta = _PREVALIDATE_ORIG_AST_CACHE.get(cache_key)
+        if cached_meta is not None:
+            fast_enabled, line_sep, orig_had_trailing_nl, orig_lines, top_defs, orig_norm_cache = cached_meta
+        else:
+            try:
+                orig_text = orig_bytes.decode("utf-8")
+                has_alt_nl = any(ch in orig_text for ch in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"))
+                has_bare_cr = (b"\r" in orig_bytes and b"\r\n" not in orig_bytes)
+                if not has_alt_nl and not has_bare_cr:
+                    orig_lines = orig_text.splitlines()
+                    orig_had_trailing_nl = orig_text.endswith("\n")
+                    line_sep = "\r\n" if b"\r\n" in orig_bytes else "\n"
+                    orig_tree = ast.parse(orig_text, filename=rel_file)
+                    body = orig_tree.body
+                    spans: list[tuple[int, int]] = []
+                    for st in body:
+                        decs = getattr(st, "decorator_list", None) or ()
+                        s_lo = min([st.lineno, *(d.lineno for d in decs)])
+                        s_hi = getattr(st, "end_lineno", st.lineno)
+                        spans.append((s_lo, s_hi))
+                    n_orig_lines = len(orig_lines)
+                    for idx, st in enumerate(body):
+                        if idx < 1 or not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            continue
+                        lo, hi = spans[idx]
+                        prev_hi = spans[idx - 1][1]
+                        next_lo = spans[idx + 1][0] if idx + 1 < len(spans) else n_orig_lines + 1
+                        if lo < 2 or lo > n_orig_lines or hi < lo or hi > n_orig_lines:
+                            continue
+                        if getattr(st, "col_offset", 0) != 0 or prev_hi >= lo or hi >= next_lo:
+                            continue
+                        if orig_lines[lo - 1][:1].isspace():
+                            continue
+                        if orig_lines[lo - 2].rstrip("\r").endswith("\\"):
+                            continue
+                        if not all(ln.strip() == "" or ln.lstrip().startswith("#") for ln in orig_lines[hi : next_lo - 1]):
+                            continue
+                        top_defs.append((lo, hi, type(st), st))
+                    fast_enabled = bool(top_defs)
+            except (UnicodeDecodeError, SyntaxError, ValueError):
+                fast_enabled = False
+                top_defs = []
+            if len(_PREVALIDATE_ORIG_AST_CACHE) >= _PREVALIDATE_ORIG_AST_CACHE_LIMIT:
+                _PREVALIDATE_ORIG_AST_CACHE.pop(next(iter(_PREVALIDATE_ORIG_AST_CACHE)))
+            _PREVALIDATE_ORIG_AST_CACHE[cache_key] = (
+                fast_enabled,
+                line_sep,
+                orig_had_trailing_nl,
+                orig_lines,
+                top_defs,
+                orig_norm_cache,
+            )
+
+    if fast_enabled:
+        n_orig = len(orig_lines)
+        for item_idx, patch_text, is_zero_ctx in items:
+            mut_lines, final_no_nl, mem_zero_ctx, dirty_span = _apply_unified_patch_lines(
+                orig_lines, orig_had_trailing_nl, patch_text
+            )
+            if mut_lines is None:
+                out.append((item_idx, False, False, False, True, ""))
+                continue
+            use_unidiff_zero = bool(is_zero_ctx and mem_zero_ctx)
+            if dirty_span is not None:
+                dirty_lo, dirty_hi = dirty_span
+                hit_idx = -1
+                for td_idx, (lo, hi, _st_type, _orig_st) in enumerate(top_defs):
+                    if lo <= dirty_lo and dirty_hi <= hi:
+                        hit_idx = td_idx
+                        break
+                if hit_idx >= 0:
+                    lo, hi, st_type, orig_st = top_defs[hit_idx]
+                    delta_lines = len(mut_lines) - n_orig
+                    slice_end = hi + delta_lines
+                    if lo - 1 >= 0 and slice_end > lo - 1 and slice_end <= len(mut_lines):
+                        mut_slice = mut_lines[lo - 1 : slice_end]
+                        if (
+                            mut_slice
+                            and not mut_slice[0][:1].isspace()
+                            and not mut_slice[-1].rstrip("\r").endswith("\\")
+                        ):
+                            try:
+                                sub_text = "\n".join(mut_slice)
+                                sub_text.encode("utf-8")
+                                sub_tree = ast.parse(sub_text, filename=rel_file)
+                                if len(sub_tree.body) == 1 and type(sub_tree.body[0]) is st_type:
+                                    ast.increment_lineno(sub_tree, lo - 1)
+                                    compile(sub_tree, rel_file, "exec")
+                                    orig_stmt_norm = orig_norm_cache.get(hit_idx)
+                                    if orig_stmt_norm is None:
+                                        orig_stmt_norm = ast.unparse(
+                                            _strip_py_docstrings_and_annotations(copy.deepcopy(orig_st))
+                                        )
+                                        orig_norm_cache[hit_idx] = orig_stmt_norm
+                                    mut_stmt_norm = ast.unparse(
+                                        _strip_py_docstrings_and_annotations(sub_tree.body[0])
+                                    )
+                                    out.append(
+                                        (item_idx, True, use_unidiff_zero, mut_stmt_norm != orig_stmt_norm, True, "")
+                                    )
+                                    continue
+                            except (SyntaxError, ValueError):
+                                pass
+            if not mut_lines:
+                mem_after_bytes = b""
+            else:
+                joined = line_sep.join(mut_lines) + ("" if final_no_nl else line_sep)
+                mem_after_bytes = joined.encode("utf-8", errors="surrogateescape")
+            after_norm, syn_ok, syn_err = _hash_and_check_mutated_bytes(mem_after_bytes, rel_file)
+            out.append((item_idx, True, use_unidiff_zero, after_norm != before_norm, syn_ok, syn_err))
+        return out
+
     for item_idx, patch_text, is_zero_ctx in items:
         mem_after_bytes, mem_zero_ctx = _apply_unified_patch_in_memory(orig_bytes, patch_text)
         if mem_after_bytes is None:
@@ -5093,9 +6324,13 @@ def _write_counterexamples(
     hard_blocks: list[dict],
     counterexamples: list[dict],
     calibration: dict,
+    *,
+    screen_only: bool = False,
 ) -> Path:
     osmp_dir = cdir / ".osmp"
     osmp_dir.mkdir(parents=True, exist_ok=True)
+    cal_out = dict(calibration or {})
+    cal_out["screen_only"] = bool(screen_only)
     doc = {
         "schema_version": 3,
         "change": change_name,
@@ -5104,15 +6339,13 @@ def _write_counterexamples(
         "cand_tree_sha256": cand_sha,
         "cand_file_hashes": dict(sorted(cand_file_hashes.items())),
         "generated_at": _utc_now(),
+        "screen_only": bool(screen_only),
         "hard_blocks": hard_blocks,
         "counterexamples": counterexamples,
-        "calibration": calibration,
+        "calibration": cal_out,
     }
     out_path = osmp_dir / "counterexamples.json"
-    out_path.write_text(
-        json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    _atomic_write_json(out_path, doc)
     _try_render_html(cdir)
     return out_path
 
@@ -5628,6 +6861,159 @@ def _build_go_module_import_graph(mod_dir: Path, mod_path: str) -> dict:
         "direct_test_importers": direct_test_importers,
         "direct_prod_importers": direct_prod_importers,
     }
+
+
+def _find_go_module_for_file(repo: Path, rel_path: str) -> tuple[Path, str, str] | None:
+    """向上查找文件所属 go.mod 模块，返回 (mod_dir_resolved, mod_path, rel_pkg)。"""
+    norm = _norm_rel(rel_path)
+    if not norm:
+        return None
+    repo_res = Path(repo).resolve()
+    fp = (repo_res / norm).resolve()
+    try:
+        fp.relative_to(repo_res)
+    except ValueError:
+        return None
+    pkg_dir = fp.parent if fp.suffix else fp
+    mod_dir = pkg_dir
+    while True:
+        if (mod_dir / "go.mod").is_file():
+            break
+        if mod_dir == repo_res or mod_dir.parent == mod_dir:
+            return None
+        mod_dir = mod_dir.parent
+    mod_path = _parse_go_module_path(mod_dir / "go.mod")
+    if not mod_path:
+        return None
+    rel_pkg = "." if pkg_dir == mod_dir else pkg_dir.relative_to(mod_dir).as_posix()
+    return mod_dir, mod_path, rel_pkg
+
+
+def _compute_go_reverse_dep_closure(
+    mod_dir: Path,
+    mod_path: str,
+    target_rel_pkg: str,
+    _go_mod_cache: dict[Path, dict] | None = None,
+) -> set[str]:
+    """计算 Go 包在模块内的反向依赖闭包（B import A, C import B => A 的反向闭包为 {A, B, C}）。"""
+    mod_res = Path(mod_dir).resolve()
+    graph = _go_mod_cache.get(mod_res) if _go_mod_cache is not None else None
+    if graph is None:
+        graph = _build_go_module_import_graph(mod_res, mod_path)
+        if _go_mod_cache is not None:
+            _go_mod_cache[mod_res] = graph
+    prod_imps = graph["direct_prod_importers"]
+    test_imps = graph["direct_test_importers"]
+
+    closure: set[str] = {target_rel_pkg}
+    target_imp = mod_path if target_rel_pkg == "." else f"{mod_path}/{target_rel_pkg}"
+    dq: deque[str] = deque([target_imp])
+    visited_imps: set[str] = {target_imp}
+    while dq:
+        cur_imp = dq.popleft()
+        # 消费测试包 import 当前包时，亦属于反向依赖闭包，但不继续向外传递其 test 依赖
+        for t_pkg in test_imps.get(cur_imp, ()):
+            closure.add(t_pkg)
+        for p_pkg in prod_imps.get(cur_imp, ()):
+            closure.add(p_pkg)
+            nxt_imp = mod_path if p_pkg == "." else f"{mod_path}/{p_pkg}"
+            if nxt_imp not in visited_imps:
+                visited_imps.add(nxt_imp)
+                dq.append(nxt_imp)
+    return closure
+
+
+_GO_REVERSE_CLOSURE_FALLBACK_REASONS = frozenset({
+    "go_list_unavailable",
+    "go_list_failed",
+    "go_list_timeout",
+    "go_list_parse_error",
+    "go_list_empty",
+    "go_list_incomplete",
+    "go_list_no_repo_files",
+    "go_list_cwd_missing",
+})
+
+
+def _is_go_script_disjoint_by_reverse_closure(
+    entry: dict,
+    mut_file: str,
+    dep_info: dict | None,
+    repo: Path,
+    _go_mod_cache: dict[Path, dict] | None = None,
+) -> bool:
+    """仅在确证为单模块固定 Go 包测试且其 touches/目标包与变异包反向依赖闭包完全不相交时返回 True。"""
+    norm_mut = _norm_rel(mut_file)
+    if not norm_mut or Path(norm_mut).suffix.lower() != ".go":
+        return False
+    touches = [_norm_rel(str(t)) for t in (entry.get("touches") or []) if _norm_rel(str(t))]
+    if not touches:
+        return False
+    if _matches_whitelist(norm_mut, touches):
+        return False
+    # 含非 Go 文件、通配符或 go.mod/go.sum 一律保守执行
+    for t in touches:
+        if any(ch in t for ch in ("*", "?", "[")):
+            return False
+        if Path(t).suffix.lower() != ".go":
+            return False
+
+    # 必须是已识别为纯 go_test（无跨语言/混合脚本依赖），且目标包均不含 ./... 通配
+    if not isinstance(dep_info, dict) or dep_info.get("kind") != "go_test":
+        return False
+    # 仅在 go list 未能产出完整闭包时回退静态导入图；已检出 os/exec、plugin、cgo 外部 include 等隐式依赖须保守执行
+    if str(dep_info.get("reason") or "") not in _GO_REVERSE_CLOSURE_FALLBACK_REASONS:
+        return False
+    pkg_patterns = list(dep_info.get("pkg_patterns") or [])
+    if not pkg_patterns:
+        return False
+    if any("..." in str(p) or "*" in str(p) or "?" in str(p) for p in pkg_patterns):
+        return False
+
+    mut_mod = _find_go_module_for_file(repo, norm_mut)
+    if mut_mod is None:
+        return False
+    mut_mod_dir, mut_mod_path, mut_rel_pkg = mut_mod
+
+    repo_res = Path(repo).resolve()
+    cwd_rel = str(dep_info.get("cwd_rel") or ".")
+    run_cwd = (repo_res if cwd_rel in ("", ".") else (repo_res / cwd_rel)).resolve()
+    try:
+        run_cwd.relative_to(repo_res)
+    except ValueError:
+        return False
+
+    script_pkgs: set[str] = set()
+    for t in touches:
+        t_mod = _find_go_module_for_file(repo, t)
+        if t_mod is None or t_mod[0] != mut_mod_dir:
+            return False
+        script_pkgs.add(t_mod[2])
+
+    for pat in pkg_patterns:
+        p_str = str(pat).strip()
+        if not p_str:
+            return False
+        if p_str.startswith("./") or p_str == ".":
+            pkg_dir = (run_cwd / p_str).resolve()
+        elif p_str == mut_mod_path:
+            pkg_dir = mut_mod_dir
+        elif p_str.startswith(mut_mod_path + "/"):
+            pkg_dir = (mut_mod_dir / p_str[len(mut_mod_path) + 1 :]).resolve()
+        else:
+            return False
+        try:
+            rel_p = "." if pkg_dir == mut_mod_dir else pkg_dir.relative_to(mut_mod_dir).as_posix()
+        except ValueError:
+            return False
+        script_pkgs.add(rel_p)
+
+    if not script_pkgs:
+        return False
+    rev_closure = _compute_go_reverse_dep_closure(
+        mut_mod_dir, mut_mod_path, mut_rel_pkg, _go_mod_cache=_go_mod_cache
+    )
+    return script_pkgs.isdisjoint(rev_closure)
 
 
 def _discover_go_fallback_pkg_test(
@@ -7492,30 +8878,889 @@ def _to_verify_script_dep_meta(dep_info: dict) -> dict:
     }
 
 
+_PY_GRAPH_SKIP_DIRS = frozenset({
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+})
+_PY_DATA_EXTS = frozenset({".md", ".tsv", ".sh", ".json", ".yaml", ".yml", ".toml", ".txt"})
+_PY_EXT_TOOLS = frozenset({"git", "node", "npm", "npx", "go", "cargo", "rustc", "archify"})
+_PY_SUBPROC_FUNCS = frozenset({"run", "Popen", "call", "check_output", "check_call"})
+_PY_INTERP_FLAGS = frozenset({"-B", "-u", "-s", "-S", "-E", "-I", "-O", "-OO"})
+_PY_UNITTEST_FLAGS = frozenset({"-v", "--verbose", "-q", "--quiet", "-f", "--failfast", "-b", "--buffer", "-c", "--catch"})
+_PY_UNBOUNDED_SUBPROC_MARKERS = ("validate.sh", "checkcov")
+
+
+def _extract_py_static_str(
+    node: ast.AST,
+    str_map: dict[str, str | None],
+    *,
+    is_root_alias: bool = False,
+) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in str_map:
+            return str_map[node.id]
+        if is_root_alias and node.id in ("repo", "root", "repo_root"):
+            return "."
+        if node.id == "scripts_dir":
+            return "scripts"
+        return None
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id == "sys" and node.attr == "executable":
+            return "<PY>"
+        return None
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Name) and fn.id == "str" and len(node.args) == 1 and not node.keywords:
+            return _extract_py_static_str(node.args[0], str_map, is_root_alias=is_root_alias)
+        if (
+            (isinstance(fn, ast.Name) and fn.id == "Path")
+            or (isinstance(fn, ast.Attribute) and fn.attr == "Path")
+        ) and node.args and not node.keywords:
+            parts: list[str] = []
+            for arg in node.args:
+                pv = _extract_py_static_str(arg, str_map, is_root_alias=is_root_alias)
+                if pv is None:
+                    return None
+                parts.append(pv)
+            joined = str(Path(*parts))
+            return joined
+        if isinstance(fn, ast.Attribute) and fn.attr == "resolve" and not node.args and not node.keywords:
+            return _extract_py_static_str(fn.value, str_map, is_root_alias=is_root_alias)
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = _extract_py_static_str(node.left, str_map, is_root_alias=True)
+        right = _extract_py_static_str(node.right, str_map, is_root_alias=False)
+        if left is None or right is None:
+            return None
+        if left in ("", "."):
+            return _norm_rel(right)
+        return str(Path(left) / right)
+    return None
+
+
+def _extract_py_static_seq(
+    node: ast.AST,
+    str_map: dict[str, str | None],
+    seq_map: dict[str, list[str] | None],
+) -> list[str] | None:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        out: list[str] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                sub = _extract_py_static_seq(elt.value, str_map, seq_map)
+                if sub is None:
+                    return None
+                out.extend(sub)
+            else:
+                sv = _extract_py_static_str(elt, str_map, is_root_alias=True)
+                if sv is None:
+                    return None
+                out.append(sv)
+        return out
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Name) and fn.id in ("list", "tuple") and len(node.args) == 1 and not node.keywords:
+            return _extract_py_static_seq(node.args[0], str_map, seq_map)
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _extract_py_static_seq(node.left, str_map, seq_map)
+        right = _extract_py_static_seq(node.right, str_map, seq_map)
+        if left is None or right is None:
+            return None
+        return [*left, *right]
+    if isinstance(node, ast.Name) and node.id in seq_map:
+        val = seq_map[node.id]
+        return list(val) if val is not None else None
+    return None
+
+
+def _resolve_py_mod_name(mod_name: str, mod_to_files: dict[str, set[str]]) -> set[str]:
+    clean = str(mod_name or "").strip().strip(".")
+    if not clean:
+        return set()
+    hits: set[str] = set()
+    parts = clean.split(".")
+    for i in range(1, len(parts) + 1):
+        prefix = ".".join(parts[:i])
+        if prefix in mod_to_files:
+            hits.update(mod_to_files[prefix])
+    return hits
+
+
+def _resolve_py_data_ref(raw: str, data_files: set[str]) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s or "\n" in s or len(s) > 240:
+        return ""
+    norm = _norm_rel(s)
+    if norm in data_files:
+        return norm
+    return ""
+
+
+def _resolve_py_file_ref(raw: str, py_files: set[str]) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s or "\n" in s:
+        return ""
+    norm = _norm_rel(s)
+    if norm in py_files:
+        return norm
+    if norm.startswith("/") and "scripts/osmp.py" in norm:
+        cand = "scripts/osmp.py"
+        if cand in py_files:
+            return cand
+    return ""
+
+
+def _is_subproc_call_node(node: ast.Call) -> str:
+    fn = node.func
+    if isinstance(fn, ast.Attribute):
+        if isinstance(fn.value, ast.Name):
+            if fn.value.id == "subprocess" and fn.attr in _PY_SUBPROC_FUNCS:
+                return "subprocess"
+            if fn.value.id == "os" and fn.attr in ("system", "popen"):
+                return "os_exec"
+    return ""
+
+
+def _is_dynamic_import_call(node: ast.Call) -> bool:
+    fn = node.func
+    if isinstance(fn, ast.Name) and fn.id in ("__import__", "import_module", "SourceFileLoader"):
+        return True
+    if isinstance(fn, ast.Attribute) and fn.attr in ("import_module", "exec_module", "SourceFileLoader"):
+        return True
+    return False
+
+
+def _collect_ast_str_constants(node: ast.AST) -> list[str]:
+    vals: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            vals.append(sub.value)
+    return vals
+
+
+def _build_repo_python_import_graph(
+    repo: Path,
+    py_tree_cache: dict[str, ast.AST | None] | None = None,
+) -> dict:
+    """扫描仓库 Python 文件构建静态正向导入图、静态数据文件引用与动态导入安全阀标记。"""
+    repo_root = Path(repo).resolve()
+    py_files: set[str] = set()
+    data_files: set[str] = set()
+    mod_to_files: dict[str, set[str]] = {}
+
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        rel_dir = Path(dirpath).resolve().relative_to(repo_root)
+        rel_parts = rel_dir.parts
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if d not in _PY_GRAPH_SKIP_DIRS and not (rel_parts == ("openspec",) and d == "changes")
+        ]
+        for fname in sorted(filenames):
+            rel = _norm_rel(str(rel_dir / fname)) if rel_parts else _norm_rel(fname)
+            if not rel:
+                continue
+            ext = Path(fname).suffix.lower()
+            if ext == ".py":
+                py_files.add(rel)
+                parts = Path(rel).parts
+                if parts[-1] == "__init__.py":
+                    base_parts = parts[:-1]
+                else:
+                    base_parts = (*parts[:-1], Path(parts[-1]).stem)
+                for i in range(len(base_parts)):
+                    mod_key = ".".join(base_parts[i:])
+                    if mod_key:
+                        mod_to_files.setdefault(mod_key, set()).add(rel)
+            elif ext in _PY_DATA_EXTS:
+                data_files.add(rel)
+
+    imports_map: dict[str, set[str]] = {}
+    data_deps_map: dict[str, set[str]] = {}
+    unbounded_set: set[str] = set()
+
+    for rel_py in sorted(py_files):
+        fpath = repo_root / rel_py
+        deps: set[str] = set()
+        d_deps: set[str] = set()
+        is_unbounded = False
+        try:
+            raw = fpath.read_bytes()
+        except OSError:
+            unbounded_set.add(rel_py)
+            imports_map[rel_py] = deps
+            data_deps_map[rel_py] = d_deps
+            continue
+        if b"\x00" in raw[:8192]:
+            imports_map[rel_py] = deps
+            data_deps_map[rel_py] = d_deps
+            continue
+        if py_tree_cache is not None and b"\r" not in raw and rel_py in py_tree_cache:
+            tree = py_tree_cache[rel_py]
+            if tree is None:
+                unbounded_set.add(rel_py)
+                imports_map[rel_py] = deps
+                data_deps_map[rel_py] = d_deps
+                continue
+        else:
+            try:
+                tree = ast.parse(raw.decode("utf-8", errors="replace"), filename=rel_py)
+            except SyntaxError:
+                if py_tree_cache is not None and b"\r" not in raw:
+                    py_tree_cache[rel_py] = None
+                unbounded_set.add(rel_py)
+                imports_map[rel_py] = deps
+                data_deps_map[rel_py] = d_deps
+                continue
+            if py_tree_cache is not None and b"\r" not in raw:
+                py_tree_cache[rel_py] = tree
+
+        cur_dir_parts = Path(rel_py).parts[:-1]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    deps.update(_resolve_py_mod_name(alias.name, mod_to_files))
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    up = node.level - 1
+                    if up > len(cur_dir_parts):
+                        is_unbounded = True
+                        continue
+                    prefix_parts = cur_dir_parts[: len(cur_dir_parts) - up] if up > 0 else cur_dir_parts
+                    if node.module:
+                        base_mod = ".".join((*prefix_parts, *node.module.split(".")))
+                    else:
+                        base_mod = ".".join(prefix_parts)
+                else:
+                    base_mod = node.module or ""
+                if base_mod:
+                    deps.update(_resolve_py_mod_name(base_mod, mod_to_files))
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    cand_sub = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                    deps.update(_resolve_py_mod_name(cand_sub, mod_to_files))
+            elif isinstance(node, ast.Call):
+                if _is_dynamic_import_call(node):
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        mod_tok = node.args[0].value.strip()
+                        if mod_tok and "*" not in mod_tok:
+                            deps.update(_resolve_py_mod_name(mod_tok, mod_to_files))
+                        else:
+                            is_unbounded = True
+                    else:
+                        is_unbounded = True
+                sp_kind = _is_subproc_call_node(node)
+                if sp_kind:
+                    arg_strs = _collect_ast_str_constants(node)
+                    for s_val in arg_strs:
+                        if any(mk in s_val for mk in _PY_UNBOUNDED_SUBPROC_MARKERS):
+                            is_unbounded = True
+                        p_ref = _resolve_py_file_ref(s_val, py_files)
+                        if p_ref:
+                            deps.add(p_ref)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                d_ref = _resolve_py_data_ref(node.value, data_files)
+                if d_ref:
+                    d_deps.add(d_ref)
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                p_expr = _extract_py_static_str(node, {}, is_root_alias=True)
+                if p_expr:
+                    d_ref = _resolve_py_data_ref(p_expr, data_files)
+                    if d_ref:
+                        d_deps.add(d_ref)
+
+        deps.discard(rel_py)
+        imports_map[rel_py] = deps
+        data_deps_map[rel_py] = d_deps
+        if is_unbounded:
+            unbounded_set.add(rel_py)
+
+    return {
+        "py_files": py_files,
+        "mod_to_files": mod_to_files,
+        "data_files": data_files,
+        "imports": imports_map,
+        "data_deps": data_deps_map,
+        "unbounded": unbounded_set,
+    }
+
+
+def _resolve_py_closure_bfs(
+    seed_files: set[str],
+    direct_data: set[str],
+    graph: dict,
+) -> tuple[set[str] | None, str]:
+    unbounded = graph["unbounded"]
+    imports_map = graph["imports"]
+    data_deps_map = graph["data_deps"]
+    visited: set[str] = set()
+    closure: set[str] = set(direct_data)
+    q = deque(sorted(seed_files))
+    while q:
+        cur = q.popleft()
+        if cur in visited:
+            continue
+        if cur in unbounded:
+            return None, "python_dynamic_import"
+        visited.add(cur)
+        closure.add(cur)
+        closure.update(data_deps_map.get(cur) or ())
+        for nxt in sorted(imports_map.get(cur) or ()):
+            if nxt not in visited:
+                q.append(nxt)
+    if not closure:
+        return None, "python_empty_closure"
+    return closure, ""
+
+
+def _parse_py_unittest_targets_from_tokens(tokens: list[str], graph: dict) -> set[str] | None:
+    if not tokens:
+        return None
+    py_files = graph["py_files"]
+    mod_to_files = graph["mod_to_files"]
+    matched: set[str] = set()
+    idx = 0
+    while idx < len(tokens):
+        tok = str(tokens[idx] or "").strip()
+        idx += 1
+        if not tok:
+            continue
+        if tok in _PY_UNITTEST_FLAGS:
+            continue
+        if tok == "-k":
+            if idx >= len(tokens):
+                return None
+            idx += 1
+            continue
+        if tok.startswith("-") or tok == "discover":
+            return None
+        norm = _norm_rel(tok.replace("\\", "/"))
+        if norm in py_files:
+            matched.add(norm)
+            continue
+        if norm.endswith(".py"):
+            return None
+        # 模块名或测试类/方法点分路径，如 tests.test_foo.TestBar.test_baz
+        parts = [p for p in tok.split(".") if p]
+        hit: set[str] = set()
+        for end_i in range(len(parts), 0, -1):
+            cand = ".".join(parts[:end_i])
+            if cand in mod_to_files:
+                hit.update(mod_to_files[cand])
+                break
+        if not hit:
+            return None
+        matched.update(hit)
+    return matched if matched else None
+
+
+def _is_py_interp_token(tok: str) -> bool:
+    if tok == "<PY>":
+        return True
+    name = Path(tok).name.lower()
+    return name in ("python", "python3") or bool(re.fullmatch(r"python3\.\d+", name))
+
+
+def _classify_py_subproc_tokens(
+    tokens: list[str],
+    graph: dict,
+) -> tuple[bool, set[str]]:
+    if not tokens:
+        return False, set()
+    joined_lower = " ".join(tokens).lower()
+    if any(mk in joined_lower for mk in _PY_UNBOUNDED_SUBPROC_MARKERS):
+        return False, set()
+    head = tokens[0]
+    if _is_py_interp_token(head):
+        pos = 1
+        while pos < len(tokens) and tokens[pos] in _PY_INTERP_FLAGS:
+            pos += 1
+        if pos + 1 < len(tokens) and tokens[pos] == "-m" and tokens[pos + 1] == "unittest":
+            targets = _parse_py_unittest_targets_from_tokens(tokens[pos + 2 :], graph)
+            if targets:
+                return True, targets
+            return False, set()
+        if pos < len(tokens):
+            script_ref = _resolve_py_file_ref(tokens[pos], graph["py_files"])
+            if script_ref == "scripts/osmp.py":
+                return True, {script_ref}
+        return False, set()
+    tool_name = Path(head).name.lower()
+    if tool_name in _PY_EXT_TOOLS:
+        # 外部工具调用不可包含仓内脚本文件，避免遗漏间接依赖
+        for tok in tokens[1:]:
+            if _resolve_py_file_ref(tok, graph["py_files"]):
+                return False, set()
+        return True, set()
+    return False, set()
+
+
+def _collect_py_assign_maps(
+    stmts: list[ast.stmt],
+    base_str: dict[str, str | None],
+    base_seq: dict[str, list[str] | None],
+) -> tuple[dict[str, str | None], dict[str, list[str] | None]]:
+    str_map = dict(base_str)
+    seq_map = dict(base_seq)
+    for node in stmts:
+        targets: list[ast.expr] = []
+        val_node: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            val_node = node.value
+        if val_node is None:
+            continue
+        for tgt in targets:
+            if not isinstance(tgt, ast.Name):
+                continue
+            name = tgt.id
+            sv = _extract_py_static_str(val_node, str_map, is_root_alias=True)
+            if sv is not None:
+                if name in str_map and str_map[name] != sv:
+                    str_map[name] = None
+                else:
+                    str_map[name] = sv
+            sq = _extract_py_static_seq(val_node, str_map, seq_map)
+            if sq is not None:
+                if name in seq_map and seq_map[name] is not None:
+                    merged = list(seq_map[name] or [])
+                    for item in sq:
+                        if item not in merged:
+                            merged.append(item)
+                    seq_map[name] = merged
+                else:
+                    seq_map[name] = list(sq)
+    return str_map, seq_map
+
+
+def _is_pure_time_py_snippet(snippet: str) -> bool:
+    clean = str(snippet or "").strip()
+    return bool(re.fullmatch(r"import\s+time;\s*print\(int\(time\.(?:monotonic|time)\(\)\s*\*\s*1000\)\)", clean))
+
+
+def _parse_simple_python_unittest_shell_script(
+    text: str,
+    graph: dict,
+) -> tuple[set[str] | None, str]:
+    lines = text.splitlines()
+    if not lines:
+        return None, "empty_script"
+    shebang = lines[0].strip().lower()
+    if not (shebang.startswith("#!") and ("sh" in shebang or "bash" in shebang)):
+        return None, "not_shell_script"
+
+    # 剥离续行、注释与空行
+    logical: list[str] = []
+    buf = ""
+    for raw in lines[1:]:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        buf += stripped
+        logical.append(buf.strip())
+        buf = ""
+    if buf.strip():
+        logical.append(buf.strip())
+
+    var_paths: dict[str, str] = {}
+    unittest_seeds: set[str] = set()
+    py_files = graph["py_files"]
+
+    def _expand_shell_var(tok: str) -> str:
+        t = tok.strip().strip('"').strip("'")
+        if t.startswith("${") and t.endswith("}"):
+            vname = t[2:-1]
+            if vname in var_paths:
+                return var_paths[vname]
+        elif t.startswith("$") and t[1:] in var_paths:
+            return var_paths[t[1:]]
+        return t
+
+    def _check_unittest_cmd(cmd_str: str) -> bool:
+        try:
+            toks = shlex.split(cmd_str)
+        except ValueError:
+            return False
+        if not toks or not _is_py_interp_token(toks[0]):
+            return False
+        pos = 1
+        while pos < len(toks) and toks[pos] in _PY_INTERP_FLAGS:
+            pos += 1
+        if pos + 1 >= len(toks) or toks[pos] != "-m" or toks[pos + 1] != "unittest":
+            return False
+        expanded = [_expand_shell_var(t) for t in toks[pos + 2 :]]
+        targets = _parse_py_unittest_targets_from_tokens(expanded, graph)
+        if not targets:
+            return False
+        unittest_seeds.update(targets)
+        return True
+
+    for ln in logical:
+        if any(mk in ln.lower() for mk in _PY_UNBOUNDED_SUBPROC_MARKERS):
+            return None, "shell_non_unittest"
+        if re.fullmatch(r"set\s+-[euox pipefail]+", ln):
+            continue
+        if ln in ("do", "done", "then", "else", "fi", "esac", "shift", ";;", "*)", "--repo)", "--repo=*)", "rc=$?"):
+            continue
+        if re.match(r"^(?:while|for|if|elif|case)\b", ln):
+            if "$(" in ln or "`" in ln:
+                return None, "shell_non_unittest"
+            if re.search(r"\b(?:python|python3|pytest|go|cargo|node|bash|sh)\b", ln):
+                return None, "shell_non_unittest"
+            if ";" in ln and not re.fullmatch(r"[^;]+;\s*(?:then|do)", ln):
+                return None, "shell_non_unittest"
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\$\(\([A-Za-z0-9_+\-*/% ()]+\)\)", ln):
+            continue
+        if re.match(r"^(?:printf|echo|exit)(?:\s|$)", ln):
+            if "$(" in ln or "`" in ln:
+                return None, "shell_non_unittest"
+            continue
+        m_var = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)="?\$\{?repo\}?/([^"$`]+)"?', ln)
+        if m_var:
+            cand_rel = _norm_rel(m_var.group(2))
+            if cand_rel in py_files:
+                var_paths[m_var.group(1)] = cand_rel
+            continue
+        if re.fullmatch(r'(?:repo|REPO)="?(?:\.|\$1|\$\{1#--repo=\})"?', ln):
+            continue
+        m_time = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\$\(\s*python3?\s+-c\s+(['\"])(.*?)\1\s*\)", ln)
+        if m_time and _is_pure_time_py_snippet(m_time.group(2)):
+            continue
+        # 形如 out="$( (cd "$repo" && python3 -B -m unittest -v tests/foo.py) 2>&1 )"
+        m_cap = re.fullmatch(
+            r'[A-Za-z_][A-Za-z0-9_]*="\$\(\s*(?:\(\s*)?(?:cd\s+"?\$?\{?repo\}?"?\s*&&\s*)?(python3?\s+[^()]+?)\s*(?:\)\s*)?(?:2>&1)?\s*\)"',
+            ln,
+        )
+        if m_cap:
+            if not _check_unittest_cmd(m_cap.group(1)):
+                return None, "shell_non_unittest"
+            continue
+        m_dir = re.fullmatch(
+            r'(?:\(\s*)?(?:cd\s+"?\$?\{?repo\}?"?\s*&&\s*)?(python3?\s+[^();|&]+?)\s*(?:\)\s*)?(?:2>&1)?',
+            ln,
+        )
+        if m_dir:
+            if not _check_unittest_cmd(m_dir.group(1)):
+                return None, "shell_non_unittest"
+            continue
+        return None, "shell_non_unittest"
+
+    if not unittest_seeds:
+        return None, "shell_non_unittest"
+    return unittest_seeds, ""
+
+
+def _resolve_python_verify_closure(
+    repo: Path,
+    vs: Path,
+    repo_py_graph: dict | None = None,
+    script_tree_cache: dict[str, ast.AST | None] | None = None,
+) -> tuple[dict | None, str]:
+    """解析 Python 或简单 Shell-Unittest 验证脚本的静态可证明依赖闭包。"""
+    try:
+        raw = vs.read_bytes()
+    except OSError:
+        return None, "script_unreadable"
+    if b"\x00" in raw[:8192]:
+        return None, "binary_script"
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    shebang = lines[0].strip().lower() if lines else ""
+    is_python = vs.suffix.lower() == ".py" or (shebang.startswith("#!") and "python" in shebang)
+    is_shell = vs.suffix.lower() == ".sh" or (shebang.startswith("#!") and ("sh" in shebang or "bash" in shebang))
+    if not is_python and not is_shell:
+        return None, "not_python_or_shell"
+
+    graph = repo_py_graph if repo_py_graph is not None else _build_repo_python_import_graph(repo)
+
+    if is_shell and not is_python:
+        seeds, s_reason = _parse_simple_python_unittest_shell_script(text, graph)
+        if seeds is None:
+            return None, s_reason or "shell_non_unittest"
+        closure, c_reason = _resolve_py_closure_bfs(seeds, set(), graph)
+        if closure is None:
+            return None, c_reason or "python_dynamic_import"
+        sorted_files = sorted(closure)
+        closure_sha = hashlib.sha256("\n".join(sorted_files).encode("utf-8")).hexdigest()
+        return {
+            "provable": True,
+            "kind": "python_ast",
+            "reason": "shell_python_unittest_closure",
+            "closure_files": closure,
+            "closure_file_count": len(sorted_files),
+            "closure_sha256": closure_sha,
+            "pkg_patterns": [],
+            "cwd_rel": ".",
+            "modfile_rel": "",
+            "build_flags": [],
+            "build_env": {},
+        }, ""
+
+    vs_cache_key = f"{vs.resolve()}:{_sha256_bytes(raw)}"
+    if script_tree_cache is not None and vs_cache_key in script_tree_cache:
+        tree = script_tree_cache[vs_cache_key]
+        if tree is None:
+            return None, "python_parse_failed"
+    else:
+        try:
+            tree = ast.parse(text, filename=str(vs))
+        except SyntaxError:
+            if script_tree_cache is not None:
+                script_tree_cache[vs_cache_key] = None
+            return None, "python_parse_failed"
+        if script_tree_cache is not None:
+            script_tree_cache[vs_cache_key] = tree
+
+    mod_to_files = graph["mod_to_files"]
+    data_files = graph["data_files"]
+    seed_files: set[str] = set()
+    direct_data: set[str] = set()
+
+    # 1) 收集顶层静态常量
+    top_str, top_seq = _collect_py_assign_maps(tree.body, {}, {})
+
+    # 2) 识别纯 unittest 包装辅助函数（如 def _run_unittest(repo, targets)）
+    unittest_wrappers: dict[str, int] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        arg_names = [a.arg for a in node.args.args]
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call) or _is_subproc_call_node(sub) != "subprocess":
+                continue
+            if not sub.args or not isinstance(sub.args[0], (ast.List, ast.Tuple)):
+                continue
+            elts = sub.args[0].elts
+            if len(elts) < 4:
+                continue
+            head_tok = _extract_py_static_str(elts[0], top_str)
+            if not head_tok or not _is_py_interp_token(head_tok):
+                continue
+            pos = 1
+            while pos < len(elts):
+                fv = _extract_py_static_str(elts[pos], top_str)
+                if fv in _PY_INTERP_FLAGS:
+                    pos += 1
+                else:
+                    break
+            if pos + 1 >= len(elts):
+                continue
+            if (
+                _extract_py_static_str(elts[pos], top_str) == "-m"
+                and _extract_py_static_str(elts[pos + 1], top_str) == "unittest"
+            ):
+                for rem_e in elts[pos + 2 :]:
+                    if isinstance(rem_e, ast.Starred) and isinstance(rem_e.value, ast.Name):
+                        if rem_e.value.id in arg_names:
+                            unittest_wrappers[node.name] = arg_names.index(rem_e.value.id)
+                            break
+
+    def _scan_scope(
+        stmts: list[ast.stmt],
+        s_map: dict[str, str | None],
+        q_map: dict[str, list[str] | None],
+        wrapper_param_name: str = "",
+    ) -> tuple[bool, str]:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                l_str, l_seq = _collect_py_assign_maps(stmt.body, s_map, q_map)
+                w_idx = unittest_wrappers.get(stmt.name)
+                w_param = stmt.args.args[w_idx].arg if (w_idx is not None and w_idx < len(stmt.args.args)) else ""
+                ok_s, rsn_s = _scan_scope(stmt.body, l_str, l_seq, wrapper_param_name=w_param)
+                if not ok_s:
+                    return False, rsn_s
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                ok_s, rsn_s = _scan_scope(stmt.body, s_map, q_map, wrapper_param_name=wrapper_param_name)
+                if not ok_s:
+                    return False, rsn_s
+                continue
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        seed_files.update(_resolve_py_mod_name(alias.name, mod_to_files))
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        return False, "python_dynamic_import"
+                    base_mod = node.module or ""
+                    if base_mod:
+                        seed_files.update(_resolve_py_mod_name(base_mod, mod_to_files))
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        cand_sub = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                        seed_files.update(_resolve_py_mod_name(cand_sub, mod_to_files))
+                elif isinstance(node, ast.Call):
+                    if _is_dynamic_import_call(node):
+                        if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                            mod_tok = node.args[0].value.strip()
+                            if mod_tok and "*" not in mod_tok:
+                                seed_files.update(_resolve_py_mod_name(mod_tok, mod_to_files))
+                            else:
+                                return False, "python_dynamic_import"
+                        else:
+                            return False, "python_dynamic_import"
+                    if isinstance(node.func, ast.Name) and node.func.id in unittest_wrappers:
+                        p_idx = unittest_wrappers[node.func.id]
+                        if p_idx >= len(node.args):
+                            return False, "python_dynamic_subprocess"
+                        w_seq = _extract_py_static_seq(node.args[p_idx], s_map, q_map)
+                        if w_seq is None:
+                            return False, "python_dynamic_subprocess"
+                        w_targets = _parse_py_unittest_targets_from_tokens(w_seq, graph)
+                        if not w_targets:
+                            return False, "python_dynamic_subprocess"
+                        seed_files.update(w_targets)
+                    sp_kind = _is_subproc_call_node(node)
+                    if sp_kind == "os_exec":
+                        return False, "python_dynamic_subprocess"
+                    if sp_kind == "subprocess":
+                        if any(kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value for kw in node.keywords):
+                            return False, "python_dynamic_subprocess"
+                        if not node.args:
+                            return False, "python_dynamic_subprocess"
+                        cmd_node = node.args[0]
+                        if (
+                            wrapper_param_name
+                            and isinstance(cmd_node, (ast.List, ast.Tuple))
+                            and any(
+                                isinstance(e, ast.Starred)
+                                and isinstance(e.value, ast.Name)
+                                and e.value.id == wrapper_param_name
+                                for e in cmd_node.elts
+                            )
+                        ):
+                            # 已由包装器全部调用点静态核验
+                            continue
+                        # 特判外部非仓内工具（如 git / archify）允许含动态参数，但须排除仓内脚本路径与全仓扫描器
+                        if isinstance(cmd_node, (ast.List, ast.Tuple)) and cmd_node.elts:
+                            h_tok0 = _extract_py_static_str(cmd_node.elts[0], s_map, is_root_alias=True)
+                            if h_tok0 and Path(h_tok0).name.lower() in _PY_EXT_TOOLS:
+                                arg_strs = _collect_ast_str_constants(cmd_node)
+                                safe_ext = not any(
+                                    any(mk in sv.lower() for mk in _PY_UNBOUNDED_SUBPROC_MARKERS)
+                                    or bool(_resolve_py_file_ref(sv, graph["py_files"]))
+                                    or bool(_resolve_py_data_ref(sv, data_files) and sv.lower().endswith((".sh", ".py")))
+                                    for sv in arg_strs
+                                )
+                                if safe_ext and Path(h_tok0).name.lower() in ("git", "archify"):
+                                    continue
+                        # 特判 [sys.executable, str(scripts_dir / "osmp.py"), *args]
+                        if isinstance(cmd_node, (ast.List, ast.Tuple)) and len(cmd_node.elts) >= 2:
+                            h_tok = _extract_py_static_str(cmd_node.elts[0], s_map, is_root_alias=True)
+                            s_tok = _extract_py_static_str(cmd_node.elts[1], s_map, is_root_alias=True)
+                            if (
+                                h_tok
+                                and _is_py_interp_token(h_tok)
+                                and s_tok
+                                and _resolve_py_file_ref(s_tok, graph["py_files"]) == "scripts/osmp.py"
+                            ):
+                                seed_files.add("scripts/osmp.py")
+                                continue
+                        cmd_toks = _extract_py_static_seq(cmd_node, s_map, q_map)
+                        if cmd_toks is None:
+                            return False, "python_dynamic_subprocess"
+                        sp_ok, sp_seeds = _classify_py_subproc_tokens(cmd_toks, graph)
+                        if not sp_ok:
+                            return False, "python_dynamic_subprocess"
+                        seed_files.update(sp_seeds)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    d_ref = _resolve_py_data_ref(node.value, data_files)
+                    if d_ref:
+                        direct_data.add(d_ref)
+                elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                    p_expr = _extract_py_static_str(node, s_map, is_root_alias=True)
+                    if p_expr:
+                        d_ref = _resolve_py_data_ref(p_expr, data_files)
+                        if d_ref:
+                            direct_data.add(d_ref)
+        return True, ""
+
+    ok_scan, scan_rsn = _scan_scope(tree.body, top_str, top_seq)
+    if not ok_scan:
+        return None, scan_rsn
+
+    closure, c_reason = _resolve_py_closure_bfs(seed_files, direct_data, graph)
+    if closure is None:
+        return None, c_reason or "python_dynamic_import"
+    sorted_files = sorted(closure)
+    closure_sha = hashlib.sha256("\n".join(sorted_files).encode("utf-8")).hexdigest()
+    return {
+        "provable": True,
+        "kind": "python_ast",
+        "reason": "python_ast_import_closure",
+        "closure_files": closure,
+        "closure_file_count": len(sorted_files),
+        "closure_sha256": closure_sha,
+        "pkg_patterns": [],
+        "cwd_rel": ".",
+        "modfile_rel": "",
+        "build_flags": [],
+        "build_env": {},
+    }, ""
+
+
 def _analyze_verify_script_deps(
     repo: Path,
     eph_root: Path,
     verify_scripts: list[Path],
+    py_tree_cache: dict[str, ast.AST | None] | None = None,
 ) -> tuple[dict[str, dict], dict[str, dict]]:
-    """分析各验证脚本是否可证明依赖闭包（目前支持简单固定 go test 包脚本）。"""
+    """分析各验证脚本是否可证明依赖闭包（支持简单固定 go test 包脚本与 Python AST / Shell-Unittest 脚本）。"""
     dep_plan: dict[str, dict] = {}
     dep_meta: dict[str, dict] = {}
+    repo_py_graph: dict | None = None
+    script_tree_cache: dict[str, ast.AST | None] = {}
+    py_specific_reasons = frozenset({
+        "python_dynamic_import",
+        "python_dynamic_subprocess",
+        "python_parse_failed",
+        "python_empty_closure",
+    })
     for vs in sorted(verify_scripts, key=lambda p: p.name):
         spec, parse_reason = _parse_simple_go_test_shell_script(vs)
         if spec is None:
-            info = {
-                "provable": False,
-                "kind": "unknown",
-                "reason": parse_reason or "unknown_script",
-                "closure_files": set(),
-                "closure_file_count": 0,
-                "closure_sha256": "",
-                "pkg_patterns": [],
-                "cwd_rel": ".",
-                "modfile_rel": "",
-                "build_flags": [],
-                "build_env": {},
-            }
+            if repo_py_graph is None:
+                repo_py_graph = _build_repo_python_import_graph(repo, py_tree_cache=py_tree_cache)
+            py_resolved, py_reason = _resolve_python_verify_closure(
+                repo, vs, repo_py_graph=repo_py_graph, script_tree_cache=script_tree_cache
+            )
+            if py_resolved is not None:
+                info = py_resolved
+            else:
+                chosen_reason = (
+                    py_reason
+                    if py_reason in py_specific_reasons
+                    else (parse_reason or py_reason or "unknown_script")
+                )
+                info = {
+                    "provable": False,
+                    "kind": "unknown",
+                    "reason": chosen_reason,
+                    "closure_files": set(),
+                    "closure_file_count": 0,
+                    "closure_sha256": "",
+                    "pkg_patterns": [],
+                    "cwd_rel": ".",
+                    "modfile_rel": "",
+                    "build_flags": [],
+                    "build_env": {},
+                }
         else:
             resolved, close_reason = _resolve_go_test_closure(repo, eph_root, spec)
             if resolved is not None:
@@ -7543,6 +9788,9 @@ def _classify_verify_script_for_mutant(
     entry: dict,
     mut_file: str,
     dep_info: dict | None,
+    *,
+    repo: Path | None = None,
+    go_mod_cache: dict[Path, dict] | None = None,
 ) -> tuple[str, str]:
     """基于可证明闭包判定单个验证脚本对变异体的调度归类：matched / unmatched / skipped。"""
     target = str(mut_file or "").strip()
@@ -7552,12 +9800,31 @@ def _classify_verify_script_for_mutant(
     if isinstance(dep_info, dict) and dep_info.get("provable"):
         if not norm_target:
             return ("matched" if is_touch_match else "unmatched"), "empty_mut_file"
+        if dep_info.get("kind") == "python_ast":
+            if is_touch_match or norm_target in (dep_info.get("closure_files") or ()):
+                return ("matched" if is_touch_match else "unmatched"), "in_python_ast_closure"
+            return "skipped", "not_in_python_ast_closure"
         modfile_rel = _norm_rel(str(dep_info.get("modfile_rel") or ""))
         if Path(norm_target).name in _GO_MOD_META_NAMES or (modfile_rel and norm_target == modfile_rel):
             return ("matched" if is_touch_match else "unmatched"), "go_mod_meta"
         if norm_target in (dep_info.get("closure_files") or ()):
             return ("matched" if is_touch_match else "unmatched"), "in_go_list_closure"
         return "skipped", "not_in_go_list_closure"
+    if (
+        not is_touch_match
+        and norm_target
+        and Path(norm_target).suffix.lower() == ".go"
+    ):
+        eff_repo = repo
+        eff_cache = go_mod_cache
+        if eff_repo is None and isinstance(dep_info, dict) and dep_info.get("_repo_root"):
+            eff_repo = Path(str(dep_info["_repo_root"]))
+        if eff_cache is None and isinstance(dep_info, dict) and isinstance(dep_info.get("_go_mod_cache"), dict):
+            eff_cache = dep_info["_go_mod_cache"]
+        if eff_repo is not None and _is_go_script_disjoint_by_reverse_closure(
+            entry, norm_target, dep_info, eff_repo, _go_mod_cache=eff_cache
+        ):
+            return "skipped", "disjoint_go_reverse_closure"
     reason = str(dep_info.get("reason") or "missing_dep_info") if isinstance(dep_info, dict) else "missing_dep_info"
     return ("matched" if is_touch_match else "unmatched"), reason
 
@@ -7568,6 +9835,8 @@ def _order_verify_scripts_for_mutant(
     impacted_files: set[str] | None = None,
     script_deps_map: dict[str, dict] | None = None,
     stats_out: dict | None = None,
+    repo: Path | None = None,
+    go_mod_cache: dict[Path, dict] | None = None,
 ) -> tuple[list[Path], list[Path]]:
     matched: list[dict] = []
     unmatched: list[dict] = []
@@ -7582,7 +9851,9 @@ def _order_verify_scripts_for_mutant(
         for entry in verify_entries:
             vs_name = entry["script"].name
             dep_info = script_deps_map.get(vs_name)
-            disp, reason = _classify_verify_script_for_mutant(entry, target, dep_info)
+            disp, reason = _classify_verify_script_for_mutant(
+                entry, target, dep_info, repo=repo, go_mod_cache=go_mod_cache
+            )
             is_touch_match = bool(target and _matches_whitelist(target, entry.get("touches") or []))
             if not is_touch_match:
                 unmatched_total_possible += 1
@@ -7647,6 +9918,8 @@ def _summarize_verify_schedule(
     sorted_mutants: list[dict],
     verify_dep_plan: dict[str, dict],
     eval_stats: dict | None = None,
+    repo: Path | None = None,
+    go_mod_cache: dict[Path, dict] | None = None,
 ) -> dict:
     """汇总脚本级可证明依赖分布、全量计划缩减计数与本次评估实测调度计数。"""
     reasons: dict[str, int] = {}
@@ -7676,8 +9949,18 @@ def _summarize_verify_schedule(
     planned_keep_reasons: dict[str, int] = {}
     for mut in sorted_mutants:
         st: dict = {}
+        order_kwargs: dict = {
+            "script_deps_map": verify_dep_plan,
+            "stats_out": st,
+        }
+        if repo is not None:
+            order_kwargs["repo"] = repo
+        if go_mod_cache is not None:
+            order_kwargs["go_mod_cache"] = go_mod_cache
         _order_verify_scripts_for_mutant(
-            verify_entries, mut["file"], script_deps_map=verify_dep_plan, stats_out=st
+            verify_entries,
+            mut["file"],
+            **order_kwargs,
         )
         planned_possible += int(st.get("unmatched_total_possible", 0))
         planned_scheduled += int(st.get("unmatched_scheduled", 0))
@@ -7737,10 +10020,110 @@ def _extract_mem_used_ratio(resources: dict) -> float | None:
     return None
 
 
+def _read_host_cpu_ticks() -> tuple[int, int, int, int] | None:
+    """读取宿主机累计 CPU ticks (user, system, idle, nice)，无子进程，失败返回 None。"""
+    global _DARWIN_LIBC
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            with _CPU_TICKS_LOCK:
+                if _DARWIN_LIBC is None:
+                    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                    libc.mach_host_self.argtypes = []
+                    libc.mach_host_self.restype = ctypes.c_uint32
+                    libc.mach_task_self.argtypes = []
+                    libc.mach_task_self.restype = ctypes.c_uint32
+                    libc.mach_port_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+                    libc.mach_port_deallocate.restype = ctypes.c_int
+                    libc.host_statistics.argtypes = [
+                        ctypes.c_uint32,
+                        ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_uint32),
+                        ctypes.POINTER(ctypes.c_uint32),
+                    ]
+                    libc.host_statistics.restype = ctypes.c_int
+                    _DARWIN_LIBC = libc
+                libc = _DARWIN_LIBC
+            host = libc.mach_host_self()
+            try:
+                info = (ctypes.c_uint32 * 4)()
+                count = ctypes.c_uint32(4)
+                # HOST_CPU_LOAD_INFO = 3, fields = [user, system, idle, nice]
+                if libc.host_statistics(host, 3, info, ctypes.byref(count)) != 0 or count.value < 4:
+                    return None
+                return (int(info[0]), int(info[1]), int(info[2]), int(info[3]))
+            finally:
+                libc.mach_port_deallocate(libc.mach_task_self(), host)
+        except (OSError, AttributeError, ValueError, TypeError):
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/stat", encoding="utf-8", errors="replace") as fh:
+                first_line = fh.readline()
+            if not first_line.startswith("cpu "):
+                return None
+            parts = first_line.split()[1:]
+            if len(parts) < 4:
+                return None
+            vals = [int(p) for p in parts[:8]]
+            user = vals[0]
+            nice = vals[1]
+            system = vals[2] + sum(vals[5:8])
+            idle_all = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            return (user, system, idle_all, nice)
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _extract_cpu_pressure_ratio(res: dict, cpu_count: int) -> tuple[float, bool]:
+    """提取瞬时 CPU 压力比例；优先使用有限非布尔 cpu_util，缺省回退至 load_ratio。"""
+    raw_cpu_util = res.get("cpu_util")
+    if (
+        isinstance(raw_cpu_util, (int, float))
+        and not isinstance(raw_cpu_util, bool)
+        and math.isfinite(float(raw_cpu_util))
+    ):
+        return max(0.0, float(raw_cpu_util)), True
+    safe_cpus = max(1, int(cpu_count or 1))
+    raw_load_ratio = res.get("load_ratio")
+    if raw_load_ratio is not None:
+        return max(0.0, float(raw_load_ratio)), False
+    load_1m = max(0.0, float(res.get("load_1m") or 0.0))
+    return load_1m / float(safe_cpus), False
+
+
 def _sample_host_resources(eph_root: Path | None = None) -> dict:
     """采集宿主机实时 CPU/负载/内存/磁盘相对利用率（纯标准库，无第三方依赖）。"""
-    global _CACHED_MEM_TOTAL_MB
+    global _CACHED_MEM_TOTAL_MB, _LAST_CPU_TICKS, _LAST_CPU_TICKS_TS, _LAST_CPU_UTIL
     cpu_count = max(1, os.cpu_count() or 4)
+    cpu_util: float | None = None
+    with _CPU_TICKS_LOCK:
+        cur_ticks = _read_host_cpu_ticks()
+        now_ts = time.monotonic()
+        if cur_ticks is not None:
+            if _LAST_CPU_TICKS is None or _LAST_CPU_TICKS_TS is None:
+                _LAST_CPU_TICKS = cur_ticks
+                _LAST_CPU_TICKS_TS = now_ts
+                cpu_util = None
+            else:
+                dt = now_ts - _LAST_CPU_TICKS_TS
+                if dt < 0.2:
+                    cpu_util = _LAST_CPU_UTIL
+                else:
+                    if sys.platform == "darwin":
+                        du = [(cur_ticks[i] - _LAST_CPU_TICKS[i]) & 0xFFFFFFFF for i in range(4)]
+                    else:
+                        du = [cur_ticks[i] - _LAST_CPU_TICKS[i] for i in range(4)]
+                    if all(d >= 0 for d in du):
+                        busy = du[0] + du[1] + du[3]
+                        total = busy + du[2]
+                        if total > 0:
+                            _LAST_CPU_UTIL = min(1.0, max(0.0, float(busy) / float(total)))
+                    _LAST_CPU_TICKS = cur_ticks
+                    _LAST_CPU_TICKS_TS = now_ts
+                    cpu_util = _LAST_CPU_UTIL
     load_1m = 0.0
     if hasattr(os, "getloadavg"):
         try:
@@ -7870,6 +10253,7 @@ def _sample_host_resources(eph_root: Path | None = None) -> dict:
 
     return {
         "cpu_count": cpu_count,
+        "cpu_util": round(cpu_util, 4) if cpu_util is not None else None,
         "load_1m": round(load_1m, 2),
         "load_ratio": round(load_ratio, 3),
         "mem_total_mb": round(mem_total_mb, 1) if mem_total_mb is not None else None,
@@ -7910,9 +10294,7 @@ def _compute_resource_worker_bounds(
     if mutant_count <= 1:
         return 1, 1
     cpu_count = max(1, int(resources.get("cpu_count") or os.cpu_count() or 4))
-    load_1m = max(0.0, float(resources.get("load_1m") or 0.0))
-    raw_load_ratio = resources.get("load_ratio")
-    load_ratio = max(0.0, float(raw_load_ratio)) if raw_load_ratio is not None else (load_1m / float(cpu_count))
+    eff_cpu, _has_instant_cpu = _extract_cpu_pressure_ratio(resources, cpu_count)
     vm_pressure = int(resources.get("vm_pressure_level") or 1)
     mem_used_ratio = _extract_mem_used_ratio(resources)
     disk_free_mb = resources.get("disk_free_mb")
@@ -7932,12 +10314,12 @@ def _compute_resource_worker_bounds(
     ceiling = _floor_pow2(max(1, min(mutant_count, cpu_ceiling, mem_ceiling, disk_ceiling)))
     if (
         vm_pressure >= 4
-        or load_ratio >= RESOURCE_UTIL_LIMIT
+        or eff_cpu >= RESOURCE_UTIL_LIMIT
         or (mem_used_ratio is not None and mem_used_ratio >= RESOURCE_UTIL_LIMIT)
     ):
         init_w = 1
     else:
-        headroom_ratio = max(0.0, RESOURCE_UTIL_LIMIT - load_ratio)
+        headroom_ratio = max(0.0, RESOURCE_UTIL_LIMIT - eff_cpu)
         if mem_used_ratio is not None:
             headroom_ratio = min(headroom_ratio, max(0.0, RESOURCE_UTIL_LIMIT - mem_used_ratio))
         init_w = min(ceiling, _floor_pow2(max(1, int(math.floor(float(cpu_count) * headroom_ratio + 1e-9)))))
@@ -7982,10 +10364,18 @@ class _AdaptiveWorkerController:
         resource_sampler=None,
         worktree_mb: float = 0.0,
         now: float | None = None,
+        scale_up_cooldown_sec: float = DEFAULT_SCALE_UP_COOLDOWN_SEC,
+        scale_down_cooldown_sec: float = DEFAULT_SCALE_DOWN_COOLDOWN_SEC,
+        healthy_live_ticks_required: int = DEFAULT_HEALTHY_LIVE_TICKS_REQUIRED,
+        soft_ceiling_backoff_sec: float = DEFAULT_SOFT_CEILING_BACKOFF_SEC,
     ) -> None:
         self.mutant_count = max(1, int(mutant_count))
         self.resource_sampler = resource_sampler or _sample_host_resources
         self.worktree_mb = max(0.0, float(worktree_mb))
+        self.scale_up_cooldown_sec = max(0.0, float(scale_up_cooldown_sec))
+        self.scale_down_cooldown_sec = max(0.0, float(scale_down_cooldown_sec))
+        self.healthy_live_ticks_required = max(1, int(healthy_live_ticks_required))
+        self.soft_ceiling_backoff_sec = max(0.0, float(soft_ceiling_backoff_sec))
         self.last_resources = dict(self.resource_sampler() or {})
         self.pinned_workers = (
             max(1, min(int(pinned_workers), self.mutant_count))
@@ -8005,6 +10395,10 @@ class _AdaptiveWorkerController:
         self.scale_up_events = 0
         self.scale_down_events = 0
         self.thrash_backoff_events = 0
+        self.timeout_events = 0
+        self.ai_recovery_events = 0
+        self._aimd_recovering = False
+        self.healthy_windows = 0
         self.thrash_cap: int | None = None
         self.thrash_cap_ttl = 0
         self.cooldown_windows = 0
@@ -8015,6 +10409,114 @@ class _AdaptiveWorkerController:
         self.prev_window_tput: float | None = None
         self.prev_window_mean_core: float | None = None
         self.last_action = "init"
+        self.last_live_sample_ts = self.window_wall_start
+        self.last_adjust_ts: float | None = None
+        self.last_live_adjust_ts: float | None = None
+        self.sustained_pressure_ticks = 0
+        self.healthy_live_ticks = 0
+        self.live_sample_events = 0
+        self._cpu_ema: float | None = None
+        self.soft_ceiling: int | None = None
+        self.soft_ceiling_until_ts: float = 0.0
+        self._last_probe_above_ts: float | None = None
+        self.last_external_busy_cores: float | None = None
+        self.last_target_cpu_workers: int | None = None
+
+    def _observe_cpu_ratio(self, res: dict, cpu_count: int) -> tuple[float, bool]:
+        """对瞬时 cpu_util 施加短窗口 EMA 平滑，缺省回退至未经平滑的 load_ratio。"""
+        raw_cpu, has_instant = _extract_cpu_pressure_ratio(res, cpu_count)
+        if has_instant:
+            self._cpu_ema = (
+                raw_cpu
+                if self._cpu_ema is None
+                else (CPU_UTIL_EMA_ALPHA * raw_cpu + (1.0 - CPU_UTIL_EMA_ALPHA) * self._cpu_ema)
+            )
+            return self._cpu_ema, True
+        return raw_cpu, False
+
+    def _assess_live_pressure(
+        self,
+        cpu_ema: float,
+        load_ratio: float,
+        cpu_count: int,
+        active_workers: int,
+        mem_used_ratio: float | None,
+        vm_pressure: int,
+    ) -> dict:
+        """扣减本进程并发自载估算外部争抢与真实饱和状态，避免在高吞吐空闲利用率处自伤降并发。"""
+        host_busy_cores = cpu_ema * float(cpu_count)
+        external_busy_cores = max(0.0, host_busy_cores - float(max(0, active_workers)))
+        reserve_cores = max(1.0, float(cpu_count) * SYNTH_CORE_RESERVE_RATIO)
+        target_cpu_workers = max(
+            1, int(math.floor(float(cpu_count) - reserve_cores - external_busy_cores + 1e-9))
+        )
+        cpu_saturated = (
+            cpu_ema >= SYNTH_CPU_SATURATION_RATIO
+            and (load_ratio >= 1.0 or external_busy_cores >= 1.5)
+        )
+        mem_critical = (
+            vm_pressure >= 4
+            or (mem_used_ratio is not None and mem_used_ratio >= RESOURCE_MEM_CRITICAL_USED)
+        )
+        mem_pressured = (
+            vm_pressure >= 3
+            or (mem_used_ratio is not None and mem_used_ratio >= SYNTH_MEM_PRESSURE_RATIO)
+        )
+        mem_headroom_ok = (
+            vm_pressure <= 2
+            and (mem_used_ratio is None or mem_used_ratio <= SYNTH_MEM_SCALE_UP_MAX + 1e-9)
+        )
+        cpu_headroom_ok = (cpu_ema < SYNTH_CPU_SCALE_UP_MAX) and (not cpu_saturated)
+        self.last_external_busy_cores = round(external_busy_cores, 2)
+        self.last_target_cpu_workers = target_cpu_workers
+        return {
+            "host_busy_cores": host_busy_cores,
+            "external_busy_cores": external_busy_cores,
+            "reserve_cores": reserve_cores,
+            "target_cpu_workers": target_cpu_workers,
+            "cpu_saturated": cpu_saturated,
+            "mem_critical": mem_critical,
+            "mem_pressured": mem_pressured,
+            "mem_headroom_ok": mem_headroom_ok,
+            "cpu_headroom_ok": cpu_headroom_ok,
+        }
+
+    def _record_pressure_soft_ceiling(self, old_w: int, new_w: int, cur_now: float) -> None:
+        if (
+            self.soft_ceiling is not None
+            and old_w >= self.soft_ceiling + 1
+            and cur_now < (self.soft_ceiling_until_ts + self.soft_ceiling_backoff_sec)
+        ):
+            self.soft_ceiling_backoff_sec = min(
+                MAX_SOFT_CEILING_BACKOFF_SEC,
+                self.soft_ceiling_backoff_sec * 2.0,
+            )
+        elif self.soft_ceiling is None or new_w < self.soft_ceiling:
+            self.soft_ceiling_backoff_sec = max(
+                DEFAULT_SOFT_CEILING_BACKOFF_SEC,
+                self.soft_ceiling_backoff_sec,
+            )
+        self.soft_ceiling = new_w
+        self.soft_ceiling_until_ts = cur_now + self.soft_ceiling_backoff_sec
+        self._last_probe_above_ts = None
+
+    def _maybe_clear_soft_ceiling(self, cur_now: float) -> None:
+        if (
+            self.soft_ceiling is not None
+            and self.current_workers > self.soft_ceiling
+            and self._last_probe_above_ts is not None
+            and (cur_now - self._last_probe_above_ts) >= self.soft_ceiling_backoff_sec
+        ):
+            self.soft_ceiling = None
+            self.soft_ceiling_backoff_sec = DEFAULT_SOFT_CEILING_BACKOFF_SEC
+            self._last_probe_above_ts = None
+
+    def _apply_soft_ceiling_cap(self, cap: int, cur_now: float) -> int:
+        if self.soft_ceiling is None:
+            return cap
+        if cur_now < self.soft_ceiling_until_ts:
+            return min(cap, self.soft_ceiling)
+        return min(cap, self.soft_ceiling + 1)
 
     def max_pool_workers(self) -> int:
         if self.pinned_workers is not None:
@@ -8022,6 +10524,29 @@ class _AdaptiveWorkerController:
         cpu_count = max(1, int(self.last_resources.get("cpu_count") or os.cpu_count() or 4))
         cpu_cap = _floor_pow2(max(1, int(math.floor(float(cpu_count) * RESOURCE_UTIL_LIMIT + 1e-9))))
         return _floor_pow2(max(1, min(self.mutant_count, cpu_cap)))
+
+    def record_timeout(self, now: float | None = None) -> tuple[int, str | None]:
+        """遇到资源超时时执行乘性减半 (MD)，并开启后续健康窗口加性递增 (AI) 恢复。"""
+        if not self.adaptive:
+            return self.current_workers, None
+        cur_now = time.monotonic() if now is None else float(now)
+        old_w = self.current_workers
+        new_w = max(1, old_w // 2)
+        self.timeout_events += 1
+        self.healthy_windows = 0
+        self._aimd_recovering = True
+        self.cooldown_windows = 1
+        self.current_workers = new_w
+        self.min_workers = min(self.min_workers, new_w)
+        if new_w < old_w:
+            self.scale_down_events += 1
+        self.last_action = "down"
+        self.last_adjust_ts = cur_now
+        self._last_probe_above_ts = None
+        self.window_completed = 0
+        self.window_core_sum = 0.0
+        self.window_wall_start = cur_now
+        return self.current_workers, "timeout_md"
 
     def record_completion(
         self,
@@ -8036,7 +10561,7 @@ class _AdaptiveWorkerController:
             return self.current_workers, None
 
         elapsed_win = cur_now - self.window_wall_start
-        min_batch = max(2, self.current_workers)
+        min_batch = 1 if (self.current_workers == 1 and self.last_action == "init") else max(2, self.current_workers)
         if self.window_completed < min_batch and not (self.window_completed >= 2 and elapsed_win >= 5.0):
             return self.current_workers, None
 
@@ -8047,11 +10572,23 @@ class _AdaptiveWorkerController:
         _, live_ceiling = _compute_resource_worker_bounds(
             effective_horizon, res, worktree_mb=self.worktree_mb
         )
-        raw_load_ratio = res.get("load_ratio")
-        load_1m = max(0.0, float(res.get("load_1m") or 0.0))
-        load_ratio = max(0.0, float(raw_load_ratio)) if raw_load_ratio is not None else (load_1m / float(cpu_count))
+        eff_cpu, has_instant_cpu = self._observe_cpu_ratio(res, cpu_count)
+        pressure_cpu_limit = RESOURCE_LIVE_PRESSURE_CPU_MIN if has_instant_cpu else RESOURCE_UTIL_LIMIT
         vm_pressure = int(res.get("vm_pressure_level") or 1)
         mem_used_ratio = _extract_mem_used_ratio(res)
+        scale_up_settled = (
+            self.last_adjust_ts is None
+            or (cur_now - self.last_adjust_ts) >= self.scale_up_cooldown_sec
+        )
+        scale_down_settled = (
+            self.last_adjust_ts is None
+            or (cur_now - self.last_adjust_ts) >= self.scale_down_cooldown_sec
+        )
+        # 仅当 sample_live 刚调整过时暂缓 throughput_regression，保留本路径刚翻倍后吞吐暴跌的即时回退。
+        live_adjust_cooling_down = (
+            self.last_live_adjust_ts is not None
+            and (cur_now - self.last_live_adjust_ts) < self.scale_down_cooldown_sec
+        )
 
         win_wall = max(0.05, elapsed_win)
         cur_tput = float(self.window_completed) / win_wall
@@ -8060,10 +10597,132 @@ class _AdaptiveWorkerController:
         old_w = self.current_workers
         new_w = old_w
         reason: str | None = None
+        throttled_by_cooldown = False
 
-        if vm_pressure >= 4 or (mem_used_ratio is not None and mem_used_ratio >= RESOURCE_MEM_CRITICAL_USED):
+        if has_instant_cpu:
+            raw_lr = res.get("load_ratio")
+            load_ratio = (
+                max(0.0, float(raw_lr))
+                if raw_lr is not None
+                else max(0.0, float(res.get("load_1m") or 0.0)) / float(cpu_count)
+            )
+            pressure = self._assess_live_pressure(
+                eff_cpu,
+                load_ratio,
+                cpu_count,
+                old_w,
+                mem_used_ratio,
+                vm_pressure,
+            )
+            if pressure["mem_critical"]:
+                self.sustained_pressure_ticks = 0
+                self.healthy_live_ticks = 0
+                new_w = 1
+                self.cooldown_windows = 3
+                self.healthy_windows = 0
+                self._aimd_recovering = True
+                self._last_probe_above_ts = None
+                if new_w < old_w:
+                    reason = "mem_critical"
+            elif (
+                self.last_action == "up"
+                and self.prev_window_tput is not None
+                and self.prev_window_tput > 0.0
+                and self.prev_window_workers is not None
+                and old_w > self.prev_window_workers
+                and cur_tput < self.prev_window_tput * 0.85
+                and (pressure["cpu_saturated"] or pressure["mem_pressured"])
+                and (
+                    pressure["cpu_saturated"]
+                    or (
+                        self.prev_window_mean_core is not None
+                        and self.prev_window_mean_core > 0.0
+                        and cur_mean_core > self.prev_window_mean_core * 1.35
+                    )
+                )
+            ):
+                if live_adjust_cooling_down:
+                    throttled_by_cooldown = True
+                else:
+                    self.sustained_pressure_ticks = 0
+                    self.healthy_live_ticks = 0
+                    new_w = max(1, min(old_w - 1, live_ceiling))
+                    self.thrash_cap = new_w
+                    self.thrash_cap_ttl = 6
+                    self.cooldown_windows = 2
+                    self.healthy_windows = 0
+                    self.thrash_backoff_events += 1
+                    if new_w < old_w:
+                        self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                    reason = "throughput_regression"
+            elif pressure["cpu_saturated"] or pressure["mem_pressured"] or old_w > live_ceiling:
+                self.healthy_live_ticks = 0
+                if old_w > live_ceiling:
+                    new_w = max(1, live_ceiling)
+                    self._aimd_recovering = True
+                    self.cooldown_windows = 2
+                    self.healthy_windows = 0
+                    self.sustained_pressure_ticks = 0
+                    if new_w < old_w:
+                        self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                        reason = "resource_pressure"
+                elif scale_down_settled:
+                    new_w = max(1, min(old_w - 1, live_ceiling))
+                    self._aimd_recovering = True
+                    self.cooldown_windows = 2
+                    self.healthy_windows = 0
+                    self.sustained_pressure_ticks = 0
+                    if new_w < old_w:
+                        self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                        reason = "resource_pressure"
+                else:
+                    throttled_by_cooldown = True
+            else:
+                self._maybe_clear_soft_ceiling(cur_now)
+                self.sustained_pressure_ticks = 0
+                if not pressure["cpu_headroom_ok"] or not pressure["mem_headroom_ok"]:
+                    self.healthy_live_ticks = 0
+                elif remaining > 0:
+                    if self.cooldown_windows > 0:
+                        self.cooldown_windows -= 1
+                    elif scale_up_settled:
+                        if self.thrash_cap_ttl > 0:
+                            self.thrash_cap_ttl -= 1
+                            if self.thrash_cap_ttl == 0:
+                                self.thrash_cap = None
+                        max_ai_cap = max(1, int(math.floor(float(cpu_count) * RESOURCE_UTIL_LIMIT + 1e-9)))
+                        cap = min(
+                            max_ai_cap,
+                            self.mutant_count,
+                            max(live_ceiling, 1),
+                            self.max_pool_workers(),
+                            pressure["target_cpu_workers"],
+                        )
+                        if self.thrash_cap is not None and self.thrash_cap_ttl > 0:
+                            cap = min(cap, self.thrash_cap)
+                        cap = self._apply_soft_ceiling_cap(cap, cur_now)
+                        if old_w < cap:
+                            if old_w == 1 and self.scale_up_events == 0:
+                                new_w = min(cap, max(2, pressure["target_cpu_workers"] // 2))
+                                reason = "headroom_available"
+                            elif self._aimd_recovering:
+                                self.healthy_windows += 1
+                                new_w = min(cap, old_w + 1)
+                                self.ai_recovery_events += 1
+                                reason = "aimd_recovery"
+                                if new_w >= cap:
+                                    self._aimd_recovering = False
+                            else:
+                                new_w = min(cap, old_w + 1)
+                                reason = "headroom_available"
+                        elif old_w >= cap:
+                            self._aimd_recovering = False
+        elif vm_pressure >= 4 or (mem_used_ratio is not None and mem_used_ratio >= RESOURCE_MEM_CRITICAL_USED):
             new_w = 1
             self.cooldown_windows = 3
+            self.healthy_windows = 0
+            self._aimd_recovering = True
+            self._last_probe_above_ts = None
             if new_w < old_w:
                 reason = "mem_critical"
         elif (
@@ -8074,7 +10733,12 @@ class _AdaptiveWorkerController:
             and old_w > self.prev_window_workers
             and cur_tput < self.prev_window_tput * 0.85
             and (
-                load_ratio > RESOURCE_UTIL_LIMIT
+                eff_cpu > pressure_cpu_limit
+                or vm_pressure >= 3
+                or (mem_used_ratio is not None and mem_used_ratio > RESOURCE_UTIL_LIMIT * 0.90)
+            )
+            and (
+                eff_cpu > pressure_cpu_limit
                 or (
                     self.prev_window_mean_core is not None
                     and self.prev_window_mean_core > 0.0
@@ -8082,67 +10746,363 @@ class _AdaptiveWorkerController:
                 )
             )
         ):
-            new_w = max(1, min(_floor_pow2(self.prev_window_workers), live_ceiling))
-            self.thrash_cap = new_w
-            self.thrash_cap_ttl = 6
-            self.cooldown_windows = 2
-            self.thrash_backoff_events += 1
-            reason = "throughput_regression"
+            if live_adjust_cooling_down:
+                throttled_by_cooldown = True
+            else:
+                new_w = max(1, min(_floor_pow2(self.prev_window_workers), live_ceiling))
+                self.thrash_cap = new_w
+                self.thrash_cap_ttl = 6
+                self.cooldown_windows = 2
+                self.healthy_windows = 0
+                self.thrash_backoff_events += 1
+                if new_w < old_w:
+                    self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                reason = "throughput_regression"
         elif (
-            load_ratio > RESOURCE_UTIL_LIMIT
+            eff_cpu > pressure_cpu_limit
             or (mem_used_ratio is not None and mem_used_ratio > RESOURCE_UTIL_LIMIT)
             or old_w > live_ceiling
         ):
-            if load_ratio > RESOURCE_UTIL_LIMIT or (mem_used_ratio is not None and mem_used_ratio > RESOURCE_UTIL_LIMIT):
-                new_w = max(1, min(_floor_pow2(max(1, old_w // 2)), live_ceiling))
+            if eff_cpu > pressure_cpu_limit or (mem_used_ratio is not None and mem_used_ratio > RESOURCE_UTIL_LIMIT):
+                if scale_down_settled:
+                    new_w = max(1, min(_floor_pow2(max(1, old_w // 2)), live_ceiling))
+                    self._aimd_recovering = True
+                    self.cooldown_windows = 2
+                    self.healthy_windows = 0
+                    if new_w < old_w:
+                        self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                        reason = "resource_pressure"
+                elif old_w > live_ceiling:
+                    new_w = max(1, live_ceiling)
+                    self.cooldown_windows = 2
+                    self.healthy_windows = 0
+                    if new_w < old_w:
+                        self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                        reason = "resource_pressure"
+                else:
+                    throttled_by_cooldown = True
             else:
                 new_w = max(1, live_ceiling)
-            self.cooldown_windows = 2
-            if new_w < old_w:
-                reason = "resource_pressure"
+                self.cooldown_windows = 2
+                self.healthy_windows = 0
+                if new_w < old_w:
+                    self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                    reason = "resource_pressure"
         else:
-            if self.thrash_cap_ttl > 0:
-                self.thrash_cap_ttl -= 1
-                if self.thrash_cap_ttl == 0:
-                    self.thrash_cap = None
+            self._maybe_clear_soft_ceiling(cur_now)
             if self.cooldown_windows > 0:
                 self.cooldown_windows -= 1
-            elif (
-                vm_pressure < 4
-                and (load_ratio + (float(old_w) / float(cpu_count))) <= RESOURCE_UTIL_LIMIT + 1e-9
-                and (
-                    mem_used_ratio is None
-                    or mem_used_ratio <= (RESOURCE_UTIL_LIMIT - RESOURCE_SCALE_UP_MEM_HEADROOM) + 1e-9
-                )
-                and remaining >= old_w * 2
-            ):
-                cap = live_ceiling
-                if self.thrash_cap is not None and self.thrash_cap_ttl > 0:
-                    cap = min(cap, self.thrash_cap)
-                next_w = old_w * 2
-                if next_w <= cap:
-                    new_w = next_w
-                    reason = "headroom_available"
+            elif scale_up_settled:
+                if self.thrash_cap_ttl > 0:
+                    self.thrash_cap_ttl -= 1
+                    if self.thrash_cap_ttl == 0:
+                        self.thrash_cap = None
+                if self._aimd_recovering and (
+                    vm_pressure < 4
+                    and eff_cpu <= RESOURCE_SCALE_UP_CPU_MAX + 1e-9
+                    and (mem_used_ratio is None or mem_used_ratio <= RESOURCE_UTIL_LIMIT + 1e-9)
+                    and remaining > old_w
+                ):
+                    self.healthy_windows += 1
+                    max_ai_cap = max(1, int(math.floor(float(cpu_count) * RESOURCE_UTIL_LIMIT + 1e-9)))
+                    cap = min(max_ai_cap, self.mutant_count, max(live_ceiling, 1))
+                    if self.thrash_cap is not None and self.thrash_cap_ttl > 0:
+                        cap = min(cap, self.thrash_cap)
+                    cap = self._apply_soft_ceiling_cap(cap, cur_now)
+                    if old_w < cap and (eff_cpu + (1.0 / float(cpu_count))) <= RESOURCE_UTIL_LIMIT + 1e-9:
+                        new_w = min(cap, old_w + 1)
+                        self.ai_recovery_events += 1
+                        reason = "aimd_recovery"
+                        if new_w >= cap:
+                            self._aimd_recovering = False
+                    elif old_w >= cap:
+                        self._aimd_recovering = False
+                elif (
+                    vm_pressure < 4
+                    and eff_cpu <= RESOURCE_SCALE_UP_CPU_MAX + 1e-9
+                    and (
+                        mem_used_ratio is None
+                        or mem_used_ratio <= (RESOURCE_UTIL_LIMIT - RESOURCE_SCALE_UP_MEM_HEADROOM) + 1e-9
+                    )
+                    and remaining >= old_w * 2
+                ):
+                    cap = live_ceiling
+                    if self.thrash_cap is not None and self.thrash_cap_ttl > 0:
+                        cap = min(cap, self.thrash_cap)
+                    cap = self._apply_soft_ceiling_cap(cap, cur_now)
+                    next_w = old_w * 2
+                    if old_w == 1 and self.scale_up_events == 0:
+                        live_init_w, _ = _compute_resource_worker_bounds(
+                            effective_horizon, res, worktree_mb=self.worktree_mb
+                        )
+                        if live_init_w > next_w and (eff_cpu + (float(live_init_w) / float(cpu_count))) <= RESOURCE_UTIL_LIMIT + 1e-9:
+                            next_w = min(cap, live_init_w)
+                    if (
+                        next_w <= cap
+                        and (eff_cpu + (float(old_w) / float(cpu_count))) <= RESOURCE_UTIL_LIMIT + 1e-9
+                    ):
+                        new_w = next_w
+                        reason = "headroom_available"
+                    elif (
+                        self.soft_ceiling is not None
+                        and cur_now >= self.soft_ceiling_until_ts
+                        and old_w < cap
+                        and (eff_cpu + (1.0 / float(cpu_count))) <= RESOURCE_UTIL_LIMIT + 1e-9
+                    ):
+                        new_w = min(cap, old_w + 1)
+                        reason = "headroom_available"
 
         if new_w > old_w:
             self.scale_up_events += 1
             self.last_action = "up"
+            self.last_adjust_ts = cur_now
+            if self.soft_ceiling is not None and new_w > self.soft_ceiling:
+                self._last_probe_above_ts = cur_now
         elif new_w < old_w:
             self.scale_down_events += 1
             self.last_action = "down"
-        else:
+            self.last_adjust_ts = cur_now
+        elif not throttled_by_cooldown:
             self.last_action = "hold"
 
         self.current_workers = new_w
         self.peak_workers = max(self.peak_workers, new_w)
         self.min_workers = min(self.min_workers, new_w)
-        self.prev_window_workers = old_w
-        self.prev_window_tput = cur_tput
-        self.prev_window_mean_core = cur_mean_core
+        if not throttled_by_cooldown:
+            self.prev_window_workers = old_w
+            self.prev_window_tput = cur_tput
+            self.prev_window_mean_core = cur_mean_core
         self.window_completed = 0
         self.window_core_sum = 0.0
         self.window_wall_start = cur_now
+        self.last_live_sample_ts = cur_now
         return self.current_workers, reason
+
+    def sample_live(
+        self,
+        *,
+        in_flight: int,
+        remaining: int,
+        now: float | None = None,
+        min_interval_sec: float = 2.0,
+    ) -> tuple[int, str | None]:
+        """定时采样宿主机实时资源：在长任务未完成窗口内按自载感知饱和度与墙钟冷却温和压降或回填并发。"""
+        if not self.adaptive:
+            return self.current_workers, None
+        cur_now = time.monotonic() if now is None else float(now)
+        if (cur_now - self.last_live_sample_ts) < max(0.0, float(min_interval_sec)):
+            return self.current_workers, None
+
+        res = dict(self.resource_sampler() or {})
+        self.last_resources = res
+        self.last_live_sample_ts = cur_now
+        cpu_count = max(1, int(res.get("cpu_count") or os.cpu_count() or 4))
+        effective_horizon = max(self.current_workers, max(0, int(remaining)) + max(0, int(in_flight)), 2)
+        _, live_ceiling = _compute_resource_worker_bounds(
+            effective_horizon, res, worktree_mb=self.worktree_mb
+        )
+        eff_cpu, has_instant_cpu = self._observe_cpu_ratio(res, cpu_count)
+        vm_pressure = int(res.get("vm_pressure_level") or 1)
+        mem_used_ratio = _extract_mem_used_ratio(res)
+        if has_instant_cpu:
+            raw_lr = res.get("load_ratio")
+            load_ratio = (
+                max(0.0, float(raw_lr))
+                if raw_lr is not None
+                else max(0.0, float(res.get("load_1m") or 0.0)) / float(cpu_count)
+            )
+            pressure = self._assess_live_pressure(
+                eff_cpu,
+                load_ratio,
+                cpu_count,
+                int(in_flight),
+                mem_used_ratio,
+                vm_pressure,
+            )
+            cpu_saturated = pressure["cpu_saturated"]
+            mem_critical = pressure["mem_critical"]
+            mem_pressured = pressure["mem_pressured"]
+            cpu_headroom_ok = pressure["cpu_headroom_ok"]
+            mem_headroom_ok = pressure["mem_headroom_ok"]
+            target_cpu_workers = pressure["target_cpu_workers"]
+        else:
+            self.last_external_busy_cores = None
+            self.last_target_cpu_workers = None
+            cpu_saturated = eff_cpu >= SYNTH_CPU_SATURATION_RATIO
+            mem_critical = (
+                vm_pressure >= 4
+                or (mem_used_ratio is not None and mem_used_ratio >= RESOURCE_MEM_CRITICAL_USED)
+            )
+            mem_pressured = (
+                vm_pressure >= 3
+                or (mem_used_ratio is not None and mem_used_ratio >= SYNTH_MEM_PRESSURE_RATIO)
+            )
+            cpu_headroom_ok = eff_cpu < SYNTH_CPU_SCALE_UP_MAX
+            mem_headroom_ok = (
+                vm_pressure <= 2
+                and (mem_used_ratio is None or mem_used_ratio <= SYNTH_MEM_SCALE_UP_MAX + 1e-9)
+            )
+            target_cpu_workers = max(1, int(math.floor(float(cpu_count) * RESOURCE_UTIL_LIMIT + 1e-9)))
+        scale_up_settled = (
+            self.last_adjust_ts is None
+            or (cur_now - self.last_adjust_ts) >= self.scale_up_cooldown_sec
+        )
+        scale_down_settled = (
+            self.last_adjust_ts is None
+            or (cur_now - self.last_adjust_ts) >= self.scale_down_cooldown_sec
+        )
+
+        old_w = self.current_workers
+        new_w = old_w
+        reason: str | None = None
+
+        if mem_critical:
+            self.sustained_pressure_ticks = 0
+            self.healthy_live_ticks = 0
+            self.cooldown_windows = max(self.cooldown_windows, 2)
+            self._aimd_recovering = True
+            self._last_probe_above_ts = None
+            new_w = 1
+            if new_w < old_w:
+                reason = "live_mem_critical"
+        elif cpu_saturated or mem_pressured or old_w > live_ceiling:
+            self.healthy_live_ticks = 0
+            if old_w > live_ceiling:
+                new_w = max(1, live_ceiling)
+                self._aimd_recovering = True
+                self.cooldown_windows = max(self.cooldown_windows, 1)
+                self.sustained_pressure_ticks = 0
+                if new_w < old_w:
+                    self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                    reason = "live_sustained_pressure"
+            else:
+                self.sustained_pressure_ticks += 1
+                if self.sustained_pressure_ticks >= 2 and scale_down_settled:
+                    new_w = max(1, min(old_w - 1, live_ceiling))
+                    self._aimd_recovering = True
+                    self.cooldown_windows = max(self.cooldown_windows, 1)
+                    self.sustained_pressure_ticks = 0
+                    if new_w < old_w:
+                        self._record_pressure_soft_ceiling(old_w, new_w, cur_now)
+                        reason = "live_sustained_pressure"
+        else:
+            self._maybe_clear_soft_ceiling(cur_now)
+            self.sustained_pressure_ticks = 0
+            if not cpu_headroom_ok or not mem_headroom_ok:
+                self.healthy_live_ticks = 0
+            elif int(remaining) > 0:
+                self.healthy_live_ticks += 1
+                if self.cooldown_windows > 0:
+                    self.cooldown_windows -= 1
+                elif scale_up_settled:
+                    if self.thrash_cap_ttl > 0:
+                        self.thrash_cap_ttl -= 1
+                        if self.thrash_cap_ttl == 0:
+                            self.thrash_cap = None
+                    max_ai_cap = max(1, int(math.floor(float(cpu_count) * RESOURCE_UTIL_LIMIT + 1e-9)))
+                    cap = min(
+                        max_ai_cap,
+                        self.mutant_count,
+                        max(live_ceiling, 1),
+                        self.max_pool_workers(),
+                        target_cpu_workers,
+                    )
+                    if self.thrash_cap is not None and self.thrash_cap_ttl > 0:
+                        cap = min(cap, self.thrash_cap)
+                    cap = self._apply_soft_ceiling_cap(cap, cur_now)
+                    if (
+                        old_w < cap
+                        and int(in_flight) >= old_w
+                        and self.healthy_live_ticks >= self.healthy_live_ticks_required
+                    ):
+                        new_w = min(cap, old_w + 1)
+                        self.ai_recovery_events += 1
+                        reason = "live_headroom_refill"
+                        if new_w >= cap:
+                            self._aimd_recovering = False
+                    elif old_w >= cap:
+                        self._aimd_recovering = False
+
+        if reason is not None:
+            self.live_sample_events += 1
+        if new_w > old_w:
+            self.healthy_live_ticks = 0
+            self.scale_up_events += 1
+            self.last_action = "up"
+            self.last_adjust_ts = cur_now
+            self.last_live_adjust_ts = cur_now
+            if self.soft_ceiling is not None and new_w > self.soft_ceiling:
+                self._last_probe_above_ts = cur_now
+        elif new_w < old_w:
+            self.scale_down_events += 1
+            self.last_action = "down"
+            self.last_adjust_ts = cur_now
+            self.last_live_adjust_ts = cur_now
+
+        self.current_workers = new_w
+        self.peak_workers = max(self.peak_workers, new_w)
+        self.min_workers = min(self.min_workers, new_w)
+        return self.current_workers, reason
+
+
+SYNTH_BASELINE_CACHE_SCHEMA = 1
+
+
+def _synth_baseline_cache_path(eph_root: Path) -> Path:
+    return Path(eph_root) / "cache" / "synth_baseline_cache.json"
+
+
+def _compute_synth_baseline_fingerprint(
+    *,
+    base_commit: str,
+    plan_sha: str,
+    cand_sha: str,
+    sym_script: Path | None,
+    pbt_script: Path | None,
+    prebuild_script: Path | None,
+    verify_scripts: list[Path],
+    baseline_pbt_count: int,
+    proven_orders: dict[str, dict] | None = None,
+    python_executable: str | None = None,
+    python_version: tuple[int, ...] | None = None,
+) -> str:
+    """计算 Step 3a 未变异基线通过缓存的完整输入指纹。"""
+    def _opt_sha(sp: Path | None) -> str:
+        return _sha256_file(Path(sp)) if (sp is not None and Path(sp).is_file()) else ""
+
+    v_hashes = {
+        Path(vs).name: _sha256_file(Path(vs))
+        for vs in sorted(verify_scripts, key=lambda p: Path(p).name)
+        if Path(vs).is_file()
+    }
+    proven_vdigests = {
+        str(wid): str((rec or {}).get("verify_sha256") or "")
+        for wid, rec in sorted((proven_orders or {}).items())
+    }
+    nice_prefix = _resolve_synth_nice_prefix()
+    try:
+        cur_nice = os.getpriority(os.PRIO_PROCESS, 0) if os.name == "posix" else 0
+    except (AttributeError, OSError):
+        cur_nice = 0
+    nice_delta = int(nice_prefix[2]) if len(nice_prefix) == 3 else 0
+    effective_synth_nice = cur_nice + nice_delta
+    payload = {
+        "schema_version": SYNTH_BASELINE_CACHE_SCHEMA,
+        "base_commit": str(base_commit or ""),
+        "plan_sha": str(plan_sha or ""),
+        "cand_sha": str(cand_sha or ""),
+        "sym_sha": _opt_sha(sym_script),
+        "pbt_sha": _opt_sha(pbt_script),
+        "prebuild_sha": _opt_sha(prebuild_script),
+        "verify_script_hashes": v_hashes,
+        "baseline_pbt_count": int(baseline_pbt_count),
+        "python_executable": str(sys.executable if python_executable is None else python_executable),
+        "python_version": list((sys.version_info[:3] if python_version is None else python_version)),
+        "proven_verify_digests": proven_vdigests,
+        "effective_synth_nice": int(effective_synth_nice),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _synth_checkpoint_path(eph_root: Path) -> Path:
@@ -8760,6 +11720,7 @@ def _run_blind_pbt(
     timeout: int = 120,
     pbt_out_dir: Path | None = None,
     extra_env: dict | None = None,
+    low_priority: bool = False,
 ) -> tuple[dict | None, int, str]:
     target_dir = Path(pbt_out_dir) if pbt_out_dir is not None else harness_dir
     if pbt_out_dir is not None:
@@ -8775,6 +11736,7 @@ def _run_blind_pbt(
         eph_root=eph_root,
         timeout=timeout,
         extra_env=extra_env,
+        low_priority=low_priority,
     )
     if not ((out or "") + (err or "")).strip() and not pbt_out.is_file():
         return None, rc, f"EMPTY_OUTPUT: blind_pbt 无任何输出 (exit={rc})"
@@ -8863,6 +11825,75 @@ def _is_production_exception_not_unrelated(combined: str, mut_file: str = "") ->
     return False
 
 
+def _build_verifier_assertion_corpus(
+    repo: Path,
+    verify_scripts: list[Path],
+    sym_script: Path | None = None,
+    pbt_script: Path | None = None,
+) -> str:
+    """拼接验证器脚本与仓内测试源码语料，用于识别并净化未绑定的描述性 expected_assertion。"""
+    parts: list[str] = []
+    seen_paths: set[Path] = set()
+
+    def _add_file(fp: Path) -> None:
+        try:
+            rp = fp.resolve()
+        except OSError:
+            return
+        if rp in seen_paths or not fp.is_file():
+            return
+        seen_paths.add(rp)
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            return
+        if b"\x00" in raw[:8192]:
+            return
+        parts.append(raw.decode("utf-8", errors="replace"))
+
+    for sp in verify_scripts:
+        if sp is not None:
+            _add_file(sp)
+    if sym_script is not None:
+        _add_file(sym_script)
+    if pbt_script is not None:
+        _add_file(pbt_script)
+
+    repo_root = Path(repo).resolve()
+    tests_dir = repo_root / "tests"
+    if tests_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(tests_dir):
+            dirnames[:] = [d for d in sorted(dirnames) if d not in _PY_GRAPH_SKIP_DIRS]
+            for fname in sorted(filenames):
+                _add_file(Path(dirpath) / fname)
+
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        rel_dir = Path(dirpath).resolve().relative_to(repo_root)
+        rel_parts = rel_dir.parts
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if d not in _PY_GRAPH_SKIP_DIRS
+            and not (rel_parts == () and d == "tests")
+            and not (rel_parts == ("openspec",) and d == "changes")
+        ]
+        for fname in sorted(filenames):
+            rel = _norm_rel(str(rel_dir / fname)) if rel_parts else _norm_rel(fname)
+            if rel and _is_test_file(rel):
+                _add_file(Path(dirpath) / fname)
+
+    return "\n".join(parts)
+
+
+def _sanitize_mutant_expected_assertion(tok: str, corpus: str) -> tuple[str, bool]:
+    """若 expected_assertion 未在验证器与测试源码语料中出现，视为描述性误填并净化置空。"""
+    clean = str(tok or "").strip()
+    if not clean:
+        return "", False
+    if clean in corpus:
+        return clean, False
+    return "", True
+
+
 def _classify_verifier_failure(
     rc: int,
     out: str,
@@ -8922,6 +11953,7 @@ def _run_mutation_suite_on_scratch(
     mut_file: str = "",
     fallback_pkg_cmd: tuple[str, list[str], str] | None = None,
     screen: bool = False,
+    low_priority: bool = False,
 ) -> tuple[bool, str]:
     passed_names: list[str] = []
     anomalies: list[tuple[str, str]] = []
@@ -8949,7 +11981,7 @@ def _run_mutation_suite_on_scratch(
             if mut_file:
                 pb_args.extend(["--file", mut_file])
             pb_rc, pb_out, pb_err = run_harness_script(
-                prebuild_script, pb_args, cwd=scratch, eph_root=eph_root, timeout=pb_to, extra_env=active_env
+                prebuild_script, pb_args, cwd=scratch, eph_root=eph_root, timeout=pb_to, extra_env=active_env, low_priority=low_priority
             )
             if timings_out is not None:
                 timings_out[prebuild_script.name] = round(time.monotonic() - pb_t0, 4)
@@ -8975,7 +12007,7 @@ def _run_mutation_suite_on_scratch(
         t0 = time.monotonic()
         vto = _script_timeout_for(vscript.name, timeout, script_timings, dynamic_timeout)
         vrc, vout, verr = run_harness_script(
-            vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=vto, extra_env=active_env
+            vscript, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=vto, extra_env=active_env, low_priority=low_priority
         )
         if timings_out is not None:
             timings_out[vscript.name] = round(time.monotonic() - t0, 4)
@@ -8993,9 +12025,14 @@ def _run_mutation_suite_on_scratch(
         fb_to = _script_timeout_for(fb_tag, max(timeout, 45), script_timings, dynamic_timeout)
         fb_cwd = scratch if fb_cwd_rel in ("", ".") else (scratch / fb_cwd_rel)
         fb_env = sandbox_env(eph_root, extra=active_env)
+        fb_cmd = list(fb_argv)
+        if low_priority:
+            nice_prefix = _resolve_synth_nice_prefix()
+            if nice_prefix:
+                fb_cmd = [*nice_prefix, *fb_cmd]
         try:
             proc = subprocess.run(
-                fb_argv,
+                fb_cmd,
                 cwd=str(fb_cwd),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -9028,7 +12065,7 @@ def _run_mutation_suite_on_scratch(
         t0 = time.monotonic()
         sto = _script_timeout_for(sym_script.name, timeout, script_timings, dynamic_timeout)
         rc, out, err = run_harness_script(
-            sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=sto, extra_env=active_env
+            sym_script, ["--repo", str(scratch)], cwd=scratch, eph_root=eph_root, timeout=sto, extra_env=active_env, low_priority=low_priority
         )
         if timings_out is not None:
             timings_out[sym_script.name] = round(time.monotonic() - t0, 4)
@@ -9047,7 +12084,7 @@ def _run_mutation_suite_on_scratch(
         pto = _script_timeout_for(pbt_script.name, timeout, script_timings, dynamic_timeout)
         pbt_data, pbt_rc, pbt_err = _run_blind_pbt(
             pbt_script, tree_base, scratch, eph_root, harness_dir,
-            timeout=pto, pbt_out_dir=pbt_out_dir, extra_env=active_env,
+            timeout=pto, pbt_out_dir=pbt_out_dir, extra_env=active_env, low_priority=low_priority,
         )
         if timings_out is not None:
             timings_out[pbt_script.name] = round(time.monotonic() - t0, 4)
@@ -9072,9 +12109,12 @@ def _run_mutation_suite_on_scratch(
 
     ordered_calls: list[tuple[str, Path | None]] = []
     if matched_scripts is not None or unmatched_scripts is not None:
-        for vscript in (matched_scripts or []):
+        eff_matched = list(matched_scripts or [])
+        if script_timings is not None and len(eff_matched) > 1:
+            eff_matched.sort(key=lambda sp: (float(script_timings.get(sp.name, 5.0)), sp.name))
+        for vscript in eff_matched:
             ordered_calls.append(("verify", vscript))
-        if fallback_pkg_cmd is not None:
+        if not eff_matched and fallback_pkg_cmd is not None:
             ordered_calls.append(("fallback_pkg", None))
         if screen:
             pass
@@ -9084,6 +12124,8 @@ def _run_mutation_suite_on_scratch(
                 tail_checks.append((float(script_timings.get(vscript.name, 5.0)), 0, vscript.name, "verify", vscript))
             tail_checks.append((float(script_timings.get(sym_script.name, 5.0)), 1, sym_script.name, "symptom", None))
             tail_checks.append((float(script_timings.get(pbt_script.name, 10.0)), 2, pbt_script.name, "pbt", None))
+            if eff_matched and fallback_pkg_cmd is not None:
+                tail_checks.append((float(script_timings.get(fallback_pkg_cmd[0], 45.0)), 3, fallback_pkg_cmd[0], "fallback_pkg", None))
             tail_checks.sort(key=lambda item: (item[0], item[1], item[2]))
             for _cost, _rank, _name, kind, vsp in tail_checks:
                 ordered_calls.append((kind, vsp))
@@ -9092,6 +12134,8 @@ def _run_mutation_suite_on_scratch(
             for vscript in (unmatched_scripts or []):
                 ordered_calls.append(("verify", vscript))
             ordered_calls.append(("pbt", None))
+            if eff_matched and fallback_pkg_cmd is not None:
+                ordered_calls.append(("fallback_pkg", None))
     else:
         ordered_calls.append(("symptom", None))
         for vscript in verify_scripts:
@@ -9428,6 +12472,24 @@ _STALE_CI_BUILD_RE = re.compile(
 )
 
 
+def _expand_ci_step_commands(run_txt: str) -> list[tuple[str, list[str]]]:
+    """将单行或多行 YAML `run: |` 拆为安全的逐行 argv 序列；跳过注释、空行及含 shell 控制/替换元字符的行。"""
+    cmds: list[tuple[str, list[str]]] = []
+    for raw_line in run_txt.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if re.search(r"[;&|`<>$]", line):
+            continue
+        try:
+            argv = shlex.split(line, comments=True)
+        except ValueError:
+            continue
+        if argv:
+            cmds.append((line, argv))
+    return cmds
+
+
 def _verify_budget_ci_execution_integrity(eff_cs: dict | None, repo: Path) -> tuple[bool, str]:
     if not isinstance(eff_cs, dict) or eff_cs.get("op") == "remove":
         return True, ""
@@ -9439,6 +12501,8 @@ def _verify_budget_ci_execution_integrity(eff_cs: dict | None, repo: Path) -> tu
     for b in budgets:
         if isinstance(b, dict) and b.get("ci_manifest"):
             by_manifest.setdefault(_norm_rel(str(b["ci_manifest"])), []).append(b)
+
+    _build_kws = ("build", "compile", "bundle", "cp ", "mv ", "go test -c", "-o ")
 
     for norm_manifest, req_budgets in by_manifest.items():
         mpath = repo / norm_manifest
@@ -9468,58 +12532,70 @@ def _verify_budget_ci_execution_integrity(eff_cs: dict | None, repo: Path) -> tu
                 steps = job.get("steps")
                 if not isinstance(steps, list):
                     continue
-                measure_idx = -1
+                # 扁平展开所有有效步骤中的单行命令与 non-run 步骤，统一按序编号
+                flat_events: list[tuple[int, int, str, str, list[str], dict]] = []
+                seq = 0
+                measure_seq = -1
                 for s_idx, step in enumerate(steps):
-                    if not isinstance(step, dict) or "if" in step or step.get("continue-on-error"):
+                    if not isinstance(step, dict):
                         continue
-                    run_txt = step.get("run", "").strip() if isinstance(step.get("run"), str) else ""
-                    if not run_txt or re.search(r"[;&|`<>$\n\r]", run_txt):
-                        continue
-                    try:
-                        s_argv = shlex.split(run_txt, comments=True)
-                    except ValueError:
-                        continue
-                    if s_argv == target_argv:
+                    step_is_active = ("if" not in step) and (not step.get("continue-on-error"))
+                    run_raw = step.get("run") if isinstance(step.get("run"), str) else ""
+                    if run_raw.strip():
                         step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
-                        if _STALE_CI_BUILD_RE.search(json.dumps(step_env, ensure_ascii=False)):
-                            stale_reason = f"CI 测量步骤含跳过/旧构建标记: {budget['metric']}"
+                        step_env_stale = bool(_STALE_CI_BUILD_RE.search(json.dumps(step_env, ensure_ascii=False)))
+                        expanded = _expand_ci_step_commands(run_raw)
+                        if not expanded:
+                            # 保留原始步骤文本用于后续 stale 检测，但不计为有效可执行测量命令
+                            flat_events.append((seq, s_idx, "raw_run", run_raw.strip(), [], step))
+                            seq += 1
                             continue
-                        measure_idx = s_idx
-                        break
-                if measure_idx < 0:
+                        for line, s_argv in expanded:
+                            flat_events.append((seq, s_idx, "cmd", line, s_argv, step))
+                            if measure_seq < 0 and step_is_active and s_argv == target_argv:
+                                if step_env_stale:
+                                    stale_reason = f"CI 测量步骤含跳过/旧构建标记: {budget['metric']}"
+                                else:
+                                    measure_seq = seq
+                            seq += 1
+                    else:
+                        flat_events.append((seq, s_idx, "action", "", [], step))
+                        seq += 1
+                if measure_seq < 0:
                     continue
 
                 job_uses_stale = False
                 cached_artifact_before = False
                 rebuilt_after_cache = False
-                for s_idx, step in enumerate(steps):
-                    if not isinstance(step, dict):
-                        continue
-                    uses_txt = str(step.get("uses") or "").strip()
-                    with_dict = step.get("with") if isinstance(step.get("with"), dict) else {}
-                    run_txt = str(step.get("run") or "").strip()
-                    if s_idx < measure_idx:
-                        if "checkout" in uses_txt and isinstance(with_dict.get("ref"), str):
-                            ref_v = with_dict["ref"].strip()
-                            if ref_v and ("~" in ref_v or "^" in ref_v or ref_v in ("HEAD~1", "old", "stale", "base")):
-                                stale_reason = f"CI checkout 使用旧版本 ref={ref_v}: {budget['metric']}"
+                for ev_seq, _s_idx, ev_kind, ev_line, _ev_argv, step in flat_events:
+                    if ev_seq < measure_seq:
+                        if ev_kind == "action":
+                            uses_txt = str(step.get("uses") or "").strip()
+                            with_dict = step.get("with") if isinstance(step.get("with"), dict) else {}
+                            if "checkout" in uses_txt and isinstance(with_dict.get("ref"), str):
+                                ref_v = with_dict["ref"].strip()
+                                if ref_v and ("~" in ref_v or "^" in ref_v or ref_v in ("HEAD~1", "old", "stale", "base")):
+                                    stale_reason = f"CI checkout 使用旧版本 ref={ref_v}: {budget['metric']}"
+                                    job_uses_stale = True
+                                    break
+                            if ("cache" in uses_txt or "download-artifact" in uses_txt) and art_rel:
+                                w_dump = json.dumps(with_dict, ensure_ascii=False)
+                                art_top = art_rel.split("/")[0]
+                                if art_rel in w_dump or art_top in w_dump:
+                                    cached_artifact_before = True
+                                    rebuilt_after_cache = False
+                        elif ev_line:
+                            if cached_artifact_before and (
+                                art_rel in ev_line or "build" in ev_line.lower() or "compile" in ev_line.lower()
+                            ):
+                                rebuilt_after_cache = True
+                            if _STALE_CI_BUILD_RE.search(ev_line):
+                                stale_reason = f"CI 步骤跳过新构建或使用旧构建: {budget['metric']}"
                                 job_uses_stale = True
                                 break
-                        if ("cache" in uses_txt or "download-artifact" in uses_txt) and art_rel:
-                            w_dump = json.dumps(with_dict, ensure_ascii=False)
-                            art_top = art_rel.split("/")[0]
-                            if art_rel in w_dump or art_top in w_dump:
-                                cached_artifact_before = True
-                                rebuilt_after_cache = False
-                        elif cached_artifact_before and run_txt:
-                            if art_rel in run_txt or "build" in run_txt.lower() or "compile" in run_txt.lower():
-                                rebuilt_after_cache = True
-                        if run_txt and _STALE_CI_BUILD_RE.search(run_txt):
-                            stale_reason = f"CI 步骤跳过新构建或使用旧构建: {budget['metric']}"
-                            job_uses_stale = True
-                            break
-                    elif s_idx > measure_idx and run_txt and art_rel:
-                        if (art_rel in run_txt) and any(k in run_txt.lower() for k in ("build", "compile", "bundle", "cp ", "mv ")):
+                    elif ev_seq > measure_seq and ev_line and art_rel:
+                        ev_low = ev_line.lower()
+                        if (art_rel in ev_line) and any(k in ev_low for k in _build_kws):
                             stale_reason = f"CI 在测量步骤之后才构建产物 {art_rel}（测量使用了旧构建）"
                             job_uses_stale = True
                             break
@@ -9800,6 +12876,7 @@ def cmd_synth(
     time_budget_sec: float | None = None,
     resource_sampler=None,
     screen: bool = False,
+    full_mutants: bool = False,
 ) -> tuple[int, list[str], str]:
     """执行盲对抗合成与三大语言无关校准器，产出 .osmp/counterexamples.json（支持试跑校准与断点续跑）。"""
     import logical_view  # lazy import to avoid circular dependency
@@ -9844,14 +12921,6 @@ def cmd_synth(
     base_commit = str(lock.get("base_commit") or "").strip()
     plan_sha = lock_info["current_sha256"]
 
-    all_leaf_ids = set(plan_ir.leaf_graph(plan).keys())
-    proven_orders = proven_orders_v3(cdir)
-    proven_set = proven_leaves_v3(cdir)
-    if not all_leaf_ids.issubset(proven_set):
-        missing = sorted(all_leaf_ids - proven_set)
-        lines.append(f"FAIL osmp:尚有未证叶工单 {', '.join(missing)}，禁止进入对抗合成")
-        return 1, lines, "\n".join(lines) + "\n"
-
     eph_root = ephemeral_root_of(repo, plan["change"])
     dirs = ensure_ephemeral_dirs(eph_root)
     tree_base_proj = _worktree_project_root(dirs["tree_base"], repo)
@@ -9870,6 +12939,9 @@ def cmd_synth(
         "mutants_total": 0,
         "mutants_killed": 0,
         "mutants_survived": 0,
+        "mutants_equivalent_skipped": 0,
+        "mutants_stratified_capped": 0,
+        "screen_only": bool(screen),
     }
 
     bad = 0
@@ -9877,6 +12949,13 @@ def cmd_synth(
     bad += _check_resident_test_files(changed, plan, lines, repo=repo)
     if bad != 0:
         record_attempt(cdir, "synth", False, "; ".join(lines))
+        return 1, lines, "\n".join(lines) + "\n"
+
+    closure_rc, closure_lines, proven_orders, proven_set = _verify_proven_write_surface_closure(
+        cdir, plan, repo, base_commit, rel_cdir=rel_cdir, harness_dir=dirs["harness"]
+    )
+    if closure_rc != 0:
+        lines.extend(closure_lines)
         return 1, lines, "\n".join(lines) + "\n"
 
     # 静态盲对抗视野包络检查
@@ -9974,7 +13053,10 @@ def cmd_synth(
         graphs[label] = norm_g
 
     cand_graph = graphs["cand"]
-    diff_hunks, new_files = _parse_unified0_diff(repo, base_commit, rel_cdir=rel_cdir)
+    py_tree_cache: dict[str, ast.AST | None] = {}
+    diff_hunks, new_files = _parse_unified0_diff(
+        repo, base_commit, rel_cdir=rel_cdir, py_tree_cache=py_tree_cache
+    )
 
     cand_syms_by_file: dict[str, list[dict]] = {}
     sym_by_id: dict[str, dict] = {}
@@ -10627,19 +13709,102 @@ def cmd_synth(
         "CMAKE_BUILD_PARALLEL_LEVEL": str(warmup_jobs),
     }
     if sym_script is not None:
-        step3a_timeout = max(120, int(math.ceil(max(sym_cand_elapsed, pbt_cand_elapsed) * 3.0 + 30.0)))
-        t_base_suite0 = time.monotonic()
-        base_suite_ok, base_suite_reason = _run_mutation_suite_on_scratch(
-            tree_scratch_proj, tree_base_proj, eph_root, dirs["harness"],
-            sym_script, verify_scripts, pbt_script, baseline_pbt_count,
-            timeout=step3a_timeout,
-            timings_out=base_script_timings,
-            detail_out=base_control_detail,
-            extra_env=warmup_env,
+        baseline_cache_path = _synth_baseline_cache_path(eph_root)
+        baseline_fp = _compute_synth_baseline_fingerprint(
+            base_commit=base_commit,
+            plan_sha=plan_sha,
+            cand_sha=cand_sha,
+            sym_script=sym_script,
+            pbt_script=pbt_script,
             prebuild_script=prebuild_script,
+            verify_scripts=verify_scripts,
+            baseline_pbt_count=baseline_pbt_count,
+            proven_orders=proven_orders,
         )
-        base_suite_elapsed_sec = round(time.monotonic() - t_base_suite0, 3)
-        control_passed_verifiers = set(base_control_detail.get("passed_verifiers") or [])
+        required_base_scripts = {
+            sym_script.name,
+            pbt_script.name,
+            *(Path(vs).name for vs in verify_scripts),
+            *({prebuild_script.name} if (prebuild_script is not None and prebuild_script.is_file()) else set()),
+        }
+        baseline_cache_hit = False
+        disable_baseline_cache = os.environ.get("OSMP_DISABLE_BASELINE_CACHE") == "1"
+        if not disable_baseline_cache and baseline_cache_path.is_file():
+            try:
+                cached_base = json.loads(baseline_cache_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cached_base = None
+            if (
+                isinstance(cached_base, dict)
+                and cached_base.get("schema_version") == SYNTH_BASELINE_CACHE_SCHEMA
+                and cached_base.get("fingerprint") == baseline_fp
+                and cached_base.get("passed") is True
+                and isinstance(cached_base.get("script_timings"), dict)
+                and isinstance(cached_base.get("passed_verifiers"), list)
+                and all(isinstance(v, str) for v in cached_base["passed_verifiers"])
+                and required_base_scripts.issubset(set(cached_base["passed_verifiers"]))
+            ):
+                parsed_timings: dict[str, float] = {}
+                timings_valid = True
+                for tk, tv in cached_base["script_timings"].items():
+                    if not isinstance(tk, str):
+                        timings_valid = False
+                        break
+                    try:
+                        fv = float(tv)
+                    except (TypeError, ValueError):
+                        timings_valid = False
+                        break
+                    if not math.isfinite(fv) or fv < 0.0:
+                        timings_valid = False
+                        break
+                    parsed_timings[tk] = fv
+                if timings_valid:
+                    baseline_cache_hit = True
+                    base_suite_ok = True
+                    base_suite_reason = ""
+                    base_script_timings.update(parsed_timings)
+                    control_passed_verifiers = set(cached_base["passed_verifiers"])
+                    base_suite_elapsed_sec = 0.0
+                    print(f"SYNTH_PROGRESS phase=baseline_cached fp={baseline_fp[:12]}", flush=True)
+
+        if not baseline_cache_hit:
+            step3a_timeout = max(120, int(math.ceil(max(sym_cand_elapsed, pbt_cand_elapsed) * 3.0 + 30.0)))
+            t_base_suite0 = time.monotonic()
+            base_suite_ok, base_suite_reason = _run_mutation_suite_on_scratch(
+                tree_scratch_proj, tree_base_proj, eph_root, dirs["harness"],
+                sym_script, verify_scripts, pbt_script, baseline_pbt_count,
+                timeout=step3a_timeout,
+                timings_out=base_script_timings,
+                detail_out=base_control_detail,
+                extra_env=warmup_env,
+                prebuild_script=prebuild_script,
+                low_priority=True,
+            )
+            base_suite_elapsed_sec = round(time.monotonic() - t_base_suite0, 3)
+            control_passed_verifiers = set(base_control_detail.get("passed_verifiers") or [])
+            if base_suite_ok:
+                _atomic_write_json(
+                    baseline_cache_path,
+                    {
+                        "schema_version": SYNTH_BASELINE_CACHE_SCHEMA,
+                        "fingerprint": baseline_fp,
+                        "passed": True,
+                        "script_timings": {str(k): float(v) for k, v in sorted(base_script_timings.items())},
+                        "passed_verifiers": sorted(control_passed_verifiers),
+                        "recorded_at": _utc_now(),
+                    },
+                )
+            elif baseline_cache_path.is_file():
+                try:
+                    stale_base = json.loads(baseline_cache_path.read_text(encoding="utf-8"))
+                    if isinstance(stale_base, dict) and stale_base.get("fingerprint") == baseline_fp:
+                        baseline_cache_path.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
+
+        calibration["baseline_cache_hit"] = baseline_cache_hit
+        calibration["baseline_fingerprint"] = baseline_fp[:12]
         if not base_suite_ok:
             ctrl_verdict = str(base_control_detail.get("verdict") or "UNRELATED_ERROR")
             ctrl_code = (
@@ -10731,13 +13896,20 @@ def cmd_synth(
             mut_bad += fail(lines, f"osmp:变异探针失格 CALIBRATION_FAIL:MUTATOR_FAKE — manifest.json 解析失败: {exc} (✗R46)", "osmp:变异探针失格")
 
     req_branches = _extract_production_diff_branches(
-        repo, mutatable_hunks, inline_test_spans_by_file=inline_spans_by_file
+        repo,
+        mutatable_hunks,
+        inline_test_spans_by_file=inline_spans_by_file,
+        py_tree_cache=py_tree_cache,
     )
     validated_mutants: list[dict] = []
     invalid_mutants_pre: list[dict] = []
     covered_hunk_indices: set[int] = set()
     pruned_redundant_count = 0
+    sanitized_unbound_assertions = 0
     if raw_mutants is not None:
+        verifier_assertion_corpus = _build_verifier_assertion_corpus(
+            tree_scratch_proj, verify_scripts, sym_script=sym_script, pbt_script=pbt_script
+        )
         if mutatable_hunks and not raw_mutants:
             hard_blocks.append({
                 "id": f"HB-MUTATOR-{len(hard_blocks) + 1:03d}",
@@ -10862,6 +14034,13 @@ def cmd_synth(
                 ob0 = target_fp0.read_bytes() if target_fp0.is_file() else b""
                 orig_file_cache[mfile] = (ob0, _normalized_code_sha256(ob0, mfile))
 
+            raw_exp_assert = str(m.get("expected_assertion") or "").strip()
+            san_exp_assert, was_sanitized = _sanitize_mutant_expected_assertion(
+                raw_exp_assert, verifier_assertion_corpus
+            )
+            if was_sanitized:
+                sanitized_unbound_assertions += 1
+
             stage_idx = len(staged_pre_items)
             staged_pre_items.append({
                 "mid": mid,
@@ -10870,7 +14049,7 @@ def cmd_synth(
                 "is_zero_ctx": is_zero_ctx,
                 "patch_path": patch_path,
                 "patch_text": patch_text,
-                "expected_assertion": str(m.get("expected_assertion") or "").strip(),
+                "expected_assertion": san_exp_assert,
             })
             items_by_file.setdefault(mfile, []).append((stage_idx, patch_text, is_zero_ctx))
 
@@ -10992,37 +14171,105 @@ def cmd_synth(
         record_attempt(cdir, "synth", False, "; ".join(lines))
         return 1, lines, "\n".join(lines) + "\n"
 
-    # Step 3d: 资源感知自适应并发 + 增量断点续跑 + 可选小批量试跑/时间片暂停
-    max_per_unit = _resolve_max_mutants_per_branch(len(validated_mutants))
-    if max_per_unit > 0:
-        validated_mutants, pruned_redundant_count = _prune_redundant_branch_mutants(
-            validated_mutants,
-            req_branches,
-            mutatable_hunks,
-            eff_policy["critical_ports"],
-            plan,
-            cand_syms_by_file,
-            max_per_unit=max_per_unit,
-        )
+    # Step 3d: 静态非计分等价变异分流 + 分层封顶 + 资源感知自适应并发 + 增量断点续跑
+    equiv_skipped_mutants: list[dict] = []
+    active_validated_mutants: list[dict] = []
+    for _vm in validated_mutants:
+        _eq_info = _assess_mutant_signal_and_equivalence(str(_vm.get("patch_text") or ""), rel_file=str(_vm.get("file") or ""))
+        if _eq_info.get("non_scorable_equivalent"):
+            equiv_skipped_mutants.append(_vm)
+        else:
+            active_validated_mutants.append(_vm)
+    validated_mutants = active_validated_mutants
+    calibration["mutants_equivalent_skipped"] = len(equiv_skipped_mutants)
+
+    stratified_capped_count = 0
+    if full_mutants:
+        pruned_redundant_count = 0
+    else:
+        strat_cap, strat_cap_explicit = _resolve_stratified_mutant_cap()
+        if strat_cap_explicit or len(validated_mutants) > strat_cap:
+            validated_mutants, stratified_capped_count = _apply_stratified_mutant_cap(
+                validated_mutants,
+                req_branches,
+                mutatable_hunks,
+                eff_policy["critical_ports"],
+                plan,
+                cand_syms_by_file,
+                cap=strat_cap,
+            )
+        else:
+            max_per_unit = _resolve_max_mutants_per_branch(len(validated_mutants))
+            if max_per_unit > 0:
+                validated_mutants, pruned_redundant_count = _prune_redundant_branch_mutants(
+                    validated_mutants,
+                    req_branches,
+                    mutatable_hunks,
+                    eff_policy["critical_ports"],
+                    plan,
+                    cand_syms_by_file,
+                    max_per_unit=max_per_unit,
+                )
     calibration["mutants_pruned_redundant"] = pruned_redundant_count
+    calibration["mutants_stratified_capped"] = stratified_capped_count
     calibration["mutants_total"] = len(validated_mutants)
+    calibration["sanitized_unbound_expected_assertions"] = sanitized_unbound_assertions
+    print(
+        f"SYNTH_PROGRESS phase=sanitize_assertions sanitized={sanitized_unbound_assertions}",
+        flush=True,
+    )
+
+    synth_go_mod_cache: dict[Path, dict] = {}
 
     pkg_dag = _discover_workspace_package_dag(tree_scratch_proj, plan=plan)
     file_to_pkg = pkg_dag["file_to_pkg"]
     pkg_leaf_rank = pkg_dag["pkg_leaf_rank"]
     pkg_info_map = pkg_dag["packages"]
 
-    def _locality_sort_key(mut_item: dict) -> tuple[int, str, str, int, str]:
+    def _speed_bucket(sec: float) -> int:
+        if sec < 1.0:
+            return 0
+        if sec < 5.0:
+            return 1
+        if sec < 15.0:
+            return 2
+        return 3
+
+    fastest_matched_by_file: dict[str, float] = {}
+    fastest_matched_by_pkg: dict[str, float] = {}
+    for _vm in validated_mutants:
+        _mf = _norm_rel(_vm["file"])
+        if _mf in fastest_matched_by_file:
+            continue
+        _best_t = 999.0
+        for _ve in verify_entries:
+            if _matches_whitelist(_mf, _ve.get("touches") or []):
+                _t = float(base_script_timings.get(_ve["script"].name, _ve.get("elapsed_sec", 5.0)))
+                if _t < _best_t:
+                    _best_t = _t
+        fastest_matched_by_file[_mf] = _best_t
+        _pd = file_to_pkg(_mf) or ""
+        if _best_t < fastest_matched_by_pkg.get(_pd, 999.0):
+            fastest_matched_by_pkg[_pd] = _best_t
+
+    def _locality_sort_key(mut_item: dict) -> tuple[int, int, str, int, str, int, str]:
         mf = _norm_rel(mut_item["file"])
         pd = file_to_pkg(mf)
+        pd_key = pd or ""
         rank = int(pkg_leaf_rank.get(pd, 0)) if pd is not None else 0
-        return (rank, pd or "", mf, int(mut_item["line"]), str(mut_item["id"]))
+        pkg_bucket = _speed_bucket(fastest_matched_by_pkg.get(pd_key, 999.0))
+        file_bucket = _speed_bucket(fastest_matched_by_file.get(mf, 999.0))
+        return (rank, pkg_bucket, pd_key, file_bucket, mf, int(mut_item["line"]), str(mut_item["id"]))
 
     sorted_mutants = sorted(validated_mutants, key=_locality_sort_key)
     mut_keys = [_mutant_content_key(m["file"], m["patch_text"]) for m in sorted_mutants]
     verify_dep_plan, verify_script_deps_meta = _analyze_verify_script_deps(
-        tree_scratch_proj, eph_root, verify_scripts
+        tree_scratch_proj, eph_root, verify_scripts, py_tree_cache=py_tree_cache
     )
+    for _dep_info in verify_dep_plan.values():
+        if isinstance(_dep_info, dict) and not _dep_info.get("provable") and _dep_info.get("kind") == "go_test":
+            _dep_info["_repo_root"] = str(tree_scratch_proj)
+            _dep_info["_go_mod_cache"] = synth_go_mod_cache
     has_go_verify_script = any(v.get("kind") == "go_test" for v in verify_script_deps_meta.values())
     verify_go_version = _get_go_toolchain_version(eph_root) if has_go_verify_script else ""
     verify_env_fp = _compute_verify_env_fingerprint(
@@ -11356,6 +14603,7 @@ def cmd_synth(
                         mut_file=mut["file"],
                         fallback_pkg_cmd=fallback_pkg_by_file.get(mut_rel),
                         screen=screen,
+                        low_priority=True,
                     )
                     verdict = str(mut_detail.get("verdict") or ("SURVIVED" if suite_passed else "KILLED"))
                     if verdict not in _VALID_MUTANT_VERDICTS:
@@ -11389,25 +14637,65 @@ def cmd_synth(
             pool_max = max(1, controller.max_pool_workers())
             provision_ceiling = pool_max
 
-            def _maybe_provision_slot() -> bool:
-                nonlocal provisioned_slots, provision_ceiling
-                if provisioned_slots >= provision_ceiling:
-                    return False
-                w_idx = provisioned_slots
-                wt_dir = eph_root / f"tree-scratch-{w_idx}"
-                extra_worktrees.append(wt_dir)
-                w_ok, _w_err, w_snap = _sync_cand_to_scratch(repo, wt_dir, base_commit, rel_cdir)
-                if not w_ok:
-                    provision_ceiling = provisioned_slots
-                    return False
+            def _sync_snapshot_to_slot(w_idx: int, wt_dir: Path) -> tuple[int, Path, dict[str, bytes | None], Path, dict[str, Path]]:
                 w_proj = _worktree_project_root(wt_dir, repo)
+                deleted_rels: list[str] = []
+                for rel, raw in cand_snapshot.items():
+                    dst = w_proj / rel
+                    if raw is not None:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(raw)
+                        src = repo / rel
+                        if src.is_file():
+                            try:
+                                shutil.copymode(src, dst)
+                            except OSError:
+                                pass
+                    else:
+                        if dst.is_file() or dst.is_symlink():
+                            dst.unlink()
+                        deleted_rels.append(rel)
+                _prune_empty_scratch_ancestors(w_proj, deleted_rels, cand_root=repo)
                 w_pbt_dir = dirs["cache"] / f"pbt-worker-{w_idx}"
                 w_pbt_dir.mkdir(parents=True, exist_ok=True)
-                extra_pbt_dirs.append(w_pbt_dir)
                 w_slot_dirs = _init_worker_build_slot(eph_root, w_idx)
-                slot_queue.put((w_idx, w_proj, w_snap, w_pbt_dir, w_slot_dirs))
-                provisioned_slots += 1
-                return True
+                return w_idx, w_proj, dict(cand_snapshot), w_pbt_dir, w_slot_dirs
+
+            def _provision_slots_up_to(target_slots: int) -> int:
+                nonlocal provisioned_slots, provision_ceiling
+                limit = min(int(target_slots), provision_ceiling)
+                if provisioned_slots >= limit:
+                    return 0
+                # git worktree add 共享 .git/config.lock，元数据阶段串行创建；文件同步与构建槽位目录彼此独立，可安全并行预热。
+                created: list[tuple[int, Path]] = []
+                for w_idx in range(provisioned_slots, limit):
+                    wt_dir = eph_root / f"tree-scratch-{w_idx}"
+                    extra_worktrees.append(wt_dir)
+                    wt_ok, _wt_err = _ensure_worktree_at(repo, wt_dir, base_commit, reuse_if_clean=False)
+                    if not wt_ok:
+                        provision_ceiling = w_idx
+                        break
+                    created.append((w_idx, wt_dir))
+                if not created:
+                    return 0
+                results_slots: list[tuple[int, Path, dict[str, bytes | None], Path, dict[str, Path]]] = []
+                if len(created) == 1:
+                    w_idx, wt_dir = created[0]
+                    results_slots.append(_sync_snapshot_to_slot(w_idx, wt_dir))
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(created)) as prep_pool:
+                        futs = [prep_pool.submit(_sync_snapshot_to_slot, w_idx, wt_dir) for w_idx, wt_dir in created]
+                        for fut in futs:
+                            results_slots.append(fut.result())
+                for item in results_slots:
+                    extra_pbt_dirs.append(item[3])
+                    slot_queue.put(item)
+                provisioned_slots += len(results_slots)
+                return len(results_slots)
+
+            init_target_slots = min(controller.current_workers, provision_ceiling, len(target_indices))
+            if init_target_slots - provisioned_slots >= 2:
+                _provision_slots_up_to(init_target_slots)
 
             next_pos = 0
             in_flight: dict[concurrent.futures.Future, int] = {}
@@ -11433,7 +14721,7 @@ def cmd_synth(
                             try:
                                 slot = slot_queue.get_nowait()
                             except _queue_mod.Empty:
-                                if provisioned_slots < desired_w and _maybe_provision_slot():
+                                if provisioned_slots < desired_w and _provision_slots_up_to(desired_w) > 0:
                                     slot = slot_queue.get_nowait()
                                 else:
                                     break
@@ -11482,16 +14770,36 @@ def cmd_synth(
                         now_ts = time.monotonic()
                         rem_target = max(0, len(target_indices) - evaluated_now)
                         old_w = controller.current_workers
-                        new_w, adapt_reason = controller.record_completion(
-                            core_sec,
-                            remaining=rem_target,
-                            now=now_ts,
-                        )
+                        if verdict == "TIMEOUT" and controller.adaptive:
+                            new_w, adapt_reason = controller.record_timeout(now=now_ts)
+                        else:
+                            new_w, adapt_reason = controller.record_completion(
+                                core_sec,
+                                remaining=rem_target,
+                                now=now_ts,
+                            )
                         if adapt_reason:
                             ar = controller.last_resources
+                            ema_part = (
+                                f"cpu_ema={controller._cpu_ema:.4f} "
+                                if controller._cpu_ema is not None
+                                else ""
+                            )
+                            ext_part = (
+                                f"ext_cores={controller.last_external_busy_cores:.2f} "
+                                if controller.last_external_busy_cores is not None
+                                else ""
+                            )
+                            tgt_part = (
+                                f"target={controller.last_target_cpu_workers} "
+                                if controller.last_target_cpu_workers is not None
+                                else ""
+                            )
                             print(
                                 f"SYNTH_PROGRESS phase=adapt workers={old_w}->{new_w} reason={adapt_reason} "
-                                f"load_ratio={ar.get('load_ratio')} vm_pressure={ar.get('vm_pressure_level')} "
+                                f"cpu_util={ar.get('cpu_util')} {ema_part}{ext_part}{tgt_part}"
+                                f"load_ratio={ar.get('load_ratio')} "
+                                f"vm_pressure={ar.get('vm_pressure_level')} "
                                 f"mem_avail_ratio={ar.get('mem_avail_ratio')}",
                                 flush=True,
                             )
@@ -11521,6 +14829,39 @@ def cmd_synth(
                                 flush=True,
                             )
                             last_log_ts = now_ts
+                    if controller.adaptive and not interrupted_by_signal and not paused_by_budget:
+                        now_live = time.monotonic()
+                        old_live_w = controller.current_workers
+                        new_live_w, live_reason = controller.sample_live(
+                            in_flight=len(in_flight),
+                            remaining=max(0, len(target_indices) - next_pos),
+                            now=now_live,
+                        )
+                        if live_reason:
+                            ar = controller.last_resources
+                            ema_part = (
+                                f"cpu_ema={controller._cpu_ema:.4f} "
+                                if controller._cpu_ema is not None
+                                else ""
+                            )
+                            ext_part = (
+                                f"ext_cores={controller.last_external_busy_cores:.2f} "
+                                if controller.last_external_busy_cores is not None
+                                else ""
+                            )
+                            tgt_part = (
+                                f"target={controller.last_target_cpu_workers} "
+                                if controller.last_target_cpu_workers is not None
+                                else ""
+                            )
+                            print(
+                                f"SYNTH_PROGRESS phase=adapt workers={old_live_w}->{new_live_w} reason={live_reason} "
+                                f"cpu_util={ar.get('cpu_util')} {ema_part}{ext_part}{tgt_part}"
+                                f"load_ratio={ar.get('load_ratio')} "
+                                f"vm_pressure={ar.get('vm_pressure_level')} "
+                                f"mem_avail_ratio={ar.get('mem_avail_ratio')}",
+                                flush=True,
+                            )
     except KeyboardInterrupt:
         if sorted_mutants:
             _flush_checkpoint(time.monotonic() - t_synth0, evaluated_now)
@@ -11547,6 +14888,26 @@ def cmd_synth(
         rows = [ckpt_results[mut_keys[i]] for i in target_indices if i in results_by_idx]
         hits = sum(row["verdict"] == "KILLED" for row in rows)
         errors = sum(row["verdict"] not in _SCORABLE_MUTANT_VERDICTS for row in rows)
+        screen_cal = dict(calibration)
+        screen_cal["screen_only"] = True
+        screen_cal["screen_evaluated"] = len(rows)
+        screen_cal["screen_target"] = len(target_indices)
+        screen_cal["screen_hits"] = hits
+        screen_cal["screen_deferred"] = len(rows) - hits - errors
+        screen_cal["screen_errors"] = errors
+        if (not ckpt_path.is_file()) or (cdir / ".osmp" / "counterexamples.json").exists():
+            _write_counterexamples(
+                cdir,
+                plan["change"],
+                base_commit,
+                plan_sha,
+                cand_sha,
+                cand_file_hashes,
+                [],
+                [],
+                screen_cal,
+                screen_only=True,
+            )
         report = [
             "SYNTH: SCREEN_ONLY",
             f"SCREEN_EVALUATED: {len(rows)}/{len(target_indices)} hits={hits} deferred={len(rows)-hits-errors} errors={errors}",
@@ -11689,6 +15050,12 @@ def cmd_synth(
         for h_idx, shunk in enumerate(mutatable_hunks):
             if shunk["file"] == mut["file"] and any(shunk["cand_start"] <= ln <= shunk["cand_end"] for ln in t_lines):
                 valid_covered_hunk_indices.add(h_idx)
+    for eq_mut in equiv_skipped_mutants:
+        t_lines = eq_mut.get("touched_lines") or [eq_mut["line"]]
+        valid_touched_by_file.setdefault(eq_mut["file"], set()).update(t_lines)
+        for h_idx, shunk in enumerate(mutatable_hunks):
+            if shunk["file"] == eq_mut["file"] and any(shunk["cand_start"] <= ln <= shunk["cand_end"] for ln in t_lines):
+                valid_covered_hunk_indices.add(h_idx)
 
     calibration["verdict_counts"] = verdict_counts
     calibration["mutants_total"] = len(sorted_mutants) + len(invalid_mutants_pre)
@@ -11700,7 +15067,7 @@ def cmd_synth(
         shunk for h_idx, shunk in enumerate(mutatable_hunks)
         if h_idx not in valid_covered_hunk_indices
     ]
-    if mutatable_hunks and (not valid_mutants_idx or uncovered_valid_hunks):
+    if mutatable_hunks and ((not valid_mutants_idx and not equiv_skipped_mutants) or uncovered_valid_hunks):
         calibration["mutants_killed"] = 0
         calibration["mutants_survived"] = 0
         calibration["mutation_kill_rate"] = 0.0
@@ -11778,10 +15145,10 @@ def cmd_synth(
     scorable_killed = sum(1 for idx in scorable_idx if results_by_idx[idx] == "KILLED")
     scorable_survived = sum(1 for idx in scorable_idx if results_by_idx[idx] == "SURVIVED")
     scorable_total = scorable_killed + scorable_survived
-    if not mutatable_hunks and not valid_mutants_idx:
+    if (not mutatable_hunks and not valid_mutants_idx) or (equiv_skipped_mutants and not valid_mutants_idx):
         kill_rate: float | None = None
         calibration["mutation_kill_rate"] = None
-        calibration["mutation_status"] = "NOT_APPLICABLE"
+        calibration["mutation_status"] = "EQUIVALENT_ONLY" if equiv_skipped_mutants else "NOT_APPLICABLE"
     else:
         kill_rate = (scorable_killed / scorable_total) if scorable_total > 0 else 0.0
         calibration["mutation_kill_rate"] = round(kill_rate, 4)
@@ -12039,7 +15406,10 @@ def cmd_synth(
                         return 1, lines, "\n".join(lines) + "\n"
 
     _save_synth_snapshots(eph_root, repo, cand_file_hashes)
-    _write_counterexamples(cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes, hard_blocks, counterexamples, calibration)
+    _write_counterexamples(
+        cdir, plan["change"], base_commit, plan_sha, cand_sha, cand_file_hashes,
+        hard_blocks, counterexamples, calibration, screen_only=False,
+    )
     record_attempt(cdir, "synth", True, f"counterexamples={len(counterexamples)}")
     ok(
         lines,
@@ -12106,15 +15476,19 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         ("mutant_prebuild", False),
     )
     seen_paths: set[Path] = set()
+    sym_script = None
     pbt_script = None
     mutator_script = None
+    chk_verify_scripts: list[Path] = []
     for role, is_v in named_roles:
         sp = _find_harness_script(harness_dir, role)
         if sp is None:
             continue
         seen_paths.add(sp.resolve())
         checked_scripts += 1
-        if role == "blind_pbt":
+        if role == "symptom_witness":
+            sym_script = sp
+        elif role == "blind_pbt":
             pbt_script = sp
         elif role == "diff_mutator":
             mutator_script = sp
@@ -12130,6 +15504,7 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
         if not vp.is_file() or vp.resolve() in seen_paths:
             continue
         seen_paths.add(vp.resolve())
+        chk_verify_scripts.append(vp)
         checked_scripts += 1
         is_fake, fake_reason = _is_fake_noop_script(vp)
         if is_fake:
@@ -12182,10 +15557,14 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
     mutatable_hunk_count = 0
     uncovered_hunk_count = 0
     uncovered_branch_count = 0
+    sanitized_assert_count = 0
 
     if mutator_script is not None and base_commit and dirs["tree_base"].is_dir():
         tree_base_proj = _worktree_project_root(dirs["tree_base"], repo)
-        diff_hunks, _new_files = _parse_unified0_diff(repo, base_commit, rel_cdir=rel_cdir)
+        chk_py_tree_cache: dict[str, ast.AST | None] = {}
+        diff_hunks, _new_files = _parse_unified0_diff(
+            repo, base_commit, rel_cdir=rel_cdir, py_tree_cache=chk_py_tree_cache
+        )
         mutatable_hunks: list[dict] = []
         inline_spans_by_file: dict[str, list[tuple[int, int]]] = {}
         for rel_file in sorted(diff_hunks.keys()):
@@ -12205,7 +15584,10 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                     mutatable_hunks.append(h)
         mutatable_hunk_count = len(mutatable_hunks)
         req_branches = _extract_production_diff_branches(
-            repo, mutatable_hunks, inline_test_spans_by_file=inline_spans_by_file
+            repo,
+            mutatable_hunks,
+            inline_test_spans_by_file=inline_spans_by_file,
+            py_tree_cache=chk_py_tree_cache,
         )
 
         chk_scratch = dirs["cache"] / f"check-scratch-{os.getpid()}"
@@ -12249,6 +15631,9 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                             bad += fail(lines, f"osmp:变异探针失格 manifest.json 非法: {exc} (✗R46)", "osmp:变异探针失格")
 
                     if raw_mutants is not None:
+                        chk_corpus = _build_verifier_assertion_corpus(
+                            chk_scratch_proj, chk_verify_scripts, sym_script=sym_script, pbt_script=pbt_script
+                        )
                         orig_cache: dict[str, tuple[bytes, str]] = {}
                         covered_hunks: set[int] = set()
                         valid_touched_by_file: dict[str, set[int]] = {}
@@ -12273,6 +15658,11 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                                 continue
                             if _is_test_file(mf) or (mf in inline_spans_by_file and _all_lines_in_spans(t_lines, inline_spans_by_file[mf])):
                                 continue
+                            raw_ea = str(m.get("expected_assertion") or "").strip()
+                            if raw_ea:
+                                _san_ea, was_san = _sanitize_mutant_expected_assertion(raw_ea, chk_corpus)
+                                if was_san:
+                                    sanitized_assert_count += 1
                             if mf not in orig_cache:
                                 tfp = chk_scratch_proj / mf
                                 ob = tfp.read_bytes() if tfp.is_file() else b""
@@ -12329,6 +15719,11 @@ def cmd_check_harness(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                 shutil.rmtree(chk_scratch, ignore_errors=True)
             if chk_mutants.exists():
                 shutil.rmtree(chk_mutants, ignore_errors=True)
+
+    if sanitized_assert_count > 0:
+        warnings.append(
+            f"NOTE: sanitized {sanitized_assert_count} unbound expected_assertion descriptions not present in verifiers"
+        )
 
     missing_proven_orders = _find_missing_proven_verify_orders(harness_dir, proven_orders_v3(cdir))
     if missing_proven_orders:
@@ -12909,6 +16304,10 @@ def check_fold_laws_ready(cdir: Path, repo: Path, plan: dict) -> tuple[bool, lis
     except (OSError, ValueError):
         return False, [".osmp/counterexamples.json 损坏"]
 
+    ce_cal = ce_data.get("calibration") if isinstance(ce_data.get("calibration"), dict) else {}
+    if ce_data.get("screen_only") is True or ce_cal.get("screen_only") is True:
+        return False, ["快筛结果携带 screen_only 水印，禁止折叠，请先运行不带 --screen 的完整 osmp synth"]
+
     plan_sha = plan_ir.semantic_hash(plan)
     human_ces = [c for c in (ce_data.get("counterexamples") or []) if _requires_blocking_closure(c)]
     rulings_file = cdir_p / ".osmp" / "rulings.json"
@@ -13176,14 +16575,21 @@ def _prune_entry_seeds(repo: Path, cand_graph: dict) -> None:
     seeds_file.write_text(json.dumps(pruned, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _should_use_model_fold(repo: Path, plan: dict, cdir: Path) -> bool:
-    if (repo / model_fold.MODEL_DIR_REL / "manifest.json").is_file():
-        return True
-    if plan_ir.plan_model_binding_of(plan) is not None:
-        return True
-    if (cdir / "model" / "delta.json").is_file():
-        return True
-    return False
+def _should_use_model_fold(
+    repo: Path,
+    plan: dict,
+    cdir: Path,
+    *,
+    bootstrap_model: bool = False,
+) -> bool:
+    has_binding = plan_ir.plan_model_binding_of(plan) is not None
+    has_delta = (cdir / "model" / "delta.json").is_file()
+    return model_fold.should_publish_persistent_model(
+        repo,
+        has_model_binding=has_binding,
+        has_change_delta=has_delta,
+        bootstrap_model=bootstrap_model,
+    )
 
 
 def _prepare_change_specs_for_publish(cdir: Path, repo: Path) -> tuple[Path | None, dict[str, str] | None]:
@@ -13305,7 +16711,7 @@ def _merge_change_specs(cdir: Path, repo: Path) -> None:
         shutil.copy2(spec_md, target)
 
 
-def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
+def cmd_fold(change_dir, repo_root=None, *, bootstrap_model: bool = False) -> tuple[int, list[str], str]:
     """执行 v3 包含式归档折叠：前置核验 -> 铁律内化验证 -> 定长状态折叠 -> 物理焚毁即焚沙箱与变更目录。"""
     import logical_view  # lazy import to avoid circular dependency
 
@@ -13330,21 +16736,23 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
     base_commit = str(lock.get("base_commit") or "").strip()
     plan_sha = lock_info["current_sha256"]
 
-    all_leaf_ids = set(plan_ir.leaf_graph(plan).keys())
-    proven_set = proven_leaves_v3(cdir)
-    if not all_leaf_ids.issubset(proven_set):
-        missing = sorted(all_leaf_ids - proven_set)
-        lines.append(f"FAIL osmp:尚有未证叶工单 {', '.join(missing)}，禁止折叠归档")
-        return 1, lines, "\n".join(lines) + "\n"
-
-    use_model_fold = _should_use_model_fold(repo, plan, cdir)
-    if use_model_fold:
-        pub_state = model_fold.inspect_publish_state(repo)
-        if pub_state.get("needs_recovery"):
-            lines.append(
-                f"FAIL osmp:模型发布待恢复 state={pub_state.get('state', '')} publish_id={pub_state.get('publish_id', '')}，请先恢复发布后再重试折叠（未清理变更与沙箱）"
-            )
-            return 1, lines, "\n".join(lines) + "\n"
+    ce_file_pre = cdir / ".osmp" / "counterexamples.json"
+    pre_allowed_files: set[str] = set()
+    if ce_file_pre.is_file():
+        try:
+            _ce_pre_obj = json.loads(ce_file_pre.read_text(encoding="utf-8"))
+            if isinstance(_ce_pre_obj, dict):
+                _pre_cal = _ce_pre_obj.get("calibration") if isinstance(_ce_pre_obj.get("calibration"), dict) else {}
+                if _ce_pre_obj.get("screen_only") is True or _pre_cal.get("screen_only") is True:
+                    lines.append(
+                        "FAIL osmp:快筛结果禁止折叠 .osmp/counterexamples.json 携带 screen_only 水印，请先运行不带 --screen 的完整 osmp synth 覆盖后方可折叠 (✗R25) [osmp:快筛结果禁止折叠]"
+                    )
+                    return 1, lines, "\n".join(lines) + "\n"
+        except (OSError, ValueError):
+            pass
+        _rdata_pre, _ = _load_valid_rulings_for_ce(cdir, plan_sha, ce_file_pre)
+        if isinstance(_rdata_pre, dict):
+            pre_allowed_files = _allowed_post_synth_files(list(_rdata_pre.get("rulings") or []))
 
     eph_root = ephemeral_root_of(repo, plan["change"])
     dirs = ensure_ephemeral_dirs(eph_root)
@@ -13355,6 +16763,31 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
     bad = 0
     bad += verify_tree_base_clean(dirs["tree_base"], base_commit, lines)
     bad += _check_resident_test_files(changed, plan, lines, repo=repo)
+    if bad != 0:
+        return 1, lines, "\n".join(lines) + "\n"
+
+    closure_rc, closure_lines, _proven_orders, proven_set = _verify_proven_write_surface_closure(
+        cdir,
+        plan,
+        repo,
+        base_commit,
+        rel_cdir=rel_cdir,
+        allow_extra_files=pre_allowed_files,
+        strict_unhashed_touches=True,
+        harness_dir=dirs["harness"],
+    )
+    if closure_rc != 0:
+        lines.extend(closure_lines)
+        return 1, lines, "\n".join(lines) + "\n"
+
+    use_model_fold = _should_use_model_fold(repo, plan, cdir, bootstrap_model=bootstrap_model)
+    if use_model_fold:
+        pub_state = model_fold.inspect_publish_state(repo)
+        if pub_state.get("needs_recovery"):
+            lines.append(
+                f"FAIL osmp:模型发布待恢复 state={pub_state.get('state', '')} publish_id={pub_state.get('publish_id', '')}，请先恢复发布后再重试折叠（未清理变更与沙箱）"
+            )
+            return 1, lines, "\n".join(lines) + "\n"
 
     ce_file = cdir / ".osmp" / "counterexamples.json"
     if not ce_file.is_file():
@@ -13597,6 +17030,7 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                         "osmp:探针脚本失格",
                     )
 
+    execution_receipts: list[dict] = []
     eff_cs = plan_ir.resolve_effective_core_suite(plan, repo_root=repo)
     if eff_cs is not None:
         ci_ok, ci_err = plan_ir.verify_core_suite_ci_wiring(eff_cs, repo)
@@ -13609,7 +17043,7 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                 "osmp:核心套件未接CI",
             )
         else:
-            cs_rc, cs_out, cs_err, _ = _run_core_suite_command(eff_cs["runner_command"], repo, eph_root)
+            cs_rc, cs_out, cs_err, cs_elapsed = _run_core_suite_command(eff_cs["runner_command"], repo, eph_root)
             if cs_rc != 0:
                 cs_msg = ((cs_err or "") + " " + (cs_out or "")).strip()[:260]
                 bad += fail(
@@ -13617,6 +17051,35 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                     f"osmp:核心套件回归未清 fold 阶段常驻核心端到端套件回归失败 (exit={cs_rc}): {cs_msg} (✗R46)",
                     "osmp:核心套件回归未清",
                 )
+            else:
+                cs_cmd_str = str(eff_cs.get("runner_command") or "").strip()
+                eph_str = str(eph_root.resolve())
+                if (
+                    cs_cmd_str
+                    and eph_str not in cs_cmd_str
+                    and "osmp-ephemeral" not in cs_cmd_str
+                    and (not rel_cdir or rel_cdir not in cs_cmd_str)
+                ):
+                    receipt_item: dict = {
+                        "command": cs_cmd_str,
+                        "command_sha256": hashlib.sha256(cs_cmd_str.encode("utf-8")).hexdigest(),
+                        "exit_code": 0,
+                        "executed_at": _utc_now(),
+                        "runner": "osmp-fold",
+                        "duration_sec": round(float(cs_elapsed), 4),
+                        "output_excerpt": ((cs_out or "") + (cs_err or "")).strip()[:400],
+                    }
+                    for raw_cp in (eff_cs.get("case_paths") or []):
+                        norm_cp = _norm_rel(str(raw_cp))
+                        if (
+                            norm_cp
+                            and (not rel_cdir or not norm_cp.startswith(rel_cdir + "/"))
+                            and (repo / norm_cp).is_file()
+                        ):
+                            receipt_item["path"] = norm_cp
+                            receipt_item["subject_sha256"] = _sha256_file(repo / norm_cp)
+                            break
+                    execution_receipts.append(receipt_item)
             if eff_cs.get("product_budgets"):
                 ce_cal = ce_data.get("calibration") if isinstance(ce_data.get("calibration"), dict) else {}
                 has_frozen_budgets = ("product_budgets" in ce_cal) or ("product_budgets_ok" in ce_cal)
@@ -13678,15 +17141,32 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
             return 1, lines, "\n".join(lines) + "\n"
 
         try:
-            delta, expected_base_revision = _resolve_fold_delta_and_base(repo, plan, cdir, base_model)
-            target_model = model_fold.apply_delta(
-                base_model,
-                delta,
-                root=repo,
-                strict_base_revision=True,
-                validate=True,
+            has_manifest = (repo / model_fold.MODEL_DIR_REL / "manifest.json").is_file()
+            has_change_delta = (cdir / "model" / "delta.json").is_file()
+            plan_binding = plan_ir.plan_model_binding_of(plan)
+            binding_delta = plan_binding.get("model_delta") if isinstance(plan_binding, dict) else None
+            has_binding_delta_ops = (
+                isinstance(binding_delta, dict)
+                and isinstance(binding_delta.get("operations"), list)
+                and bool(binding_delta["operations"])
             )
-        except (model_fold.StaleBaseRevisionError, model_fold.DeltaError, model_fold.ModelValidationError, OSError, ValueError) as exc:
+            if not has_manifest and bootstrap_model and not has_change_delta and not has_binding_delta_ops:
+                expected_base_revision = model_fold.compute_model_revision(base_model)
+                target_model = model_fold.build_bootstrap_target_model(
+                    repo,
+                    plan,
+                    execution_receipts=execution_receipts or None,
+                )
+            else:
+                delta, expected_base_revision = _resolve_fold_delta_and_base(repo, plan, cdir, base_model)
+                target_model = model_fold.apply_delta(
+                    base_model,
+                    delta,
+                    root=repo,
+                    strict_base_revision=True,
+                    validate=True,
+                )
+        except (model_fold.StaleBaseRevisionError, model_fold.DeltaError, model_fold.ModelValidationError, model_fold.PublishError, OSError, ValueError) as exc:
             lines.append(f"FAIL osmp:目标模型合成失败 {exc}，未清理变更与沙箱")
             return 1, lines, "\n".join(lines) + "\n"
 
@@ -13720,6 +17200,7 @@ def cmd_fold(change_dir, repo_root=None) -> tuple[int, list[str], str]:
                 specs_updates=specs_updates,
                 topology_snapshot=topo_snap,
                 entry_seeds=pruned_seeds,
+                execution_receipts=execution_receipts or None,
             )
         except (model_fold.PublishError, Exception) as exc:
             lines.append(f"FAIL osmp:模型发布失败 {exc}，未清理变更与沙箱")
@@ -13987,14 +17468,19 @@ def derive_v3_step_state(change_dir, repo_root=None) -> tuple[int, list[str], di
 
     cur_cand_sha = compute_cand_tree_sha256(repo, base_commit, exclude_rel_cdir=rel_cdir)
     need_synth = False
+    screen_only_active = False
     hard_blocks = []
     if not isinstance(ce_data, dict) or ce_data.get("plan_sha256") != plan_sha:
         need_synth = True
     else:
+        ce_cal_peek = ce_data.get("calibration") if isinstance(ce_data.get("calibration"), dict) else {}
+        if ce_data.get("screen_only") is True or ce_cal_peek.get("screen_only") is True:
+            need_synth = True
+            screen_only_active = True
         hard_blocks = list(ce_data.get("hard_blocks") or [])
         if hard_blocks:
             need_synth = True
-        else:
+        elif not screen_only_active:
             rdata_peek, _ = _load_valid_rulings_for_ce(cdir, plan_sha, ce_file)
             allowed_files = _allowed_post_synth_files(rdata_peek.get("rulings") or []) if isinstance(rdata_peek, dict) else set()
             drifts = _unexpected_post_synth_drifts(repo, tree_base_proj, base_commit, rel_cdir, ce_data, allowed_files)
@@ -14014,6 +17500,7 @@ def derive_v3_step_state(change_dir, repo_root=None) -> tuple[int, list[str], di
             "executor_role": "SUBAGENT",
             "recommended_subagent": "blind-adversary",
             "hard_blocks": hard_blocks,
+            "screen_only": screen_only_active,
             "missing_proven_verifiers": [wo_id for wo_id, _ in missing_proven],
         }
 

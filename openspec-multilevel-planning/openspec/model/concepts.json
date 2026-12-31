@@ -1,0 +1,404 @@
+[
+  {
+    "counterexample": "",
+    "domain": "01-discovery-state",
+    "evidence": [
+      "ev:source:discovery_engine",
+      "ev:test:test_v5_discovery_and_scoping-c0ea86472d"
+    ],
+    "example": "",
+    "id": "concept:domain:01-discovery-state",
+    "kind": "concept",
+    "principle": "禁止无目标反证广播推翻无关假设，禁止跨候选覆盖确认",
+    "problem": "",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:01-discovery-state",
+      "quote": "单文件收敛协作与探索推导核心，消除编译门禁与探索门禁分叉。先验证每个显式假设仍有效、对象确有交集，再原子更新。未指定目标可暂存待绑定，不能合入，附理由驳回除外。研究结论有文字不代表变更目标成立。纯探索证据不足继续探索，充分则交付报告。",
+      "source_kind": "plan_import"
+    },
+    "purpose": "重构探索状态机、反证作用域隔离、候选复合键确认、单一准备度门禁与反馈生命周期",
+    "related": [
+      "C1",
+      "C3",
+      "antipattern",
+      "claims",
+      "comments",
+      "discovery_engine",
+      "leaf",
+      "plan_compile",
+      "verdict",
+      "witness"
+    ],
+    "summary": "单文件收敛协作与探索推导核心，消除编译门禁与探索门禁分叉。先验证每个显式假设仍有效、对象确有交集，再原子更新。未指定目标可暂存待绑定，不能合入，附理由驳回除外。研究结论有文字不代表变更目标成立。纯探索证据不足继续探索，充分则交付报告。",
+    "title": "M1: 探索正向收敛、反证精确作用域与复合键确认闭环",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "",
+    "domain": "02-model-semantics",
+    "evidence": [
+      "ev:source:model_delta",
+      "ev:source:model_projection",
+      "ev:source:project_model",
+      "ev:test:test_v5_model_and_evidence-5f0876fcb1"
+    ],
+    "example": "",
+    "id": "concept:domain:02-model-semantics",
+    "kind": "concept",
+    "principle": "禁止把未执行脚本标为实测，禁止无关背景漂移无差别锁死局部变更",
+    "problem": "",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:02-model-semantics",
+      "quote": "自底向上依次推进模型真源、增量漂移与分层投影。匹配实际执行命令、参数与当前被测内容，缺失、失配或过期不得标记为已实测。",
+      "source_kind": "plan_import"
+    },
+    "purpose": "分离命令声明与实测回执、强化动态机制因果与异常恢复表达、按影响闭包分级代码漂移",
+    "related": [
+      "C2",
+      "model_delta",
+      "model_projection",
+      "project_model"
+    ],
+    "summary": "自底向上依次推进模型真源、增量漂移与分层投影。匹配实际执行命令、参数与当前被测内容，缺失、失配或过期不得标记为已实测。",
+    "title": "M2: 证据真实性分层、六层认知机制建模与影响域漂移分级",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "",
+    "domain": "03-review-workbench",
+    "evidence": [
+      "ev:source:logical_view",
+      "ev:source:osmp",
+      "ev:test:test_v5_review_and_decision_loop-3432600e7b"
+    ],
+    "example": "",
+    "id": "concept:domain:03-review-workbench",
+    "kind": "concept",
+    "principle": "禁止服务端硬覆盖前端候选标识，禁止跨候选混杂反馈历史或截断关键原话",
+    "problem": "",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:03-review-workbench",
+      "quote": "先完成视图工作台与锁状态识别，再统一接入控制器与本地回环审阅服务。反馈按候选和对象共同定位。仅当前候选及明确全局的阻塞反馈参与准备度判断。",
+      "source_kind": "plan_import"
+    },
+    "purpose": "重构首屏决策摘要与三态审阅界面，打通多候选实时切换、原位拍板取舍、反馈闭环及命令行入口",
+    "related": [
+      "C4",
+      "logical_view",
+      "osmp"
+    ],
+    "summary": "先完成视图工作台与锁状态识别，再统一接入控制器与本地回环审阅服务。反馈按候选和对象共同定位。仅当前候选及明确全局的阻塞反馈参与准备度判断。",
+    "title": "M3: 三态审阅工作台重构、多候选切换对比与原位决策回流",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "",
+    "domain": "04-fold-and-docs",
+    "evidence": [
+      "ev:doc:SKILL-0e95f5a366",
+      "ev:doc:commands-6c047b3236",
+      "ev:source:model_fold",
+      "ev:test:test_v5_persistence_and_evolution-fa988bab80"
+    ],
+    "example": "",
+    "id": "concept:domain:04-fold-and-docs",
+    "kind": "concept",
+    "principle": "禁止在长期模型中残留临时沙箱路径，禁止文档口径与真实命令参数脱节",
+    "problem": "",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:04-fold-and-docs",
+      "quote": "保证每次折叠都让长期模型的实测证据真实增长且崩溃可幂等恢复。只晋升本次实际执行且身份匹配的证据。回读时核对原命令、回执摘要及分级。",
+      "source_kind": "plan_import"
+    },
+    "purpose": "在原子折叠发布中回写实测执行回执、验证六阶段故障恢复并同步技能主文档与命令参考",
+    "related": [
+      "model_fold"
+    ],
+    "summary": "保证每次折叠都让长期模型的实测证据真实增长且崩溃可幂等恢复。只晋升本次实际执行且身份匹配的证据。回读时核对原命令、回执摘要及分级。",
+    "title": "M4: 折叠期实测回执回写、跨轮恢复与技能规约同步",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "",
+    "domain": "05-engine-hardening",
+    "evidence": [
+      "ev:source:ephemeral_engine",
+      "ev:source:plan_ir",
+      "ev:test:test_v5_battle_hardening-dc82e70e45"
+    ],
+    "example": "",
+    "id": "concept:domain:05-engine-hardening",
+    "kind": "concept",
+    "principle": "禁止越出已签模块前缀免重签扩写面，禁止快筛结果冒充折叠放行凭据，禁止盲审契约泄露候选源码",
+    "problem": "",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:05-engine-hardening",
+      "quote": "针对实战百工单与六千变异体反馈一次性根治重签摩擦、后门漏检与长尾耗时。重签后先复现六项语义反例，再修复并复验。逐单核对全部 16 份源码和验证脚本凭证，优先复验 02.3、03.1–03.3、04.2、05.2、05.3，其他变动项同样重验，禁止直接刷新摘要。基线仅在候选、基线提交、计划、脚本、依赖、环境和策略一致且无预构建副作用时复用。跨作用域差异回退全文分析，禁写字节码并防止读取过期缓存。macOS 与 Linux 采样 CPU 时间差和内存压力，采样不可用时保守回退。空闲有积压时定时补位，单个慢样本不能触发连续降档，持续超限或超时才退避。按八成相对资源预算调节。固定同机同差异各测三轮，分列冷启动与续跑中位数、吞吐、P90 和并发轨迹。目标为静态分析低于 3 秒，check-harness 低于 20 秒，12 核空闲机有积压时观察 6–9 并发及 65%–80% CPU，不写死并发。等价去噪须留依据并保留每个差异块与分支，快筛仅定位漏测，全量复验后才能折叠。",
+      "source_kind": "plan_import"
+    },
+    "purpose": "解耦高层架构锁与模块内叶写面微调、补齐合成与折叠期写面闭合校验、解决大变更变异耗时与多行预算摩擦",
+    "related": [
+      "C5",
+      "C6",
+      "ephemeral_engine",
+      "plan_ir"
+    ],
+    "summary": "针对实战百工单与六千变异体反馈一次性根治重签摩擦、后门漏检与长尾耗时。重签后先复现六项语义反例，再修复并复验。逐单核对全部 16 份源码和验证脚本凭证，优先复验 02.3、03.1–03.3、04.2、05.2、05.3，其他变动项同样重验，禁止直接刷新摘要。基线仅在候选、基线提交、计划、脚本、依赖、环境和策略一致且无预构建副作用时复用。跨作用域差异回退全文分析，禁写字节码并防止读取过期缓存。macOS 与 Linux 采样 CPU 时间差和内存压力，采样不可用时保守回退。空闲有积压时定时补位，单个慢样本不能触发连续降档，持续超限或超时才退避。按八成相对资源预算调节。固定同机同差异各测三轮，分列冷启动与续跑中位数、吞吐、P90 和并发轨迹。目标为静态分析低于 3 秒，check-harness 低于 20 秒，12 核空闲机有积压时观察 6–9 并发及 65%–80% CPU，不写死并发。等价去噪须留依据并保留每个差异块与分支，快筛仅定位漏测，全量复验后才能折叠。",
+    "title": "M5: 实战引擎硬化——模块内叶修订免重签、写面闭合、大变更分层封顶与盲审契约导出",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "实施期模块内补拆叶免重签、快筛模式或折叠回写是否会绕过架构契约锁、放行未全量验证变更或在长期模型中残留临时沙箱路径？",
+    "domain": "01-discovery-state",
+    "evidence": [],
+    "example": "",
+    "id": "concept:quote:S1",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#symptom.user_quotes[0]",
+      "quote": "关注探索过程、审阅界面和建模情况，这部分是V5的核心；空输入或假设全部推翻不能直接进入可编译，无目标反证不能推翻全部无关假设，且变更期协作文件分裂在嵌套子目录、新变更未继承基线模型认知",
+      "source_kind": "user_quote"
+    },
+    "purpose": "回归 OpenSpec 承载持续建模、Archify 承载全原生多图表渲染的分权架构，统一变更协作目录与模型计划同源投影，打通正向探索收敛、五档真实证据、极薄审阅回流闭环与跨轮实测回写自举，并无损根治百工单大变更拆叶重签摩擦、写面闭合漏检、六千变异体耗时与多行预算受阻问题",
+    "related": [
+      "01-discovery-state",
+      "03-review-workbench",
+      "04-fold-and-docs"
+    ],
+    "summary": "关注探索过程、审阅界面和建模情况，这部分是V5的核心；空输入或假设全部推翻不能直接进入可编译，无目标反证不能推翻全部无关假设，且变更期协作文件分裂在嵌套子目录、新变更未继承基线模型认知",
+    "title": "S1",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "实施期模块内补拆叶免重签、快筛模式或折叠回写是否会绕过架构契约锁、放行未全量验证变更或在长期模型中残留临时沙箱路径？",
+    "domain": "02-model-semantics",
+    "evidence": [],
+    "example": "",
+    "id": "concept:quote:S2",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#symptom.user_quotes[1]",
+      "quote": "导入计划或扫描模型时脚本只要在盘就被标为实测，容易误导判断，需区分文件存在、代码推断与真实运行验证",
+      "source_kind": "user_quote"
+    },
+    "purpose": "回归 OpenSpec 承载持续建模、Archify 承载全原生多图表渲染的分权架构，统一变更协作目录与模型计划同源投影，打通正向探索收敛、五档真实证据、极薄审阅回流闭环与跨轮实测回写自举，并无损根治百工单大变更拆叶重签摩擦、写面闭合漏检、六千变异体耗时与多行预算受阻问题",
+    "related": [
+      "02-model-semantics",
+      "04-fold-and-docs"
+    ],
+    "summary": "导入计划或扫描模型时脚本只要在盘就被标为实测，容易误导判断，需区分文件存在、代码推断与真实运行验证",
+    "title": "S2",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "实施期模块内补拆叶免重签、快筛模式或折叠回写是否会绕过架构契约锁、放行未全量验证变更或在长期模型中残留临时沙箱路径？",
+    "domain": "01-discovery-state",
+    "evidence": [],
+    "example": "",
+    "id": "concept:quote:S3",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#symptom.user_quotes[2]",
+      "quote": "局部确认与反馈历史缺少候选隔离，探索到计划编译缺少官方命令与签核期模型门禁联检，导致探索与编译签核脱钩",
+      "source_kind": "user_quote"
+    },
+    "purpose": "回归 OpenSpec 承载持续建模、Archify 承载全原生多图表渲染的分权架构，统一变更协作目录与模型计划同源投影，打通正向探索收敛、五档真实证据、极薄审阅回流闭环与跨轮实测回写自举，并无损根治百工单大变更拆叶重签摩擦、写面闭合漏检、六千变异体耗时与多行预算受阻问题",
+    "related": [
+      "01-discovery-state",
+      "02-model-semantics",
+      "03-review-workbench",
+      "05-engine-hardening"
+    ],
+    "summary": "局部确认与反馈历史缺少候选隔离，探索到计划编译缺少官方命令与签核期模型门禁联检，导致探索与编译签核脱钩",
+    "title": "S3",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "实施期模块内补拆叶免重签、快筛模式或折叠回写是否会绕过架构契约锁、放行未全量验证变更或在长期模型中残留临时沙箱路径？",
+    "domain": "01-discovery-state",
+    "evidence": [],
+    "example": "",
+    "id": "concept:quote:S4",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#symptom.user_quotes[3]",
+      "quote": "按照预期 OpenSpec 应当承载建模、Archify 承载渲染，从零差异只是迭代特例；但现状把场景与机制压成呆板文字表格，并在视图层越界手搓上千行双轨前端外壳，缺少原位决策闭环与跨轮实测回写自举",
+      "source_kind": "user_quote"
+    },
+    "purpose": "回归 OpenSpec 承载持续建模、Archify 承载全原生多图表渲染的分权架构，统一变更协作目录与模型计划同源投影，打通正向探索收敛、五档真实证据、极薄审阅回流闭环与跨轮实测回写自举，并无损根治百工单大变更拆叶重签摩擦、写面闭合漏检、六千变异体耗时与多行预算受阻问题",
+    "related": [
+      "01-discovery-state",
+      "02-model-semantics",
+      "03-review-workbench",
+      "04-fold-and-docs"
+    ],
+    "summary": "按照预期 OpenSpec 应当承载建模、Archify 承载渲染，从零差异只是迭代特例；但现状把场景与机制压成呆板文字表格，并在视图层越界手搓上千行双轨前端外壳，缺少原位决策闭环与跨轮实测回写自举",
+    "title": "S4",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "实施期模块内补拆叶免重签、快筛模式或折叠回写是否会绕过架构契约锁、放行未全量验证变更或在长期模型中残留临时沙箱路径？",
+    "domain": "03-review-workbench",
+    "evidence": [],
+    "example": "",
+    "id": "concept:quote:S5",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#symptom.user_quotes[4]",
+      "quote": "实战补接线文件时因单叶多文件与签字锁反复拆叶重签五次，同时合成阶段未复验已证工单文件哈希存在绕锁落盘隐患",
+      "source_kind": "user_quote"
+    },
+    "purpose": "回归 OpenSpec 承载持续建模、Archify 承载全原生多图表渲染的分权架构，统一变更协作目录与模型计划同源投影，打通正向探索收敛、五档真实证据、极薄审阅回流闭环与跨轮实测回写自举，并无损根治百工单大变更拆叶重签摩擦、写面闭合漏检、六千变异体耗时与多行预算受阻问题",
+    "related": [
+      "03-review-workbench",
+      "04-fold-and-docs",
+      "05-engine-hardening"
+    ],
+    "summary": "实战补接线文件时因单叶多文件与签字锁反复拆叶重签五次，同时合成阶段未复验已证工单文件哈希存在绕锁落盘隐患",
+    "title": "S5",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "实施期模块内补拆叶免重签、快筛模式或折叠回写是否会绕过架构契约锁、放行未全量验证变更或在长期模型中残留临时沙箱路径？",
+    "domain": "04-fold-and-docs",
+    "evidence": [],
+    "example": "",
+    "id": "concept:quote:S6",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#symptom.user_quotes[5]",
+      "quote": "六千变异体试跑预计耗时六点二天且必须靠能力升级而非漏检降级解决，需剪除无关验证脚本、豁免哨兵错误纯文案等价变异、按八成纯相对资源自适应恢复并发，并解决多行预算清单被拒与盲审脱敏契约缺失",
+      "source_kind": "user_quote"
+    },
+    "purpose": "回归 OpenSpec 承载持续建模、Archify 承载全原生多图表渲染的分权架构，统一变更协作目录与模型计划同源投影，打通正向探索收敛、五档真实证据、极薄审阅回流闭环与跨轮实测回写自举，并无损根治百工单大变更拆叶重签摩擦、写面闭合漏检、六千变异体耗时与多行预算受阻问题",
+    "related": [
+      "04-fold-and-docs",
+      "05-engine-hardening"
+    ],
+    "summary": "六千变异体试跑预计耗时六点二天且必须靠能力升级而非漏检降级解决，需剪除无关验证脚本、豁免哨兵错误纯文案等价变异、按八成纯相对资源自适应恢复并发，并解决多行预算清单被拒与盲审脱敏契约缺失",
+    "title": "S6",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "",
+    "domain": "01-discovery-state",
+    "evidence": [],
+    "example": "",
+    "id": "concept:walkthrough:1",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#design_brief.conceptual_architecture.walkthrough[0]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "purpose": "以持久项目模型为唯一工程语义真源，变更计划作为模型上的局部增量特例；投影层按认知问题栈输出 Archify 原生多图表文档，审阅层仅保留极薄回流动作桥接，执行与折叠层保障模块内低摩擦演进、无损高信噪比对抗验证与实测认知沉淀。",
+    "related": [],
+    "summary": "新变更在统一目录启动并自动加载基线未知域与决策失效预警，代码可自证项由代理自行核实，反证严格限缩于绑定假设，直至收敛出有效候选增量。",
+    "title": "继承基线认知与精确反证探索",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "",
+    "domain": "01-discovery-state",
+    "evidence": [],
+    "example": "",
+    "id": "concept:walkthrough:2",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#design_brief.conceptual_architecture.walkthrough[1]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "purpose": "以持久项目模型为唯一工程语义真源，变更计划作为模型上的局部增量特例；投影层按认知问题栈输出 Archify 原生多图表文档，审阅层仅保留极薄回流动作桥接，执行与折叠层保障模块内低摩擦演进、无损高信噪比对抗验证与实测认知沉淀。",
+    "related": [],
+    "summary": "投影器按读者认知顺序输出能力层级树、一跳超集架构图、运行场景时序分叉与状态机恢复图，点击节点直达源码证据，审阅者在极薄动作坞直接切换候选并拍板取舍。",
+    "title": "全原生多图表审阅与原位拍板",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "",
+    "domain": "01-discovery-state",
+    "evidence": [],
+    "example": "",
+    "id": "concept:walkthrough:3",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#design_brief.conceptual_architecture.walkthrough[2]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "purpose": "以持久项目模型为唯一工程语义真源，变更计划作为模型上的局部增量特例；投影层按认知问题栈输出 Archify 原生多图表文档，审阅层仅保留极薄回流动作桥接，执行与折叠层保障模块内低摩擦演进、无损高信噪比对抗验证与实测认知沉淀。",
+    "related": [],
+    "summary": "确认候选后一键编译为携带模型修订绑定的执行计划；签核期持续联检模型准备度，一旦新增未决反馈或切换候选即自动阻断旧计划盲签。",
+    "title": "模型绑定编译与签核期一致性联检",
+    "tradeoffs": ""
+  },
+  {
+    "counterexample": "",
+    "domain": "01-discovery-state",
+    "evidence": [],
+    "example": "",
+    "id": "concept:walkthrough:4",
+    "kind": "concept",
+    "principle": "",
+    "problem": "现有实现偏离了建模与渲染分权初心：变更协作目录嵌套分裂，模型投影把运行机制压成文字表格并手搓双轨前端外壳，探索与计划签核存在脱钩断崖；且实战大变更面临补接线反复重签与数千变异体串行空跑无关脚本导致耗时数天的瓶颈。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#design_brief.conceptual_architecture.walkthrough[3]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "purpose": "以持久项目模型为唯一工程语义真源，变更计划作为模型上的局部增量特例；投影层按认知问题栈输出 Archify 原生多图表文档，审阅层仅保留极薄回流动作桥接，执行与折叠层保障模块内低摩擦演进、无损高信噪比对抗验证与实测认知沉淀。",
+    "related": [],
+    "summary": "实施期模块内补拆叶免重签，合成期强验写面闭合、剪除无关脚本与哨兵文案等价变异并按相对资源弹性并发；折叠期原子回写实测回执或完成首次模型自举。",
+    "title": "无损提速对抗合成与实测认知折叠",
+    "tradeoffs": ""
+  }
+]

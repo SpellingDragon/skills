@@ -1,0 +1,215 @@
+[
+  {
+    "components": [
+      "discovery_engine",
+      "model_delta",
+      "plan_ir"
+    ],
+    "contracts": [
+      "C1",
+      "C3"
+    ],
+    "decisions": [
+      "ADR-1",
+      "ADR-2",
+      "ADR-3"
+    ],
+    "diagram_ref": "",
+    "domain": "01-discovery-state",
+    "evidence": [
+      "ev:cmd:C1",
+      "ev:cmd:C3",
+      "ev:source:discovery_engine",
+      "ev:source:model_delta",
+      "ev:source:plan_ir",
+      "ev:topology:main"
+    ],
+    "exceptions": [
+      {
+        "disk": "未绑定目标的无作用域反证拒绝静默合入，原协作文件保持不变",
+        "memory": "抛出明确错误码且不污染内存假设列表",
+        "retry": "补充目标假设标识或显式驳回理由后可幂等重试合入",
+        "transition": "T-SCOPED-REFUTE"
+      },
+      {
+        "disk": "任一门禁不满足时拒绝写出失真计划文件",
+        "memory": "返回结构化阻断原因列表且步进器与编译器结论完全一致",
+        "retry": "消除对应漂移、冲突或过期确认后重新求值即收敛",
+        "transition": "T-CONVERGE-COMPILE"
+      }
+    ],
+    "failure_post": [
+      {
+        "disk": "未绑定目标的无作用域反证拒绝静默合入，原协作文件保持不变",
+        "memory": "抛出明确错误码且不污染内存假设列表",
+        "retry": "补充目标假设标识或显式驳回理由后可幂等重试合入",
+        "transition": "T-SCOPED-REFUTE"
+      },
+      {
+        "disk": "任一门禁不满足时拒绝写出失真计划文件",
+        "memory": "返回结构化阻断原因列表且步进器与编译器结论完全一致",
+        "retry": "消除对应漂移、冲突或过期确认后重新求值即收敛",
+        "transition": "T-CONVERGE-COMPILE"
+      }
+    ],
+    "id": "SM-EXPLORATION-CONVERGENCE",
+    "invariant_refs": [],
+    "invariants": [
+      "空输入、假设全被推翻、存在未决反证挑战或缺少有效目标增量时，可编译标志恒为假",
+      "无作用域反证在显式绑定目标前不得自动改写任何无关假设或确认状态"
+    ],
+    "kind": "mechanism",
+    "mechanism_kind": "state_machine",
+    "participants": [
+      "discovery_engine",
+      "model_delta",
+      "plan_ir"
+    ],
+    "preconditions": "",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#core_logic.state_machines[0]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "recovery_strategy": "T-SCOPED-REFUTE: 补充目标假设标识或显式驳回理由后可幂等重试合入 / 未绑定目标的无作用域反证拒绝静默合入，原协作文件保持不变; T-CONVERGE-COMPILE: 消除对应漂移、冲突或过期确认后重新求值即收敛 / 任一门禁不满足时拒绝写出失真计划文件",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH",
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "states": [
+      "EXPLORATION_REQUIRED",
+      "RESEARCH_IN_PROGRESS",
+      "PENDING_RESEARCH_MERGE",
+      "CHALLENGED_HYPOTHESIS_UNRESOLVED",
+      "TARGET_DELTA_REQUIRED",
+      "WAITING_DECISION",
+      "RECONFIRMATION_REQUIRED",
+      "DRIFT_REVIEW_REQUIRED",
+      "EXPLORATION_COMPLETE",
+      "READY_TO_COMPILE"
+    ],
+    "steps": [
+      "PENDING_RESEARCH_MERGE --[合入携带有效反证的研究记录]--> CHALLENGED_HYPOTHESIS_UNRESOLVED",
+      "WAITING_DECISION --[完成阻塞取舍拍板与选定候选局部确认]--> READY_TO_COMPILE"
+    ],
+    "title": "协作探索与决策收敛状态机",
+    "transitions": [
+      {
+        "action": "仅标记命中假设受挑战并阻断计划编译，保留其余无关假设有效",
+        "event": "合入携带有效反证的研究记录",
+        "failure_post": {
+          "disk": "未绑定目标的无作用域反证拒绝静默合入，原协作文件保持不变",
+          "memory": "抛出明确错误码且不污染内存假设列表",
+          "retry": "补充目标假设标识或显式驳回理由后可幂等重试合入"
+        },
+        "from_state": "PENDING_RESEARCH_MERGE",
+        "guard": "反证绑定的每个假设均有效或指定对象确实命中有效假设，且反证尚未替换或驳回",
+        "id": "T-SCOPED-REFUTE",
+        "leaves": [
+          "01-discovery-state#01.1"
+        ],
+        "op": "add",
+        "to_state": "CHALLENGED_HYPOTHESIS_UNRESOLVED"
+      },
+      {
+        "action": "单一准备度门禁放行编译并生成模型绑定摘要",
+        "event": "完成阻塞取舍拍板与选定候选局部确认",
+        "failure_post": {
+          "disk": "任一门禁不满足时拒绝写出失真计划文件",
+          "memory": "返回结构化阻断原因列表且步进器与编译器结论完全一致",
+          "retry": "消除对应漂移、冲突或过期确认后重新求值即收敛"
+        },
+        "from_state": "WAITING_DECISION",
+        "guard": "非纯探索模式，存在有效目标增量，当前候选确认有效，无适用的阻塞反馈、未决反证或影响域漂移",
+        "id": "T-CONVERGE-COMPILE",
+        "leaves": [
+          "01-discovery-state#01.1",
+          "02-model-semantics#02.2",
+          "05-engine-hardening#05.1"
+        ],
+        "op": "modify",
+        "to_state": "READY_TO_COMPILE"
+      }
+    ],
+    "trigger": "合入携带有效反证的研究记录",
+    "verification": [
+      "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+      "python3 -B -m unittest tests.test_v5_discovery_and_scoping"
+    ]
+  },
+  {
+    "components": [
+      "discovery_engine",
+      "model_delta",
+      "osmp",
+      "plan_ir"
+    ],
+    "contracts": [
+      "C1",
+      "C3",
+      "C4"
+    ],
+    "decisions": [
+      "ADR-1",
+      "ADR-2",
+      "ADR-3"
+    ],
+    "diagram_ref": "SM-EXPLORATION-CONVERGENCE",
+    "domain": "01-discovery-state",
+    "evidence": [
+      "ev:cmd:C1",
+      "ev:cmd:C3",
+      "ev:cmd:C4",
+      "ev:source:discovery_engine",
+      "ev:source:model_delta",
+      "ev:source:osmp",
+      "ev:source:plan_ir",
+      "ev:topology:main"
+    ],
+    "exceptions": [],
+    "failure_post": [],
+    "id": "algo:ALG-CONVERGENCE",
+    "invariant_refs": [],
+    "invariants": [
+      "探索、审阅、编译与签核共享唯一准备度真源；他方候选确认绝不跨候选覆盖或借用，未收敛模型绝不放行旧计划签字。"
+    ],
+    "kind": "mechanism",
+    "mechanism_kind": "algorithm",
+    "participants": [
+      "discovery_engine",
+      "model_delta",
+      "osmp",
+      "plan_ir"
+    ],
+    "preconditions": "已加载基线持久模型、统一变更模型目录候选集合、协作记录与工作树代码漂移报告。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#design_brief.core_algorithms[0]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "recovery_strategy": "",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH",
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "states": [],
+    "steps": [
+      "自动归位历史嵌套协作目录并注入基线未知域、历史决策失效条件与未实测契约缺口。",
+      "合并内存与磁盘候选并拦截同名摘要冲突，按候选加对象复合键独立评估局部确认新鲜度。",
+      "结合反向影响闭包将代码漂移分级为变更影响域阻断项与无关背景告警项。",
+      "在步进、审阅、模型编译及计划签核四处统一核验无未决反证、无阻塞取舍且选定候选目标增量有效。"
+    ],
+    "title": "跨会话认知继承、单一准备度收敛与编译签核联检",
+    "transitions": [],
+    "trigger": "",
+    "verification": [
+      "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+      "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+      "python3 -B -m unittest tests.test_v5_review_and_decision_loop"
+    ]
+  }
+]

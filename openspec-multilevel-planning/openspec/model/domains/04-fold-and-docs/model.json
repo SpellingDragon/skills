@@ -1,0 +1,97 @@
+{
+  "capability": "persistent-evolution",
+  "components": [
+    "model_fold"
+  ],
+  "concepts": [
+    "concept:domain:04-fold-and-docs",
+    "concept:quote:S6"
+  ],
+  "contracts": [],
+  "decisions": [],
+  "depends_on": [],
+  "design_notes": "保证每次折叠都让长期模型的实测证据真实增长且崩溃可幂等恢复。只晋升本次实际执行且身份匹配的证据。回读时核对原命令、回执摘要及分级。",
+  "evidence": [
+    "ev:doc:SKILL-0e95f5a366",
+    "ev:doc:commands-6c047b3236",
+    "ev:source:model_fold",
+    "ev:test:test_v5_persistence_and_evolution-fa988bab80"
+  ],
+  "forbidden": "禁止在长期模型中残留临时沙箱路径，禁止文档口径与真实命令参数脱节",
+  "id": "04-fold-and-docs",
+  "interface": "model_fold.writeback_execution_receipts / publish_model",
+  "kind": "domain",
+  "leaves": [
+    {
+      "depends_on": [
+        "02-model-semantics#02.2"
+      ],
+      "goal": "支持折叠发布时将实测通过命令回执归一化回写至持久模型、支持受控首次模型自举且不污染纯拓扑极简仓库，并覆盖六阶段故障恢复校验。按命令及被测内容精确匹配，禁止按同路径或契约标识覆盖不同命令的证据",
+      "id": "04-fold-and-docs#04.1",
+      "symptom_ids": [
+        "S2",
+        "S4"
+      ],
+      "touches": [
+        "scripts/model_fold.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "03-review-workbench#03.2"
+      ],
+      "goal": "同步更新技能主规约中的建模与 Archify 多图表分权渲染、统一变更目录、探索编译签核联检、证据五档分层、原位决策闭环、叶写面免重签与无损对抗提速规范。明确反证绑定、纯探索边界及可信回执规则",
+      "id": "04-fold-and-docs#04.2",
+      "symptom_ids": [
+        "S1",
+        "S4",
+        "S5",
+        "S6"
+      ],
+      "touches": [
+        "SKILL.md"
+      ]
+    },
+    {
+      "depends_on": [
+        "03-review-workbench#03.2"
+      ],
+      "goal": "同步更新命令参考手册中的 model compile/explore-plan/feedback-resolve、amend-leaves、折叠 --bootstrap-model、多行预算清单、盲审脱敏契约与 doctor 副本自检说明。补充复验、快筛与正式合成、冷启动与断点续跑对照步骤",
+      "id": "04-fold-and-docs#04.3",
+      "symptom_ids": [
+        "S4",
+        "S5",
+        "S6"
+      ],
+      "touches": [
+        "references/commands.md"
+      ]
+    },
+    {
+      "depends_on": [
+        "03-review-workbench#03.2",
+        "04-fold-and-docs#04.1"
+      ],
+      "goal": "补齐跨会话认知继承与六步演进回放、实测回执折叠回写、受控首次模型自举与六阶段中断恢复集成测试套件。同文件仅执行 create 时 delete 仍为未实测，验证重放、恢复与跨轮继承均不串用回执",
+      "id": "04-fold-and-docs#04.4",
+      "symptom_ids": [
+        "S2",
+        "S4"
+      ],
+      "touches": [
+        "tests/test_v5_persistence_and_evolution.py"
+      ]
+    }
+  ],
+  "milestone": "M4: 折叠期实测回执回写、跨轮恢复与技能规约同步",
+  "provenance": {
+    "confidence": "high",
+    "contributor": "plan-import",
+    "origin": "openspec/changes/delta-import/plan.json#domains[3]",
+    "quote": "在原子折叠发布中回写实测执行回执、验证六阶段故障恢复并同步技能主文档与命令参考",
+    "source_kind": "plan_import"
+  },
+  "responsibility": "在原子折叠发布中回写实测执行回执、验证六阶段故障恢复并同步技能主文档与命令参考",
+  "specs": [],
+  "title": "M4: 折叠期实测回执回写、跨轮恢复与技能规约同步"
+}

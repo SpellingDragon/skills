@@ -1,0 +1,254 @@
+[
+  {
+    "capability": "discovery-collaboration",
+    "command": "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+    "components": [
+      "discovery_engine"
+    ],
+    "decisions": [
+      "ADR-1"
+    ],
+    "domain": "01-discovery-state",
+    "evidence": [
+      "ev:cmd:C1",
+      "ev:source:discovery_engine",
+      "ev:topology:main"
+    ],
+    "forbid": "-",
+    "id": "C1",
+    "kind": "constraint",
+    "leaf": "01-discovery-state#01.1",
+    "mechanisms": [
+      "SM-EXPLORATION-CONVERGENCE",
+      "algo:ALG-CONVERGENCE"
+    ],
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[0]",
+      "quote": "协作产物统一落于变更 model 目录并挂载基线认知继承，未成立有效目标前严禁返回 READY_TO_COMPILE，且无作用域反证绝不广播污染无关假设。登记与合入均须拒绝无效绑定，否定性研究结论不能独立构成目标，纯探索永不进入编译态",
+      "source_kind": "plan_import"
+    },
+    "require": "-",
+    "rule_kind": "MUST",
+    "scenarios": [
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "test": "test_v5_discovery_and_scoping",
+    "then": "协作产物统一落于变更 model 目录并挂载基线认知继承，未成立有效目标前严禁返回 READY_TO_COMPILE，且无作用域反证绝不广播污染无关假设。登记与合入均须拒绝无效绑定，否定性研究结论不能独立构成目标，纯探索永不进入编译态",
+    "title": "统一协作目录、跨会话认知继承与正向探索精确反证收敛",
+    "when": "保存协作状态、基于非空基线初始化变更，或遇到空记录、假设全灭、无作用域反证与未决反证挑战",
+    "witness": "test"
+  },
+  {
+    "capability": "project-modeling",
+    "command": "python3 -B -m unittest tests.test_v5_model_and_evidence",
+    "components": [
+      "project_model"
+    ],
+    "decisions": [
+      "ADR-2"
+    ],
+    "domain": "02-model-semantics",
+    "evidence": [
+      "ev:cmd:C2",
+      "ev:source:project_model",
+      "ev:topology:main"
+    ],
+    "forbid": "-",
+    "id": "C2",
+    "kind": "constraint",
+    "leaf": "02-model-semantics#02.1",
+    "mechanisms": [
+      "SM-EXEC-AND-FOLD",
+      "algo:ALG-ARCHIFY-PROJECTION"
+    ],
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[1]",
+      "quote": "无回执命令必标为 inferred/command_declared，投影文档原生内嵌 tree/architecture/sequence/lifecycle 等多类 Archify 图表与 metric 证据块且节点绑定源码引用。实测要求整数退出码为零且命令与被测内容摘要均完整匹配",
+      "source_kind": "plan_import"
+    },
+    "require": "-",
+    "rule_kind": "MUST",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH"
+    ],
+    "test": "test_v5_model_and_evidence",
+    "then": "无回执命令必标为 inferred/command_declared，投影文档原生内嵌 tree/architecture/sequence/lifecycle 等多类 Archify 图表与 metric 证据块且节点绑定源码引用。实测要求整数退出码为零且命令与被测内容摘要均完整匹配",
+    "title": "五档证据真实性分层、Archify 原生多图表同源投影与质量审计",
+    "when": "导入未执行契约命令、投影含领域场景与状态机的项目模型或将变更计划按模型增量同源投影",
+    "witness": "test"
+  },
+  {
+    "capability": "discovery-collaboration",
+    "command": "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+    "components": [
+      "plan_ir"
+    ],
+    "decisions": [
+      "ADR-1",
+      "ADR-3"
+    ],
+    "domain": "01-discovery-state",
+    "evidence": [
+      "ev:cmd:C3",
+      "ev:source:plan_ir",
+      "ev:topology:main"
+    ],
+    "forbid": "-",
+    "id": "C3",
+    "kind": "constraint",
+    "leaf": "05-engine-hardening#05.1",
+    "mechanisms": [
+      "SM-EXEC-AND-FOLD",
+      "SM-EXPLORATION-CONVERGENCE",
+      "algo:ALG-AMEND-SYNTH",
+      "algo:ALG-CONVERGENCE"
+    ],
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[2]",
+      "quote": "各候选确认独立隔离互不覆盖，model compile 自动产出带 model_binding 的计划，且步进器、审阅页、编译器与签核门禁阻断结论完全一致。A 的局部阻塞批注不得阻止 B，切回 A 仍生效",
+      "source_kind": "plan_import"
+    },
+    "require": "-",
+    "rule_kind": "MUST",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH",
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "test": "test_v5_discovery_and_scoping",
+    "then": "各候选确认独立隔离互不覆盖，model compile 自动产出带 model_binding 的计划，且步进器、审阅页、编译器与签核门禁阻断结论完全一致。A 的局部阻塞批注不得阻止 B，切回 A 仍生效",
+    "title": "候选复合键隔离与探索编译签核全链路单一门禁",
+    "when": "在不同候选下确认同名对象、执行模型编译命令，或在绑定模型存在影响域漂移与未决事项时推进步进、审阅与签核",
+    "witness": "test"
+  },
+  {
+    "capability": "interactive-review",
+    "command": "python3 -B -m unittest tests.test_v5_review_and_decision_loop",
+    "components": [
+      "osmp"
+    ],
+    "decisions": [
+      "ADR-1",
+      "ADR-3"
+    ],
+    "domain": "03-review-workbench",
+    "evidence": [
+      "ev:cmd:C4",
+      "ev:source:osmp",
+      "ev:topology:main"
+    ],
+    "forbid": "-",
+    "id": "C4",
+    "kind": "constraint",
+    "leaf": "03-review-workbench#03.2",
+    "mechanisms": [
+      "SM-EXEC-AND-FOLD",
+      "algo:ALG-CONVERGENCE"
+    ],
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[3]",
+      "quote": "由 Archify 原生承载正文与多图表交互，薄桥接层准确完成候选切换、取舍拍板与反馈结案追踪，折叠后实测回执无悬空路径回写长期模型且六阶段故障可恢复。同文件不同命令的回执不得互相晋升",
+      "source_kind": "plan_import"
+    },
+    "require": "-",
+    "rule_kind": "MUST",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH",
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "test": "test_v5_review_and_decision_loop",
+    "then": "由 Archify 原生承载正文与多图表交互，薄桥接层准确完成候选切换、取舍拍板与反馈结案追踪，折叠后实测回执无悬空路径回写长期模型且六阶段故障可恢复。同文件不同命令的回执不得互相晋升",
+    "title": "极薄回流桥接审阅台、多方案原位拍板与折叠实测回写自举",
+    "when": "渲染五百对象级三态审阅页、在线切换候选原位拍板取舍，或完成变更验证执行原子折叠与首次模型自举",
+    "witness": "test"
+  },
+  {
+    "capability": "battle-hardened-engine",
+    "command": "python3 -B -m unittest tests.test_v5_battle_hardening",
+    "components": [
+      "ephemeral_engine"
+    ],
+    "decisions": [
+      "ADR-3"
+    ],
+    "domain": "05-engine-hardening",
+    "evidence": [
+      "ev:cmd:C5",
+      "ev:source:ephemeral_engine",
+      "ev:topology:main"
+    ],
+    "forbid": "-",
+    "id": "C5",
+    "kind": "constraint",
+    "leaf": "05-engine-hardening#05.2",
+    "mechanisms": [
+      "SM-EXEC-AND-FOLD",
+      "algo:ALG-AMEND-SYNTH"
+    ],
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[4]",
+      "quote": "模块内叶修订免重签刷新锁并重开受影响工单，越模块或改契约硬拒绝，未证手改文件在合成与折叠入口被 R17 硬拦截。验证脚本聚合摘要变化必须重新验证关联工单，过期凭证禁止合成和折叠",
+      "source_kind": "plan_import"
+    },
+    "require": "-",
+    "rule_kind": "MUST",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH"
+    ],
+    "test": "test_v5_battle_hardening",
+    "then": "模块内叶修订免重签刷新锁并重开受影响工单，越模块或改契约硬拒绝，未证手改文件在合成与折叠入口被 R17 硬拦截。验证脚本聚合摘要变化必须重新验证关联工单，过期凭证禁止合成和折叠",
+    "title": "模块内叶修订免重签与合成折叠写面闭合防篡改",
+    "when": "在已签活跃模块前缀内执行叶拆分修订、尝试越模块扩写面，或在离开沙箱执行态后未经交单手改生产文件进入合成",
+    "witness": "test"
+  },
+  {
+    "capability": "battle-hardened-engine",
+    "command": "python3 -B -m unittest tests.test_v5_battle_hardening",
+    "components": [
+      "ephemeral_engine"
+    ],
+    "decisions": [
+      "ADR-3"
+    ],
+    "domain": "05-engine-hardening",
+    "evidence": [
+      "ev:cmd:C6",
+      "ev:source:ephemeral_engine",
+      "ev:topology:main"
+    ],
+    "forbid": "-",
+    "id": "C6",
+    "kind": "constraint",
+    "leaf": "05-engine-hardening#05.2",
+    "mechanisms": [
+      "SM-EXEC-AND-FOLD",
+      "algo:ALG-AMEND-SYNTH"
+    ],
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#contracts[5]",
+      "quote": "反向闭包精准剪除无关脚本且哨兵文案等价变异不计假存活分母，关键端口全跑且生产分支零漏检下对冗余算子封顶，快筛水印硬拦折叠，多行安全步骤通过校验且盲审契约零候选源码泄露。优化前后差异块和生产分支覆盖均为 100%，正式全量有效击杀率至少 80%，关键端口零幸存，缓存与冷跑判定一致",
+      "source_kind": "plan_import"
+    },
+    "require": "-",
+    "rule_kind": "MUST",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH"
+    ],
+    "test": "test_v5_battle_hardening",
+    "then": "反向闭包精准剪除无关脚本且哨兵文案等价变异不计假存活分母，关键端口全跑且生产分支零漏检下对冗余算子封顶，快筛水印硬拦折叠，多行安全步骤通过校验且盲审契约零候选源码泄露。优化前后差异块和生产分支覆盖均为 100%，正式全量有效击杀率至少 80%，关键端口零幸存，缓存与冷跑判定一致",
+    "title": "无损闭包剪枝、哨兵等价豁免、零漏检分层封顶、多行预算与盲审脱敏契约",
+    "when": "运行含哨兵错误纯文案与超大变异基数的对抗合成、使用快筛模式尝试折叠、解析多行 CI 预算步骤或导出盲审契约",
+    "witness": "test"
+  }
+]

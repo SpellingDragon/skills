@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -39,14 +40,17 @@ from model_delta import (  # noqa: E402
     PathEscapeError,
     StaleBaseRevisionError,
     apply_delta,
+    compute_model_quality,
     compute_model_revision,
     delta_from_plan,
     detect_drift,
     diff_models,
     empty_model,
     ensure_within_root,
+    import_from_plan,
     load_model,
     normalize_rel_path,
+    record_evidence_execution,
     save_model,
     validate_model,
 )
@@ -83,7 +87,24 @@ _TRANSIENT_KEYS = frozenset({
     "temporary_notes",
     "pending_feedback",
 })
-_VOLATILE_HASH_KEYS = frozenset({"updated_at", "recorded_at", "verified_at"})
+_VOLATILE_HASH_KEYS = frozenset({
+    "updated_at",
+    "recorded_at",
+    "verified_at",
+    "executed_at",
+    "duration_sec",
+})
+_EPHEMERAL_PATH_MARKERS = (
+    "/osmp-ephemeral-",
+    "harness/wo_",
+    "harness/symptom_witness",
+    "harness/blind_pbt",
+    "harness/probe_",
+    "openspec/changes/",
+    "openspec/.generated/",
+)
+_COMMAND_EVIDENCE_TYPES = frozenset({"command", "test"})
+_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _REMOVED_STATUSES = frozenset({"removed", "deleted"})
 
@@ -603,8 +624,9 @@ def _compute_request_digest(
     specs_merged_updates: dict[str, str],
     topology_snapshot: dict[str, Any] | None,
     entry_seeds: dict[str, Any] | list[Any] | None,
+    execution_receipts: list[dict[str, Any]] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "change": change,
         "expected_base_revision": expected_base_revision,
         "target_model": _strip_for_idempotency_hash(target_model) if target_model is not None else None,
@@ -616,6 +638,8 @@ def _compute_request_digest(
         "topology_snapshot": _strip_for_idempotency_hash(topology_snapshot) if topology_snapshot is not None else None,
         "entry_seeds": entry_seeds,
     }
+    if execution_receipts:
+        payload["execution_receipts"] = _strip_for_idempotency_hash(execution_receipts)
     return _sha256_bytes(_canonical_json(payload).encode("utf-8"))
 
 
@@ -628,8 +652,9 @@ def _compute_default_idempotency_key(
     specs_merged_updates: dict[str, str],
     topology_snapshot: dict[str, Any] | None,
     entry_seeds: dict[str, Any] | list[Any] | None,
+    execution_receipts: list[dict[str, Any]] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "change": change,
         "base_revision": base_revision,
         "target_model": _strip_for_idempotency_hash(target_model) if target_model is not None else None,
@@ -641,6 +666,8 @@ def _compute_default_idempotency_key(
         "topology_snapshot": _strip_for_idempotency_hash(topology_snapshot) if topology_snapshot is not None else None,
         "entry_seeds": entry_seeds,
     }
+    if execution_receipts:
+        payload["execution_receipts"] = _strip_for_idempotency_hash(execution_receipts)
     digest = _sha256_bytes(_canonical_json(payload).encode("utf-8"))
     return f"pub:{digest[:24]}"
 
@@ -789,9 +816,570 @@ def _stage_all_artifacts(
     save_model(stage_dir, clean_model, validate=False)
     synced_model = load_model(stage_dir, validate=False)
     save_model(stage_dir, synced_model, validate=False)
+    # stage_dir 不含仓库源码与测试文件，直接落盘的 quality_metrics 会把仓内证据误计为 missing
     final_staged = load_model(stage_dir, validate=False)
+    manifest = final_staged.setdefault("manifest", {})
+    manifest["quality_metrics"] = compute_model_quality(final_staged, root=root_path)
     target_revision = compute_model_revision(final_staged)
+    manifest["revision"] = target_revision
+    manifest_path = ensure_within_root(f"{MODEL_DIR_REL}/manifest.json", stage_dir)
+    _atomic_write_text(manifest_path, _json_dumps(manifest))
     return final_staged, target_revision
+
+
+def _slugify(value: str) -> str:
+    cleaned = _SLUG_RE.sub("-", str(value or "").strip()).strip("-._")
+    return cleaned or "item"
+
+
+def _normalize_change_rel_dir(change_or_rel: str) -> str:
+    raw = str(change_or_rel or "").replace("\\", "/").strip().strip("/")
+    if not raw:
+        return ""
+    if raw.startswith("openspec/changes/"):
+        return raw
+    return f"openspec/changes/{raw}"
+
+
+def _path_hits_ephemeral_marker(
+    norm_path: str,
+    *,
+    norm_change_dir: str,
+    ephemeral_root_path: Path | None,
+    raw_path: str,
+    root_path: Path,
+) -> bool:
+    if not norm_path:
+        return False
+    if norm_path.startswith("osmp-ephemeral-") or norm_path in ("openspec/changes", "openspec/.generated"):
+        return True
+    if any(marker in norm_path for marker in _EPHEMERAL_PATH_MARKERS):
+        return True
+    if norm_change_dir:
+        if (
+            norm_path == norm_change_dir
+            or norm_path.startswith(norm_change_dir + "/")
+            or f"/{norm_change_dir}/" in norm_path
+            or norm_path.endswith(f"/{norm_change_dir}")
+        ):
+            return True
+    if ephemeral_root_path is not None:
+        cand = Path(raw_path)
+        if not cand.is_absolute():
+            cand = root_path / cand
+        cand_real = cand.resolve(strict=False)
+        if cand_real == ephemeral_root_path or ephemeral_root_path in cand_real.parents:
+            return True
+    return False
+
+
+def _classify_receipt_path(
+    raw_path: str,
+    *,
+    root_path: Path,
+    norm_change_dir: str,
+    ephemeral_root_path: Path | None,
+) -> tuple[str, str]:
+    text = str(raw_path or "").strip()
+    if not text:
+        return "empty", ""
+    norm_raw = text.replace("\\", "/")
+    if _path_hits_ephemeral_marker(
+        norm_raw,
+        norm_change_dir=norm_change_dir,
+        ephemeral_root_path=ephemeral_root_path,
+        raw_path=text,
+        root_path=root_path,
+    ):
+        return "ephemeral", ""
+    try:
+        norm_rel = normalize_rel_path(text, root_path)
+        resolved = ensure_within_root(norm_rel, root_path)
+    except PathEscapeError:
+        return "outside_root", ""
+    if _path_hits_ephemeral_marker(
+        norm_rel,
+        norm_change_dir=norm_change_dir,
+        ephemeral_root_path=ephemeral_root_path,
+        raw_path=str(resolved),
+        root_path=root_path,
+    ):
+        return "ephemeral", ""
+    if not resolved.is_file():
+        return "missing_or_nonfile", ""
+    return "persistent_file", norm_rel
+
+
+def _command_references_ephemeral(
+    command: str,
+    *,
+    root_path: Path,
+    norm_change_dir: str,
+    ephemeral_root_path: Path | None,
+) -> bool:
+    if not command:
+        return False
+    norm_cmd = command.replace("\\", "/")
+    if "osmp-ephemeral-" in norm_cmd or any(marker in norm_cmd for marker in _EPHEMERAL_PATH_MARKERS):
+        return True
+    if norm_change_dir and re.search(
+        rf"(?:^|[\s'\"=/]){re.escape(norm_change_dir)}(?:/|[\s'\"]|$)",
+        norm_cmd,
+    ):
+        return True
+    if ephemeral_root_path is not None:
+        eph_posix = ephemeral_root_path.as_posix().rstrip("/")
+        if eph_posix and re.search(
+            rf"(?:^|[\s'\"=]){re.escape(eph_posix)}(?:/|[\s'\"]|$)",
+            norm_cmd,
+        ):
+            return True
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    for idx, tok in enumerate(tokens):
+        cleaned = tok.strip("'\"")
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        if cleaned.startswith("../") or "/../" in cleaned or cleaned == "..":
+            try:
+                ensure_within_root(cleaned, root_path)
+            except PathEscapeError:
+                return True
+        if idx > 0 and "/" in cleaned and ephemeral_root_path is not None:
+            cand = Path(cleaned)
+            if not cand.is_absolute():
+                cand = root_path / cand
+            cand_real = cand.resolve(strict=False)
+            if cand_real == ephemeral_root_path or ephemeral_root_path in cand_real.parents:
+                return True
+    return False
+
+
+def _is_command_like_evidence(ev: dict[str, Any]) -> bool:
+    ev_type = str(ev.get("evidence_type") or "")
+    eid = str(ev.get("id") or "")
+    return ev_type in _COMMAND_EVIDENCE_TYPES or eid.startswith("ev:cmd:")
+
+
+def _append_evidence_ref(container: dict[str, Any], ev_id: str) -> None:
+    raw = container.get("evidence")
+    refs = [str(x) for x in raw if str(x).strip()] if isinstance(raw, list) else []
+    if ev_id not in refs:
+        refs.append(ev_id)
+        container["evidence"] = sorted(set(refs))
+
+
+def _normalize_ev_path(raw_path: str, root_path: Path | None = None) -> str:
+    text = str(raw_path or "").strip()
+    if not text:
+        return ""
+    if root_path is not None:
+        try:
+            return normalize_rel_path(text, root_path)
+        except PathEscapeError:
+            pass
+    return text.replace("\\", "/")
+
+
+def _receipt_matches_evidence(
+    ev: dict[str, Any],
+    *,
+    norm_cmd: str,
+    raw_cmd: str,
+    rec_cmd_sha: str,
+    path_kind: str,
+    safe_rel_path: str,
+    rec_subj_sha: str = "",
+    root_path: Path | None = None,
+    explicit_id_match: bool = False,
+) -> bool:
+    """判定回执与既有证据在命令（含摘要）及持久路径上是否精确兼容。"""
+    ev_path = _normalize_ev_path(str(ev.get("path") or ""), root_path)
+    ev_raw_cmd = str(ev.get("command") or "").strip()
+    ev_norm_cmd = " ".join(ev_raw_cmd.split())
+    norm_rec_cmd_sha = str(rec_cmd_sha or "").strip().lower()
+    # 过期 subject_sha256 须继续命中原证据，交由 record_evidence_execution 标为 stale_hash
+    _ = rec_subj_sha
+
+    if ev_norm_cmd:
+        expected_ev_sha = _sha256_bytes(ev_raw_cmd.encode("utf-8"))
+        if norm_cmd:
+            if ev_norm_cmd != norm_cmd:
+                return False
+            if norm_rec_cmd_sha:
+                raw_cmd_sha = _sha256_bytes(raw_cmd.strip().encode("utf-8"))
+                if norm_rec_cmd_sha not in (expected_ev_sha, raw_cmd_sha):
+                    return False
+        elif norm_rec_cmd_sha:
+            if norm_rec_cmd_sha != expected_ev_sha:
+                return False
+        else:
+            return False
+    else:
+        if norm_cmd or norm_rec_cmd_sha:
+            if not explicit_id_match:
+                return False
+        else:
+            if not explicit_id_match:
+                if path_kind != "persistent_file" or not ev_path or ev_path != safe_rel_path:
+                    return False
+
+    if ev_path and path_kind == "persistent_file" and safe_rel_path and ev_path != safe_rel_path:
+        return False
+    return True
+
+
+def writeback_execution_receipts(
+    model: dict[str, Any],
+    receipts: list[dict[str, Any]] | None,
+    *,
+    root: Path | str,
+    change_rel_dir: str = "",
+    ephemeral_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """将实测执行回执归一化回写至持久模型，严防临时沙箱或待销毁变更路径入模。"""
+    if not receipts:
+        return {
+            "model": model,
+            "updated_evidence_ids": [],
+            "created_evidence_ids": [],
+            "skipped_ephemeral": [],
+        }
+
+    root_path = Path(root).resolve(strict=False)
+    ephemeral_root_path = Path(ephemeral_root).resolve(strict=False) if ephemeral_root is not None else None
+    norm_change_dir = str(change_rel_dir or "").replace("\\", "/").strip().strip("/")
+
+    ev_list = model.setdefault("evidence", [])
+    ev_by_id: dict[str, dict[str, Any]] = {
+        str(ev["id"]): ev for ev in ev_list if isinstance(ev, dict) and ev.get("id")
+    }
+    constraint_by_id: dict[str, dict[str, Any]] = {
+        str(c["id"]): c for c in (model.get("constraints") or []) if isinstance(c, dict) and c.get("id")
+    }
+    domains = model.get("domains") if isinstance(model.get("domains"), dict) else {}
+
+    updated_ids: list[str] = []
+    created_ids: list[str] = []
+    skipped_ephemeral: list[dict[str, Any]] = []
+
+    def skip_entry(reason: str, *, ev_id: str = "", contract_id: str = "", path: str = "", command: str = "") -> None:
+        skipped_ephemeral.append({
+            "reason": reason,
+            "evidence_id": ev_id,
+            "contract_id": contract_id,
+            "path": path,
+            "command": command,
+        })
+
+    for item in receipts:
+        if not isinstance(item, dict):
+            skip_entry("invalid_receipt_entry")
+            continue
+        raw_ev_id = str(item.get("evidence_id") or "").strip()
+        raw_contract_id = str(item.get("contract_id") or "").strip()
+        raw_cmd = str(item.get("command") or "").strip()
+        norm_cmd = " ".join(raw_cmd.split())
+        rec_cmd_sha = str(item.get("command_sha256") or "").strip().lower()
+        rec_subj_sha = str(item.get("subject_sha256") or "").strip().lower()
+        raw_path = str(item.get("path") or "").strip()
+        exit_code = item.get("exit_code")
+        if type(exit_code) is not int:
+            skip_entry(
+                "invalid_exit_code",
+                ev_id=raw_ev_id,
+                contract_id=raw_contract_id,
+                path=raw_path,
+                command=raw_cmd,
+            )
+            continue
+
+        cmd_is_ephemeral = _command_references_ephemeral(
+            raw_cmd,
+            root_path=root_path,
+            norm_change_dir=norm_change_dir,
+            ephemeral_root_path=ephemeral_root_path,
+        )
+        path_kind, safe_rel_path = _classify_receipt_path(
+            raw_path,
+            root_path=root_path,
+            norm_change_dir=norm_change_dir,
+            ephemeral_root_path=ephemeral_root_path,
+        )
+        if cmd_is_ephemeral:
+            skip_entry(
+                "ephemeral_command",
+                ev_id=raw_ev_id,
+                contract_id=raw_contract_id,
+                path=raw_path,
+                command=raw_cmd,
+            )
+            continue
+
+        match_kwargs: dict[str, Any] = {
+            "norm_cmd": norm_cmd,
+            "raw_cmd": raw_cmd,
+            "rec_cmd_sha": rec_cmd_sha,
+            "path_kind": path_kind,
+            "safe_rel_path": safe_rel_path,
+            "rec_subj_sha": rec_subj_sha,
+            "root_path": root_path,
+        }
+
+        def _pick_exact_or_first(candidates: list[dict[str, Any]], *, explicit_id_match: bool) -> dict[str, Any] | None:
+            matched = [
+                cand for cand in candidates
+                if _receipt_matches_evidence(cand, explicit_id_match=explicit_id_match, **match_kwargs)
+            ]
+            if not matched:
+                return None
+            if raw_cmd:
+                for cand in matched:
+                    if str(cand.get("command") or "").strip() == raw_cmd:
+                        return cand
+            return matched[0]
+
+        def _mismatch_reason(candidates: list[dict[str, Any]], *, explicit_id_match: bool) -> str:
+            cmd_only_kwargs = dict(match_kwargs, path_kind="empty", safe_rel_path="")
+            if not any(
+                _receipt_matches_evidence(cand, explicit_id_match=explicit_id_match, **cmd_only_kwargs)
+                for cand in candidates
+            ):
+                return "command_mismatch"
+            return "path_mismatch"
+
+        # 按 evidence_id -> contract_id -> command/digest -> 无命令持久路径 依次精确匹配；严禁跨命令晋升
+        target_ev: dict[str, Any] | None = None
+        if raw_ev_id and raw_ev_id in ev_by_id:
+            cand_ev = ev_by_id[raw_ev_id]
+            if _receipt_matches_evidence(cand_ev, explicit_id_match=True, **match_kwargs):
+                target_ev = cand_ev
+            else:
+                skip_entry(
+                    _mismatch_reason([cand_ev], explicit_id_match=True),
+                    ev_id=raw_ev_id,
+                    contract_id=raw_contract_id,
+                    path=raw_path,
+                    command=raw_cmd,
+                )
+                continue
+        elif raw_contract_id:
+            contract_candidates: list[dict[str, Any]] = []
+            seen_cand_ids: set[str] = set()
+            derived_id = f"ev:cmd:{_slugify(raw_contract_id)}"
+            if derived_id in ev_by_id:
+                contract_candidates.append(ev_by_id[derived_id])
+                seen_cand_ids.add(derived_id)
+            if raw_contract_id in constraint_by_id:
+                for ref_id in constraint_by_id[raw_contract_id].get("evidence") or []:
+                    ref_key = str(ref_id)
+                    if ref_key in seen_cand_ids:
+                        continue
+                    cand_ev = ev_by_id.get(ref_key)
+                    if cand_ev is not None and (_is_command_like_evidence(cand_ev) or str(cand_ev.get("command") or "").strip()):
+                        contract_candidates.append(cand_ev)
+                        seen_cand_ids.add(ref_key)
+            if contract_candidates:
+                target_ev = _pick_exact_or_first(contract_candidates, explicit_id_match=False)
+                if target_ev is None:
+                    skip_entry(
+                        _mismatch_reason(contract_candidates, explicit_id_match=False),
+                        ev_id=raw_ev_id,
+                        contract_id=raw_contract_id,
+                        path=raw_path,
+                        command=raw_cmd,
+                    )
+                    continue
+        if target_ev is None and (norm_cmd or rec_cmd_sha):
+            cmd_candidates = [
+                ev for ev in ev_by_id.values()
+                if _is_command_like_evidence(ev) or str(ev.get("command") or "").strip()
+            ]
+            target_ev = _pick_exact_or_first(cmd_candidates, explicit_id_match=False)
+        if target_ev is None and not norm_cmd and not rec_cmd_sha and path_kind == "persistent_file":
+            path_only_candidates = [
+                ev for ev in ev_by_id.values()
+                if not " ".join(str(ev.get("command") or "").split())
+            ]
+            target_ev = _pick_exact_or_first(path_only_candidates, explicit_id_match=False)
+            if target_ev is None:
+                has_cmd_ev_on_path = any(
+                    bool(" ".join(str(ev.get("command") or "").split()))
+                    and _normalize_ev_path(str(ev.get("path") or ""), root_path) == safe_rel_path
+                    for ev in ev_by_id.values()
+                )
+                if has_cmd_ev_on_path:
+                    skip_entry(
+                        "command_mismatch",
+                        ev_id=raw_ev_id,
+                        contract_id=raw_contract_id,
+                        path=raw_path,
+                        command=raw_cmd,
+                    )
+                    continue
+
+        exec_kwargs: dict[str, Any] = {
+            "exit_code": exit_code,
+            "executed_at": str(item.get("executed_at") or "").strip(),
+            "subject_sha256": rec_subj_sha,
+            "command_sha256": rec_cmd_sha,
+            "runner": str(item.get("runner") or "osmp-fold").strip() or "osmp-fold",
+            "command": raw_cmd,
+            "output_excerpt": str(item.get("output_excerpt") or ""),
+            "root": root_path,
+        }
+        if item.get("duration_sec") is not None:
+            exec_kwargs["duration_sec"] = item["duration_sec"]
+
+        if target_ev is not None:
+            target_id = str(target_ev["id"])
+            ev_path_kind, _ = _classify_receipt_path(
+                str(target_ev.get("path") or ""),
+                root_path=root_path,
+                norm_change_dir=norm_change_dir,
+                ephemeral_root_path=ephemeral_root_path,
+            )
+            if ev_path_kind in ("ephemeral", "outside_root"):
+                skip_entry(
+                    "target_evidence_has_ephemeral_path",
+                    ev_id=target_id,
+                    contract_id=raw_contract_id,
+                    path=str(target_ev.get("path") or ""),
+                    command=raw_cmd,
+                )
+                continue
+            if path_kind not in ("empty", "persistent_file"):
+                ev_norm_cmd = " ".join(str(target_ev.get("command") or "").split())
+                if not (norm_cmd and ev_norm_cmd and norm_cmd == ev_norm_cmd):
+                    skip_entry(
+                        f"rejected_receipt_path:{path_kind}",
+                        ev_id=target_id,
+                        contract_id=raw_contract_id,
+                        path=raw_path,
+                        command=raw_cmd,
+                    )
+                    continue
+            # 既有持久证据保留其仓内 path，不把回执附带的临时 path 写入模型
+            updated_ev = record_evidence_execution(
+                model,
+                target_id,
+                create_if_missing=False,
+                **exec_kwargs,
+            )
+            ev_by_id[target_id] = updated_ev
+            if target_id not in created_ids and target_id not in updated_ids:
+                updated_ids.append(target_id)
+            continue
+
+        # 未命中既有证据：严拒任何临时/悬空/仓外路径或双空条目
+        if path_kind not in ("empty", "persistent_file"):
+            skip_entry(
+                f"rejected_receipt_path:{path_kind}",
+                ev_id=raw_ev_id,
+                contract_id=raw_contract_id,
+                path=raw_path,
+                command=raw_cmd,
+            )
+            continue
+        if not norm_cmd and path_kind != "persistent_file":
+            skip_entry(
+                "empty_command_and_path",
+                ev_id=raw_ev_id,
+                contract_id=raw_contract_id,
+                path=raw_path,
+                command=raw_cmd,
+            )
+            continue
+
+        if raw_ev_id:
+            new_ev_id = raw_ev_id
+        elif raw_contract_id:
+            new_ev_id = f"ev:cmd:{_slugify(raw_contract_id)}"
+        else:
+            new_ev_id = f"ev:cmd:run-{_sha256_bytes((norm_cmd or safe_rel_path).encode('utf-8'))[:10]}"
+        if new_ev_id in ev_by_id:
+            new_ev_id = f"{new_ev_id}-{_sha256_bytes((norm_cmd or safe_rel_path).encode('utf-8'))[:6]}"
+
+        new_ev = record_evidence_execution(
+            model,
+            new_ev_id,
+            create_if_missing=True,
+            path=safe_rel_path,
+            symbol=str(item.get("symbol") or ""),
+            contributor="osmp-fold",
+            origin="execution_receipt",
+            **exec_kwargs,
+        )
+        ev_by_id[new_ev_id] = new_ev
+        created_ids.append(new_ev_id)
+
+        linked_domain = ""
+        if raw_contract_id and raw_contract_id in constraint_by_id:
+            cobj = constraint_by_id[raw_contract_id]
+            _append_evidence_ref(cobj, new_ev_id)
+            linked_domain = str(cobj.get("domain") or "").strip()
+        if not linked_domain:
+            linked_domain = str(item.get("domain") or "").strip()
+        if linked_domain and isinstance(domains.get(linked_domain), dict):
+            _append_evidence_ref(domains[linked_domain], new_ev_id)
+
+    if updated_ids or created_ids:
+        manifest = model.setdefault("manifest", {})
+        manifest["quality_metrics"] = compute_model_quality(model, root=root_path)
+        manifest["revision"] = compute_model_revision(model)
+
+    return {
+        "model": model,
+        "updated_evidence_ids": updated_ids,
+        "created_evidence_ids": created_ids,
+        "skipped_ephemeral": skipped_ephemeral,
+    }
+
+
+def should_publish_persistent_model(
+    root: Path | str,
+    *,
+    has_model_binding: bool = False,
+    has_change_delta: bool = False,
+    bootstrap_model: bool = False,
+) -> bool:
+    """判定变更折叠是否应发布持久化模型，避免污染未启用模型的极简仓库。"""
+    root_path = Path(root).resolve(strict=False)
+    if (root_path / MODEL_DIR_REL / "manifest.json").is_file():
+        return True
+    return bool(has_model_binding or has_change_delta or bootstrap_model)
+
+
+def build_bootstrap_target_model(
+    root: Path | str,
+    plan: dict[str, Any],
+    *,
+    execution_receipts: list[dict[str, Any]] | None = None,
+    unknown_scopes: list[Any] | None = None,
+) -> dict[str, Any]:
+    """从计划与仓库真实源码构建首次自举目标模型，并可选归一化回写实测回执。"""
+    if not isinstance(plan, dict):
+        raise PublishValidationError("plan must be a dict for model bootstrap", stage="LOCKED")
+    root_path = Path(root).resolve(strict=False)
+    with tempfile.TemporaryDirectory(prefix="osmp-bootstrap-") as tmp_dir:
+        tmp_plan_file = Path(tmp_dir) / "plan.json"
+        tmp_plan_file.write_text(_json_dumps(plan), encoding="utf-8")
+        target_model = import_from_plan(
+            root_path,
+            tmp_plan_file,
+            save=False,
+            unknown_scopes=unknown_scopes,
+        )
+    if execution_receipts:
+        writeback_execution_receipts(
+            target_model,
+            execution_receipts,
+            root=root_path,
+            change_rel_dir=_normalize_change_rel_dir(str(plan.get("change") or "")),
+        )
+    return target_model
 
 
 def _detect_updated_artifacts(root_path: Path, stage_dir: Path) -> tuple[list[str], list[str]]:
@@ -984,6 +1572,7 @@ def publish_model(
     specs_updates: dict[str, str] | None = None,
     topology_snapshot: dict[str, Any] | None = None,
     entry_seeds: dict[str, Any] | list[Any] | None = None,
+    execution_receipts: list[dict[str, Any]] | None = None,
     render_verifier: Callable[[Path, dict[str, Any]], tuple[bool, str]] | None = None,
     lock_timeout_sec: float = 5.0,
     fail_at_stage: str | None = None,
@@ -1082,6 +1671,7 @@ def publish_model(
             specs_merged_updates=merged_spec_updates,
             topology_snapshot=topology_snapshot,
             entry_seeds=entry_seeds,
+            execution_receipts=execution_receipts,
         )
         effective_key = (
             str(idempotency_key).strip()
@@ -1094,6 +1684,7 @@ def publish_model(
                 specs_merged_updates=merged_spec_updates,
                 topology_snapshot=topology_snapshot,
                 entry_seeds=entry_seeds,
+                execution_receipts=execution_receipts,
             )
         )
         ledger_entries = _read_ledger(root_path, strict=True)
@@ -1153,6 +1744,14 @@ def publish_model(
             clean_model = _strip_transient_knowledge(raw_candidate)
         else:
             clean_model = clean_input_model  # type: ignore[assignment]
+
+        if execution_receipts:
+            writeback_execution_receipts(
+                clean_model,
+                execution_receipts,
+                root=root_path,
+                change_rel_dir=_normalize_change_rel_dir(change),
+            )
 
         publish_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
         stage_dir = ensure_within_root(f"openspec/.model-stage-{publish_id}", root_path)
@@ -1652,21 +2251,27 @@ __all__ = [
     "PathEscapeError",
     "StaleBaseRevisionError",
     "apply_delta",
+    "compute_model_quality",
     "compute_model_revision",
     "delta_from_plan",
     "detect_drift",
     "diff_models",
     "empty_model",
     "ensure_within_root",
+    "import_from_plan",
     "load_model",
     "normalize_rel_path",
     "project_views",
+    "record_evidence_execution",
     "save_model",
     "validate_model",
     "verify_projectable",
     # 本模块核心接口
+    "build_bootstrap_target_model",
     "inspect_publish_state",
     "publish_model",
     "recover_publish",
+    "should_publish_persistent_model",
     "verify_target_against_implementation",
+    "writeback_execution_receipts",
 ]

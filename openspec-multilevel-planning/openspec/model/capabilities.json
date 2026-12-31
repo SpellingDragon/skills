@@ -1,0 +1,153 @@
+[
+  {
+    "components": [
+      "ephemeral_engine",
+      "plan_ir"
+    ],
+    "contracts": [
+      "C5",
+      "C6"
+    ],
+    "domain": "05-engine-hardening",
+    "evidence": [
+      "ev:source:ephemeral_engine",
+      "ev:source:plan_ir",
+      "ev:test:test_v5_battle_hardening-dc82e70e45"
+    ],
+    "id": "cap:battle-hardened-engine",
+    "kind": "capability",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:05-engine-hardening",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "scenarios": [],
+    "spec_ref": "",
+    "summary": "解耦高层架构锁与模块内叶写面微调、补齐合成与折叠期写面闭合校验、解决大变更变异耗时与多行预算摩擦",
+    "title": "battle-hardened-engine"
+  },
+  {
+    "components": [
+      "antipattern",
+      "claims",
+      "comments",
+      "discovery_engine",
+      "leaf",
+      "plan_compile",
+      "verdict",
+      "witness"
+    ],
+    "contracts": [
+      "C1",
+      "C3"
+    ],
+    "domain": "01-discovery-state",
+    "evidence": [
+      "ev:source:discovery_engine",
+      "ev:test:test_v5_discovery_and_scoping-c0ea86472d"
+    ],
+    "id": "cap:discovery-collaboration",
+    "kind": "capability",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:01-discovery-state",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "scenarios": [],
+    "spec_ref": "",
+    "summary": "重构探索状态机、反证作用域隔离、候选复合键确认、单一准备度门禁与反馈生命周期",
+    "title": "discovery-collaboration"
+  },
+  {
+    "components": [
+      "logical_view",
+      "osmp"
+    ],
+    "contracts": [
+      "C4"
+    ],
+    "domain": "03-review-workbench",
+    "evidence": [
+      "ev:source:logical_view",
+      "ev:source:osmp",
+      "ev:test:test_v5_review_and_decision_loop-3432600e7b"
+    ],
+    "id": "cap:interactive-review",
+    "kind": "capability",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:03-review-workbench",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "scenarios": [],
+    "spec_ref": "",
+    "summary": "重构首屏决策摘要与三态审阅界面，打通多候选实时切换、原位拍板取舍、反馈闭环及命令行入口",
+    "title": "interactive-review"
+  },
+  {
+    "components": [
+      "model_fold"
+    ],
+    "contracts": [],
+    "domain": "04-fold-and-docs",
+    "evidence": [
+      "ev:doc:SKILL-0e95f5a366",
+      "ev:doc:commands-6c047b3236",
+      "ev:source:model_fold",
+      "ev:test:test_v5_persistence_and_evolution-fa988bab80"
+    ],
+    "id": "cap:persistent-evolution",
+    "kind": "capability",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:04-fold-and-docs",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH"
+    ],
+    "spec_ref": "",
+    "summary": "在原子折叠发布中回写实测执行回执、验证六阶段故障恢复并同步技能主文档与命令参考",
+    "title": "persistent-evolution"
+  },
+  {
+    "components": [
+      "model_delta",
+      "model_projection",
+      "project_model"
+    ],
+    "contracts": [
+      "C2"
+    ],
+    "domain": "02-model-semantics",
+    "evidence": [
+      "ev:source:model_delta",
+      "ev:source:model_projection",
+      "ev:source:project_model",
+      "ev:test:test_v5_model_and_evidence-5f0876fcb1"
+    ],
+    "id": "cap:project-modeling",
+    "kind": "capability",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#domain:02-model-semantics",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "scenarios": [
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "spec_ref": "",
+    "summary": "分离命令声明与实测回执、强化动态机制因果与异常恢复表达、按影响闭包分级代码漂移",
+    "title": "project-modeling"
+  }
+]

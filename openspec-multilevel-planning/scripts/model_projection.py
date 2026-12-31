@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""将持久化项目模型投影为 Archify 原生讲解文档、架构图输入与跨视图往返导航索引。
+"""将持久化项目模型投影为 Archify 原生讲解文档、多图表输入与跨视图往返导航索引。
 
-依赖边界：仅导入 Python 标准库与 model_delta。
+依赖边界：仅导入 Python 标准库、project_model、model_delta 与 discovery_engine。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import sys
+import tempfile
 from typing import Any
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -25,11 +26,20 @@ from model_delta import (  # noqa: E402
     compare_candidates,
     compute_impact_closure,
     compute_model_revision,
+    delta_from_plan,
     diff_models,
     index_model,
     load_model,
 )
-from project_model import trace_indexed_object
+from project_model import (  # noqa: E402
+    VERIFICATION_KINDS,
+    _evaluate_evidence_item,
+    _evaluate_execution_receipt,
+    compute_model_quality,
+    empty_model,
+    import_from_plan,
+    trace_indexed_object,
+)
 
 PROJECTION_SCHEMA_VERSION = 1
 VIEW_MODES = ("project", "co_creation", "change_review")
@@ -39,6 +49,36 @@ EVIDENCE_LABELS: dict[str, str] = {
     "missing": "缺证据",
     "stale": "证据过期",
 }
+EVIDENCE_TIER_LABELS: dict[str, str] = {
+    "behavior_tested": "行为已实测",
+    "source_verified": "源码与结构已核对",
+    "inferred_or_declared": "推演与仅声明未测",
+    "missing": "缺证据",
+    "stale_or_refuted": "过期或存反证",
+}
+_VERIFICATION_KIND_LABELS: dict[str, str] = {
+    "behavior_tested": "行为已实测",
+    "symbol_verified": "符号已核对",
+    "file_exists": "仅文件存在",
+    "structure_checked": "结构已校验",
+    "command_declared": "仅命令声明未测",
+    "directory_only": "仅目录存在",
+    "symbol_missing": "声明符号缺失",
+    "stale_hash": "内容摘要漂移",
+    "counter_example": "存在反证或失败回执",
+    "missing_target": "目标缺失",
+}
+_VALID_VERIFICATION_KINDS = frozenset(VERIFICATION_KINDS)
+_DATA_MODEL_PANEL_ID = "panel-data-model"
+_MAX_DIAGRAM_ID_LEN = 80
+_MAX_MULTI_DIAGRAMS = 6
+_MAX_TREE_NODES = 60
+_MAX_SEQ_PARTICIPANTS = 8
+_MAX_SEQ_MESSAGES = 24
+_MAX_SEQ_LABEL_LEN = 24
+_MAX_WORKFLOW_LANES = 5
+_MAX_WORKFLOW_STEPS = 12
+_MAX_ERD_ENTITIES = 20
 
 _ARCHIFY_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 _ARCHIFY_MAX_ID_LEN = 100
@@ -233,15 +273,25 @@ class _IdRegistry:
         self._used.add(literal)
         return literal
 
-    def allocate(self, key: str, raw: str | None = None, prefix: str = "id") -> str:
+    def allocate(
+        self,
+        key: str,
+        raw: str | None = None,
+        prefix: str = "id",
+        *,
+        max_len: int = _ARCHIFY_MAX_ID_LEN,
+    ) -> str:
         if key in self._by_key:
             return self._by_key[key]
-        base = safe_archify_id(raw if raw is not None else key, prefix=prefix)
+        eff_max = max(12, min(int(max_len), _ARCHIFY_MAX_ID_LEN))
+        base = safe_archify_id(raw if raw is not None else key, prefix=prefix)[:eff_max].rstrip("-_")
+        if not base or not base[0].isascii() or not base[0].isalpha():
+            base = safe_archify_id(f"{prefix}-{key}", prefix=prefix)[:eff_max]
         candidate = base
         counter = 2
         while self._conflicts(candidate):
             suffix = f"-{counter}"
-            candidate = f"{base[: _ARCHIFY_MAX_ID_LEN - len(suffix)].rstrip('-_')}{suffix}"
+            candidate = f"{base[: eff_max - len(suffix)].rstrip('-_')}{suffix}"
             counter += 1
         self._used.add(candidate)
         self._by_key[key] = candidate
@@ -372,14 +422,43 @@ def _build_evidence_map(model: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return ev_map
 
 
-def _effective_ev_status(ev: dict[str, Any], drift_stale_ids: set[str]) -> str:
+def _evaluate_evidence_tier(
+    ev: dict[str, Any],
+    drift_stale_ids: set[str],
+) -> tuple[str, str, str]:
+    """返回 (status, verification_kind, tier)，委托 project_model 统一回执与五档口径并叠加漂移过期集合。"""
     ev_id = str(ev.get("id") or "")
-    status = str(ev.get("status") or "missing").strip().lower()
-    if status not in _VALID_EVIDENCE_STATUSES:
-        status = "missing"
-    if ev_id in drift_stale_ids and status in ("verified", "inferred"):
-        return "stale"
-    return status
+    raw_status = str(ev.get("status") or "missing").strip().lower()
+    norm_status = raw_status if raw_status in _VALID_EVIDENCE_STATUSES else "missing"
+    vk_raw = str(ev.get("verification_kind") or "").strip().lower()
+    norm_vk = vk_raw if vk_raw in _VALID_VERIFICATION_KINDS else ""
+    ev_norm = ev
+    if ev.get("status") != norm_status or (vk_raw and ev.get("verification_kind") != norm_vk):
+        ev_norm = dict(ev)
+        ev_norm["status"] = norm_status
+        ev_norm["verification_kind"] = norm_vk
+
+    evaluated = _evaluate_evidence_item(ev_norm, None)
+    eff_status = str(evaluated["status"])
+    eff_kind = str(evaluated["verification_kind"])
+    tier = str(evaluated["tier"])
+    receipt_eval = _evaluate_execution_receipt(ev_norm, None)
+
+    if ev.get("refuted") or receipt_eval["reason_code"] == "nonzero_exit_code":
+        eff_status, eff_kind, tier = "stale", "counter_example", "stale_or_refuted"
+    elif ev_id in drift_stale_ids and eff_status in ("verified", "inferred"):
+        eff_status = "stale"
+        if eff_kind not in ("counter_example", "stale_hash"):
+            eff_kind = "stale_hash"
+        tier = "stale_or_refuted"
+
+    if eff_status not in _VALID_EVIDENCE_STATUSES:
+        eff_status = "missing"
+    return eff_status, eff_kind, tier
+
+
+def _effective_ev_status(ev: dict[str, Any], drift_stale_ids: set[str]) -> str:
+    return _evaluate_evidence_tier(ev, drift_stale_ids)[0]
 
 
 def _classify_object_evidence(
@@ -446,10 +525,29 @@ def _summarize_evidence(
     drift_stale = _drift_stale_set(drift_report)
     counts = {k: 0 for k in EVIDENCE_LABELS}
     by_status: dict[str, list[str]] = {k: [] for k in EVIDENCE_LABELS}
+    tiers = {
+        "behavior_tested": 0,
+        "source_verified": 0,
+        "inferred_or_declared": 0,
+        "missing": 0,
+        "stale_or_refuted": 0,
+        "symbol_verified": 0,
+        "file_exists_only": 0,
+        "command_declared": 0,
+    }
+    by_tier: dict[str, list[str]] = {k: [] for k in EVIDENCE_TIER_LABELS}
     for eid in sorted(ev_map.keys()):
-        st = _effective_ev_status(ev_map[eid], drift_stale)
+        st, vk, tier = _evaluate_evidence_tier(ev_map[eid], drift_stale)
         counts[st] += 1
         by_status[st].append(eid)
+        tiers[tier] += 1
+        by_tier[tier].append(eid)
+        if tier == "source_verified" and vk == "symbol_verified":
+            tiers["symbol_verified"] += 1
+        elif tier == "source_verified" and vk == "file_exists":
+            tiers["file_exists_only"] += 1
+        elif tier == "inferred_or_declared" and vk == "command_declared":
+            tiers["command_declared"] += 1
 
     idx = index_model(model)
     obj_counts = {k: 0 for k in EVIDENCE_LABELS}
@@ -457,9 +555,15 @@ def _summarize_evidence(
         st, _, _ = _classify_object_evidence(idx["by_id"][oid], ev_map, drift_stale)
         obj_counts[st] += 1
 
+    quality_metrics = compute_model_quality(model, root=None)
+
     return {
         "counts": counts,
         "labels": dict(EVIDENCE_LABELS),
+        "tiers": tiers,
+        "tier_labels": dict(EVIDENCE_TIER_LABELS),
+        "by_tier": by_tier,
+        "quality_metrics": quality_metrics,
         "object_counts": obj_counts,
         "verified_evidence_ids": by_status["verified"],
         "inferred_evidence_ids": by_status["inferred"],
@@ -683,11 +787,16 @@ def build_architecture_spec(
     drift_stale = _drift_stale_set(drift_report)
     diff_status, diff_snapshots = _collect_diff_status_map(diff)
 
-    state_owners = {
-        str(st.get("owner_module"))
-        for st in (arch.get("state_ownership") or [])
-        if isinstance(st, dict) and st.get("owner_module")
-    }
+    state_owners: set[str] = set()
+    owner_roles: dict[str, set[str]] = {}
+    for st in arch.get("state_ownership") or []:
+        if isinstance(st, dict) and st.get("owner_module"):
+            mod_id = str(st["owner_module"])
+            state_owners.add(mod_id)
+            st_kind = str(st.get("kind") or "authority").strip().lower()
+            owner_roles.setdefault(mod_id, set()).add(
+                "Projection" if st_kind in ("projection", "derived", "view", "cache") else "Authority"
+            )
     raw_comps: dict[str, dict[str, Any]] = {}
     for comp in arch.get("components") or []:
         if isinstance(comp, dict) and comp.get("id"):
@@ -742,6 +851,9 @@ def build_architecture_spec(
         domain_id = _strip_bad_chars(comp.get("domain") or "") or "未分域"
         label = _clip(_object_display_name(comp, cid), _LABEL_LIMIT)
         sub_parts = [domain_id, ev_label]
+        role_tags = owner_roles.get(cid)
+        if role_tags:
+            sub_parts.append("/".join(sorted(role_tags)))
         if show_changes and raw_st != "unchanged":
             sub_parts.append(_DIFF_STATUS_LABELS.get(raw_st, raw_st))
         sublabel = _clip(" · ".join(sub_parts), _SUBLABEL_LIMIT)
@@ -1075,6 +1187,1080 @@ def _evidence_assessment(status: str) -> str:
     return "bad"
 
 
+def _extract_diagram_node_ids(spec: dict[str, Any]) -> set[str]:
+    node_ids: set[str] = set()
+    for key in ("components", "nodes", "participants", "states", "entities"):
+        for item in spec.get(key) or []:
+            if isinstance(item, dict) and item.get("id"):
+                node_ids.add(str(item["id"]))
+    return node_ids
+
+
+def _build_diagram_block(
+    *,
+    diag_id: str,
+    diagram_type: str,
+    spec: dict[str, Any],
+    source_book: _SourceBook,
+    node_sources: dict[str, str] | None = None,
+    node_blocks: dict[str, str] | None = None,
+    changes: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    spec_copy = copy.deepcopy(spec)
+    meta = spec_copy.setdefault("meta", {})
+    if isinstance(meta, dict):
+        meta["output"] = _safe_output_path(f"{diag_id}.html", f"{diag_id}.html")
+        meta["feedback_links"] = False
+    block: dict[str, Any] = {
+        "id": diag_id,
+        "type": "diagram",
+        "diagramType": diagram_type,
+        "spec": spec_copy,
+    }
+    valid_nodes = _extract_diagram_node_ids(spec_copy)
+    valid_sources = {str(e["id"]) for e in source_book.entries if isinstance(e, dict) and e.get("id")}
+    if node_sources:
+        filtered_ns = {
+            str(nid): str(sid)
+            for nid, sid in node_sources.items()
+            if str(nid) in valid_nodes and str(sid) in valid_sources
+        }
+        if filtered_ns:
+            block["nodeSources"] = dict(list(filtered_ns.items())[:_ARCHIFY_MAX_ITEMS])
+    if node_blocks:
+        filtered_nb = {
+            str(nid): str(bid)
+            for nid, bid in node_blocks.items()
+            if str(nid) in valid_nodes and str(bid)
+        }
+        if filtered_nb:
+            block["nodeBlocks"] = dict(list(filtered_nb.items())[:_ARCHIFY_MAX_ITEMS])
+    if changes:
+        filtered_ch: list[dict[str, str]] = []
+        seen_ch: set[str] = set()
+        for item in changes:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("target") or "")
+            ch = str(item.get("change") or "")
+            if tid in valid_nodes and ch in ("added", "removed", "modified") and tid not in seen_ch:
+                filtered_ch.append({"target": tid, "change": ch})
+                seen_ch.add(tid)
+        if filtered_ch:
+            block["changes"] = filtered_ch[:_ARCHIFY_MAX_ITEMS]
+    return block
+
+
+def _clean_short_label(value: Any, limit: int, fallback: str = "项") -> str:
+    txt = _strip_bad_chars(value).replace("\r", " ").replace("\n", " ")
+    txt = re.sub(r"\s+", " ", txt).strip()
+    txt = txt.replace("<", " ").replace(">", " ")
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return _clip(txt, limit) or fallback
+
+
+def _build_domain_tree_diagram(
+    model: dict[str, Any],
+    *,
+    project_name: str,
+    diff: dict[str, Any] | None,
+    target_reg: _IdRegistry,
+    source_book: _SourceBook,
+) -> dict[str, Any] | None:
+    domains_raw = model.get("domains") if isinstance(model.get("domains"), dict) else {}
+    caps_raw = [c for c in (model.get("capabilities") or []) if isinstance(c, dict) and c.get("id")]
+    diff_status, diff_snapshots = _collect_diff_status_map(diff)
+
+    domain_entries: dict[str, dict[str, Any]] = {
+        str(dk): dv for dk, dv in domains_raw.items() if isinstance(dv, dict)
+    }
+    cap_entries: dict[str, dict[str, Any]] = {str(c["id"]): c for c in caps_raw}
+    if isinstance(diff, dict):
+        dims = diff.get("dimensions") if isinstance(diff.get("dimensions"), dict) else {}
+        for dname in DIFF_DIMENSIONS:
+            dim = dims.get(dname)
+            if not isinstance(dim, dict):
+                continue
+            for item in dim.get("removed") or []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                oid = str(item["id"])
+                snap = item.get("object") if isinstance(item.get("object"), dict) else diff_snapshots.get(oid)
+                if not isinstance(snap, dict):
+                    continue
+                if item.get("kind") == "domain":
+                    domain_entries.setdefault(oid, snap)
+                elif item.get("kind") == "capability":
+                    cap_entries.setdefault(oid, snap)
+
+    if not domain_entries and not cap_entries:
+        return None
+
+    diag_id = target_reg.allocate("diag:tree:domain", "diag-domain-tree", prefix="diag", max_len=_MAX_DIAGRAM_ID_LEN)
+    node_reg = _IdRegistry(avoid_reserved=True)
+    root_nid = node_reg.allocate("tree:root", f"root-{project_name}", prefix="tree", max_len=48)
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": root_nid,
+            "label": _clean_short_label(project_name, 36, "项目"),
+            "sublabel": _clean_short_label(f"{len(domain_entries)} 域 · {len(cap_entries)} 能力", 48),
+        }
+    ]
+    node_sources: dict[str, str] = {}
+    changes: list[dict[str, str]] = []
+
+    dom_nid_map: dict[str, str] = {}
+    for dk in sorted(domain_entries.keys()):
+        if len(nodes) >= _MAX_TREE_NODES:
+            break
+        dobj = domain_entries[dk]
+        dnid = node_reg.allocate(f"tree:dom:{dk}", f"dom-{dk}", prefix="dom", max_len=48)
+        dom_nid_map[dk] = dnid
+        dlabel = _clean_short_label(dobj.get("title") or dobj.get("milestone") or dk, 32, dk)
+        dsub = _clean_short_label(dobj.get("responsibility") or dk, 42)
+        node: dict[str, Any] = {"id": dnid, "parent": root_nid, "label": dlabel, "sublabel": dsub}
+        raw_st = diff_status.get(dk, "unchanged") if diff is not None else "unchanged"
+        if diff is not None and raw_st != "unchanged":
+            ch = _arch_change_status(raw_st)
+            node["change"] = ch
+            changes.append({"target": dnid, "change": ch})
+        nodes.append(node)
+        sid = source_book.get(dk)
+        if sid:
+            node_sources[dnid] = sid
+
+    caps_by_dom: dict[str, list[dict[str, Any]]] = {}
+    unassigned_caps: list[dict[str, Any]] = []
+    for cid in sorted(cap_entries.keys()):
+        cobj = cap_entries[cid]
+        cdom = str(cobj.get("domain") or "").strip()
+        if cdom and cdom in dom_nid_map:
+            caps_by_dom.setdefault(cdom, []).append(cobj)
+        else:
+            unassigned_caps.append(cobj)
+
+    arch = model.get("architecture") if isinstance(model.get("architecture"), dict) else {}
+    comps_by_dom: dict[str, list[dict[str, Any]]] = {}
+    for comp in sorted((arch.get("components") or []), key=lambda x: str(x.get("id") or "")):
+        if isinstance(comp, dict) and comp.get("id"):
+            cdom = str(comp.get("domain") or "").strip()
+            if cdom in dom_nid_map:
+                comps_by_dom.setdefault(cdom, []).append(comp)
+
+    cons_by_dom: dict[str, list[dict[str, Any]]] = {}
+    for con in sorted((model.get("constraints") or []), key=lambda x: str(x.get("id") or "")):
+        if isinstance(con, dict) and con.get("id"):
+            cdom = str(con.get("domain") or "").strip()
+            if cdom in dom_nid_map:
+                cons_by_dom.setdefault(cdom, []).append(con)
+
+    def _attach_child(parent_nid: str, obj: dict[str, Any], prefix: str) -> None:
+        if len(nodes) >= _MAX_TREE_NODES:
+            return
+        oid = str(obj.get("id") or "").strip()
+        if not oid:
+            return
+        cnid = node_reg.allocate(f"tree:{prefix}:{oid}", f"{prefix}-{oid}", prefix=prefix, max_len=48)
+        clabel = _clean_short_label(_object_display_name(obj, oid), 32, oid)
+        csub_raw = obj.get("summary") or obj.get("role") or obj.get("then") or ""
+        cnode: dict[str, Any] = {"id": cnid, "parent": parent_nid, "label": clabel}
+        if csub_raw:
+            cnode["sublabel"] = _clean_short_label(csub_raw, 40)
+        raw_st = diff_status.get(oid, "unchanged") if diff is not None else "unchanged"
+        if diff is not None and raw_st != "unchanged":
+            ch = _arch_change_status(raw_st)
+            cnode["change"] = ch
+            changes.append({"target": cnid, "change": ch})
+        nodes.append(cnode)
+        sid = source_book.get(oid)
+        if sid:
+            node_sources[cnid] = sid
+
+    for dk in sorted(dom_nid_map.keys()):
+        parent_nid = dom_nid_map[dk]
+        dom_caps = caps_by_dom.get(dk) or []
+        if dom_caps:
+            for cobj in dom_caps[:10]:
+                _attach_child(parent_nid, cobj, "cap")
+        else:
+            children = (comps_by_dom.get(dk) or [])[:4] or (cons_by_dom.get(dk) or [])[:4]
+            for child in children:
+                pfx = "cmp" if child.get("kind") == "component" else "con"
+                _attach_child(parent_nid, child, pfx)
+
+    for cobj in unassigned_caps[:10]:
+        _attach_child(root_nid, cobj, "cap")
+
+    if len(nodes) < 2:
+        return None
+
+    spec: dict[str, Any] = {
+        "schema_version": 1,
+        "diagram_type": "tree",
+        "meta": {
+            "title": _clean_short_label(f"{project_name} · 领域与能力层级", 64, "领域与能力层级"),
+            "subtitle": "层级包含关系（非调用边）",
+            "locale": "zh-CN",
+            "output": f"{diag_id}.html",
+            "feedback_links": False,
+        },
+        "layout": {"direction": "down"},
+        "nodes": nodes,
+    }
+    return _build_diagram_block(
+        diag_id=diag_id,
+        diagram_type="tree",
+        spec=spec,
+        source_book=source_book,
+        node_sources=node_sources,
+        changes=changes if diff is not None else None,
+    )
+
+
+def _collect_data_entities(
+    model: dict[str, Any],
+    diff: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    arch = model.get("architecture") if isinstance(model.get("architecture"), dict) else {}
+    merged: dict[str, dict[str, Any]] = {}
+    for item in model.get("data_model") or []:
+        if isinstance(item, dict) and item.get("id"):
+            eid = str(item["id"]).strip()
+            merged[eid] = dict(item)
+    for item in arch.get("state_ownership") or []:
+        if isinstance(item, dict) and item.get("id"):
+            eid = str(item["id"]).strip()
+            if eid in merged:
+                for k, v in item.items():
+                    if not merged[eid].get(k) and v:
+                        merged[eid][k] = v
+            else:
+                merged[eid] = dict(item)
+    if isinstance(diff, dict):
+        dims = diff.get("dimensions") if isinstance(diff.get("dimensions"), dict) else {}
+        for dim_name in ("data", "structure"):
+            dim = dims.get(dim_name)
+            if not isinstance(dim, dict):
+                continue
+            for entry in dim.get("removed") or []:
+                if isinstance(entry, dict) and entry.get("kind") in ("data_object", "state_ownership") and entry.get("id"):
+                    obj = entry.get("object")
+                    if isinstance(obj, dict):
+                        merged.setdefault(str(entry["id"]).strip(), dict(obj))
+    return [merged[k] for k in sorted(merged.keys())[:_MAX_ERD_ENTITIES]]
+
+
+def _build_data_model_erd_diagram(
+    model: dict[str, Any],
+    *,
+    diff: dict[str, Any] | None,
+    target_reg: _IdRegistry,
+    source_book: _SourceBook,
+) -> dict[str, Any] | None:
+    raw_entities = _collect_data_entities(model, diff=diff)
+    if len(raw_entities) < 2:
+        return None
+    diff_status, _ = _collect_diff_status_map(diff)
+    diag_id = target_reg.allocate("diag:erd:data", "diag-data-erd", prefix="diag", max_len=_MAX_DIAGRAM_ID_LEN)
+    ent_reg = _IdRegistry(avoid_reserved=True)
+    raw_to_erd: dict[str, str] = {}
+    for ent in raw_entities:
+        raw_id = str(ent["id"]).strip()
+        raw_to_erd[raw_id] = ent_reg.allocate(f"ent:{raw_id}", raw_id, prefix="ent", max_len=48)
+
+    entities_out: list[dict[str, Any]] = []
+    relationships_out: list[dict[str, Any]] = []
+    rel_reg = _IdRegistry(avoid_reserved=False)
+    node_sources: dict[str, str] = {}
+    changes: list[dict[str, str]] = []
+    seen_rels: set[tuple[str, str, str]] = set()
+
+    # 按 tag（域带）分行排列，确保每个 tag 严格占据实心 1xN 矩形（避免 Archify ERD L 型域带报错）
+    tag_buckets: dict[str, list[str]] = {}
+    ent_tags: dict[str, str] = {}
+    for ent in raw_entities:
+        raw_id = str(ent["id"]).strip()
+        st_kind = str(ent.get("kind") or "authority").strip()
+        if st_kind == "data_object":
+            st_kind = str(ent.get("ownership") or "authority").strip()
+        tlabel = _clean_short_label(st_kind, 20, "entity")
+        ent_tags[raw_id] = tlabel
+        tag_buckets.setdefault(tlabel, []).append(raw_id)
+
+    pos_by_raw_id: dict[str, tuple[int, int]] = {}
+    use_domain_tags = len(tag_buckets) <= 13 and all(len(v) <= 13 for v in tag_buckets.values())
+    if use_domain_tags:
+        cur_row = 0
+        for tlabel in sorted(tag_buckets.keys()):
+            for col_idx, raw_id in enumerate(tag_buckets[tlabel]):
+                pos_by_raw_id[raw_id] = (cur_row, col_idx)
+            cur_row += 1
+    else:
+        for idx, ent in enumerate(raw_entities):
+            pos_by_raw_id[str(ent["id"]).strip()] = (idx // 3, idx % 3)
+
+    for idx, ent in enumerate(raw_entities):
+        raw_id = str(ent["id"]).strip()
+        erd_id = raw_to_erd[raw_id]
+        st_kind = str(ent.get("kind") or "authority").strip()
+        if st_kind == "data_object":
+            st_kind = str(ent.get("ownership") or "authority").strip()
+        carrier = _strip_bad_chars(ent.get("carrier") or ent.get("path") or "")
+        owner_mod = _strip_bad_chars(ent.get("owner_module") or ent.get("owner") or "")
+        rebuilt_by = _strip_bad_chars(ent.get("rebuilt_by") or "")
+        raw_derived = ent.get("derived_from")
+        derived_refs: list[str] = []
+        if isinstance(raw_derived, str) and raw_derived.strip() and raw_derived.strip() != "-":
+            derived_refs = [tok.strip() for tok in re.split(r"[,;\s]+", raw_derived) if tok.strip()]
+        elif isinstance(raw_derived, list):
+            derived_refs = [str(x).strip() for x in raw_derived if str(x).strip()]
+
+        attrs: list[dict[str, Any]] = [{"name": "id", "type": "key", "key": "pk"}]
+        used_attr_names: set[str] = {"id"}
+
+        def _add_attr(name: str, atype: str, *, key: str | None = None, ref: str = "") -> None:
+            aname = _clean_short_label(name, 28, "field")
+            if aname in used_attr_names:
+                return
+            used_attr_names.add(aname)
+            attr_obj: dict[str, Any] = {"name": aname}
+            if atype:
+                attr_obj["type"] = _clean_short_label(atype, 30)
+            if key == "fk" and ref:
+                attr_obj["key"] = "fk"
+                attr_obj["references"] = ref
+            elif key in ("pk", "uk"):
+                attr_obj["key"] = key
+            attrs.append(attr_obj)
+
+        if carrier:
+            _add_attr("carrier", carrier)
+        if owner_mod:
+            _add_attr("owner_module", owner_mod)
+        if st_kind:
+            _add_attr("kind", st_kind)
+        if rebuilt_by:
+            _add_attr("rebuilt_by", rebuilt_by)
+
+        for field in (ent.get("fields") or ent.get("attributes") or [])[:4]:
+            if isinstance(field, dict) and field.get("name"):
+                _add_attr(str(field["name"]), str(field.get("type") or "value"))
+            elif isinstance(field, str) and field.strip():
+                _add_attr(field.strip(), "field")
+
+        for ref_raw in derived_refs:
+            target_erd = raw_to_erd.get(ref_raw)
+            if not target_erd or target_erd == erd_id:
+                continue
+            attr_name = "derived_from" if "derived_from" not in used_attr_names else f"ref_{target_erd[:16]}"
+            _add_attr(attr_name, "ref", key="fk", ref=f"{target_erd}.id")
+            rkey = (erd_id, target_erd, "derived_from")
+            if rkey not in seen_rels:
+                seen_rels.add(rkey)
+                relationships_out.append({
+                    "id": rel_reg.allocate(f"rel:{erd_id}:{target_erd}", f"rel-{erd_id}-{target_erd}", prefix="rel", max_len=48),
+                    "from": erd_id,
+                    "to": target_erd,
+                    "label": "派生自",
+                    "fromCardinality": "many",
+                    "toCardinality": "one",
+                    "identifying": False,
+                    "variant": "dashed",
+                })
+
+        for rel_ref in (ent.get("references") or ent.get("relations") or []):
+            if isinstance(rel_ref, dict):
+                tgt_raw = str(rel_ref.get("to") or rel_ref.get("target") or "").strip()
+                rlabel = _clean_short_label(rel_ref.get("label") or rel_ref.get("relation") or "关联", 18, "关联")
+            elif isinstance(rel_ref, str):
+                tgt_raw = rel_ref.strip()
+                rlabel = "关联"
+            else:
+                continue
+            target_erd = raw_to_erd.get(tgt_raw)
+            if not target_erd or target_erd == erd_id:
+                continue
+            rkey = (erd_id, target_erd, rlabel)
+            if rkey not in seen_rels:
+                seen_rels.add(rkey)
+                relationships_out.append({
+                    "id": rel_reg.allocate(f"rel:{erd_id}:{target_erd}:{rlabel}", f"rel-{erd_id}-{target_erd}", prefix="rel", max_len=48),
+                    "from": erd_id,
+                    "to": target_erd,
+                    "label": rlabel,
+                    "fromCardinality": "many",
+                    "toCardinality": "one",
+                })
+
+        detail_parts = [f"实体：{raw_id}"]
+        if st_kind:
+            detail_parts.append(f"类别：{st_kind}")
+        if owner_mod:
+            detail_parts.append(f"持有模块：{owner_mod}")
+        if carrier:
+            detail_parts.append(f"载体：{carrier}")
+        if rebuilt_by:
+            detail_parts.append(f"重建：{rebuilt_by}")
+        ent_row, ent_col = pos_by_raw_id[raw_id]
+        ent_node: dict[str, Any] = {
+            "id": erd_id,
+            "label": _clean_short_label(_object_display_name(ent, raw_id), 32, raw_id),
+            "row": ent_row,
+            "col": ent_col,
+            "attributes": attrs,
+            "detail": _clip(" | ".join(detail_parts), _DETAIL_LIMIT),
+        }
+        if use_domain_tags:
+            ent_node["tag"] = ent_tags[raw_id]
+        raw_st = diff_status.get(raw_id, "unchanged") if diff is not None else "unchanged"
+        if diff is not None and raw_st != "unchanged":
+            ch = _arch_change_status(raw_st)
+            ent_node["change"] = ch
+            changes.append({"target": erd_id, "change": ch})
+        entities_out.append(ent_node)
+        sid = source_book.get(raw_id) or (source_book.get(owner_mod) if owner_mod else None)
+        if sid:
+            node_sources[erd_id] = sid
+
+    spec: dict[str, Any] = {
+        "schema_version": 1,
+        "diagram_type": "erd",
+        "meta": {
+            "title": "数据实体与状态主权关系",
+            "locale": "zh-CN",
+            "output": f"{diag_id}.html",
+            "feedback_links": False,
+        },
+        "layout": {"mode": "grid", "gapX": 72, "gapY": 44},
+        "entities": entities_out,
+    }
+    if relationships_out:
+        spec["relationships"] = relationships_out
+    return _build_diagram_block(
+        diag_id=diag_id,
+        diagram_type="erd",
+        spec=spec,
+        source_book=source_book,
+        node_sources=node_sources,
+        changes=changes if diff is not None else None,
+    )
+
+
+def _build_scenario_sequence_diagram(
+    scen: dict[str, Any],
+    *,
+    comp_by_id: dict[str, dict[str, Any]],
+    state_owners: set[str],
+    target_reg: _IdRegistry,
+    source_book: _SourceBook,
+) -> dict[str, Any] | None:
+    sid = str(scen.get("id") or "").strip()
+    if not sid:
+        return None
+    title = _object_display_name(scen, sid)
+    fork = scen.get("fork") if isinstance(scen.get("fork"), dict) else {}
+
+    def _extract_step_tuple(step: Any) -> tuple[str, str, str, str]:
+        if isinstance(step, dict):
+            src = _strip_bad_chars(step.get("from") or step.get("participant") or step.get("actor") or "")
+            dst = _strip_bad_chars(step.get("to") or "")
+            action = _strip_bad_chars(
+                step.get("action")
+                or step.get("text")
+                or step.get("label")
+                or step.get("description")
+                or step.get("summary")
+                or ""
+            )
+            payload = _strip_bad_chars(step.get("payload") or step.get("guard") or "")
+            return src, dst, action or _format_step_item(step), payload
+        txt = _strip_bad_chars(step)
+        return "", "", txt, ""
+
+    ordered_groups: list[tuple[str, str, list[Any]]] = []
+    if scen.get("shared_prefix"):
+        ordered_groups.append(("共同前缀", "default", list(scen.get("shared_prefix") or [])))
+    if fork.get("branch_before"):
+        ordered_groups.append(("旧路径", "dashed", list(fork.get("branch_before") or [])))
+    if fork.get("branch_after"):
+        ordered_groups.append(("新路径", "emphasis", list(fork.get("branch_after") or [])))
+    if scen.get("shared_suffix"):
+        ordered_groups.append(("共同后缀", "return", list(scen.get("shared_suffix") or [])))
+    if not ordered_groups and scen.get("steps"):
+        ordered_groups.append(("执行步骤", "default", list(scen.get("steps") or [])))
+    if not ordered_groups:
+        return None
+
+    # 收集参与者
+    raw_parts: list[str] = []
+    seen_parts: set[str] = set()
+
+    def _add_part(name: str) -> None:
+        tok = _strip_bad_chars(name)
+        if tok and tok not in seen_parts and len(raw_parts) < _MAX_SEQ_PARTICIPANTS:
+            seen_parts.add(tok)
+            raw_parts.append(tok)
+
+    for p in (scen.get("participants") or []):
+        _add_part(str(p))
+    for c in (scen.get("components") or []):
+        _add_part(str(c))
+    for _glabel, _gvar, steps in ordered_groups:
+        for st in steps:
+            s_from, s_to, _act, _pay = _extract_step_tuple(st)
+            if s_from:
+                _add_part(s_from)
+            if s_to:
+                _add_part(s_to)
+
+    if len(raw_parts) < 2:
+        if "caller" not in seen_parts:
+            raw_parts.insert(0, "caller")
+            seen_parts.add("caller")
+        else:
+            raw_parts.append("service")
+    if len(raw_parts) < 2:
+        return None
+
+    diag_id = target_reg.allocate(f"diag:seq:{sid}", f"diag-seq-{sid}", prefix="seq", max_len=_MAX_DIAGRAM_ID_LEN)
+    p_reg = _IdRegistry(avoid_reserved=True)
+    part_map: dict[str, str] = {}
+    participants_out: list[dict[str, Any]] = []
+    node_sources: dict[str, str] = {}
+
+    for raw_p in raw_parts:
+        pid = p_reg.allocate(f"p:{raw_p}", raw_p, prefix="p", max_len=36)
+        part_map[raw_p] = pid
+        comp = comp_by_id.get(raw_p)
+        if isinstance(comp, dict):
+            ptype = _infer_component_type(comp, state_owners)
+            plabel = _clean_short_label(_object_display_name(comp, raw_p), 18, raw_p)
+            psub = _clean_short_label(comp.get("domain") or "component", 18)
+        elif raw_p == "caller":
+            ptype, plabel, psub = "external", "调用方", "外部入口"
+        else:
+            ptype, plabel, psub = "backend", _clean_short_label(raw_p, 18, raw_p), "参与者"
+        participants_out.append({"id": pid, "type": ptype, "label": plabel, "sublabel": psub})
+        src_id = source_book.get(raw_p)
+        if src_id:
+            node_sources[pid] = src_id
+
+    # 构建有序消息与分叉 segments
+    msg_reg = _IdRegistry(avoid_reserved=False)
+    messages_out: list[dict[str, Any]] = []
+    segments_out: list[dict[str, Any]] = []
+    cur_y = 160
+    part_ids = [p["id"] for p in participants_out]
+    step_idx = 0
+
+    for g_idx, (g_label, g_variant, steps) in enumerate(ordered_groups):
+        if len(messages_out) >= _MAX_SEQ_MESSAGES:
+            break
+        seg_first_y: int | None = None
+        seg_last_y: int | None = None
+        for st in steps:
+            if len(messages_out) >= _MAX_SEQ_MESSAGES:
+                break
+            s_from, s_to, full_action, payload = _extract_step_tuple(st)
+            if not full_action:
+                continue
+            from_pid = part_map.get(s_from) or part_ids[step_idx % len(part_ids)]
+            to_pid = part_map.get(s_to) or part_ids[(part_ids.index(from_pid) + 1) % len(part_ids)]
+            if from_pid == to_pid:
+                to_pid = part_ids[(part_ids.index(from_pid) + 1) % len(part_ids)]
+            short_label = _clean_short_label(full_action, _MAX_SEQ_LABEL_LEN, "步骤")
+            msg: dict[str, Any] = {
+                "id": msg_reg.allocate(f"m:{step_idx}", f"m-{step_idx + 1}", prefix="m", max_len=36),
+                "from": from_pid,
+                "to": to_pid,
+                "y": cur_y,
+                "label": short_label,
+                "variant": g_variant,
+                "detail": _clip(full_action + (f" | 守卫/载荷：{payload}" if payload else ""), _DETAIL_LIMIT),
+            }
+            if seg_first_y is None:
+                seg_first_y = cur_y
+            seg_last_y = cur_y
+            messages_out.append(msg)
+            cur_y += 42
+            step_idx += 1
+        if seg_first_y is not None and seg_last_y is not None and len(ordered_groups) > 1:
+            segments_out.append({
+                "from": max(146, seg_first_y - 14),
+                "to": seg_last_y + 18,
+                "label": _clean_short_label(g_label, 20, "阶段"),
+            })
+            if g_idx < len(ordered_groups) - 1:
+                cur_y += 28
+
+    if not messages_out:
+        return None
+
+    view_w = max(1120, len(participants_out) * 260 + 200)
+    max_msg_y = max(int(m["y"]) for m in messages_out)
+    max_seg_to = max((int(s["to"]) for s in segments_out), default=max_msg_y)
+    view_h = max(480, max(max_msg_y, max_seg_to) + 120)
+    spec: dict[str, Any] = {
+        "schema_version": 1,
+        "diagram_type": "sequence",
+        "meta": {
+            "title": _clean_short_label(f"{title} · 场景时序", 64, "场景时序"),
+            "subtitle": _clean_short_label(sid, 48),
+            "locale": "zh-CN",
+            "output": f"{diag_id}.html",
+            "column_fit": "spread",
+            "viewBox": [view_w, view_h],
+            "feedback_links": False,
+        },
+        "participants": participants_out,
+        "messages": messages_out,
+    }
+    if segments_out:
+        spec["segments"] = segments_out
+    return _build_diagram_block(
+        diag_id=diag_id,
+        diagram_type="sequence",
+        spec=spec,
+        source_book=source_book,
+        node_sources=node_sources,
+    )
+
+
+def _infer_lifecycle_state_type(state_name: str, idx: int, total: int) -> str:
+    low = state_name.strip().lower()
+    if any(k in low for k in ("fail", "error", "abort", "cancel", "reject", "expire", "rollback", "dead", "失败", "报错", "取消", "回滚")):
+        return "failure"
+    if any(k in low for k in ("wait", "block", "pause", "hold", "pending_human", "等待", "阻塞", "暂停")):
+        return "waiting"
+    if any(k in low for k in ("check", "decide", "decision", "gate", "verify", "validate", "review", "校验", "审核", "判定")):
+        return "decision"
+    if any(k in low for k in ("done", "complete", "finish", "commit", "success", "approved", "published", "closed", "完成", "成功", "提交")):
+        return "success"
+    if idx == 0 or any(k in low for k in ("idle", "init", "start", "draft", "queued", "empty", "new", "初始", "待启动", "草稿")):
+        return "start"
+    if idx == total - 1 and total >= 2 and not any(k in low for k in ("loop", "retry", "running")):
+        return "active"
+    return "active"
+
+
+def _derive_lifecycle_main_path(
+    state_ids: list[str],
+    state_types: dict[str, str],
+    transitions: list[dict[str, Any]],
+) -> list[str]:
+    adj: dict[str, list[str]] = {sid: [] for sid in state_ids}
+    in_deg: dict[str, int] = {sid: 0 for sid in state_ids}
+    for tr in transitions:
+        u, v = tr["from"], tr["to"]
+        if u == v or u not in adj or v not in adj:
+            continue
+        if v not in adj[u]:
+            adj[u].append(v)
+            in_deg[v] += 1
+
+    starts = [s for s in state_ids if state_types.get(s) == "start"] + [s for s in state_ids if in_deg.get(s, 0) == 0] + list(state_ids)
+    seen_starts: list[str] = []
+    for s in starts:
+        if s not in seen_starts and adj.get(s):
+            seen_starts.append(s)
+    if not seen_starts:
+        return []
+
+    best_path: list[str] = []
+    best_score = -1
+    visits = 0
+
+    def _dfs(path: list[str], visited: set[str]) -> None:
+        nonlocal best_path, best_score, visits
+        visits += 1
+        if visits > 2000:
+            return
+        cur = path[-1]
+        if len(path) >= 2:
+            end_bonus = 2 if state_types.get(cur) == "success" else (0 if state_types.get(cur) == "failure" else 1)
+            fail_penalty = sum(1 for x in path[1:-1] if state_types.get(x) == "failure")
+            score = len(path) * 10 + end_bonus * 3 - fail_penalty * 8
+            if score > best_score:
+                best_score = score
+                best_path = list(path)
+        for nxt in adj.get(cur, []):
+            if nxt in visited:
+                continue
+            visited.add(nxt)
+            path.append(nxt)
+            _dfs(path, visited)
+            path.pop()
+            visited.remove(nxt)
+
+    for s in seen_starts[:4]:
+        _dfs([s], {s})
+        if visits > 2000:
+            break
+    if len(best_path) >= 2:
+        return best_path
+    for tr in transitions:
+        if tr["from"] != tr["to"] and tr["from"] in adj and tr["to"] in adj:
+            return [tr["from"], tr["to"]]
+    return []
+
+
+def _build_mechanism_lifecycle_diagram(
+    mech: dict[str, Any],
+    *,
+    target_reg: _IdRegistry,
+    source_book: _SourceBook,
+) -> dict[str, Any] | None:
+    mid = str(mech.get("id") or "").strip()
+    if not mid:
+        return None
+    title = _object_display_name(mech, mid)
+    raw_transitions = [t for t in (mech.get("transitions") or []) if isinstance(t, dict)]
+    raw_states: list[str] = []
+    seen_states: set[str] = set()
+    for s in mech.get("states") or []:
+        tok = _strip_bad_chars(s)
+        if tok and tok not in seen_states:
+            seen_states.add(tok)
+            raw_states.append(tok)
+    for tr in raw_transitions:
+        for k in ("from_state", "to_state", "from", "to"):
+            tok = _strip_bad_chars(tr.get(k) or "")
+            if tok and tok not in seen_states:
+                seen_states.add(tok)
+                raw_states.append(tok)
+    if len(raw_states) < 2:
+        return None
+
+    diag_id = target_reg.allocate(f"diag:life:{mid}", f"diag-life-{mid}", prefix="life", max_len=_MAX_DIAGRAM_ID_LEN)
+    s_reg = _IdRegistry(avoid_reserved=True)
+    raw_to_sid: dict[str, str] = {}
+    states_out: list[dict[str, Any]] = []
+    state_types: dict[str, str] = {}
+    for idx, sname in enumerate(raw_states):
+        st_id = s_reg.allocate(f"st:{sname}", sname, prefix="st", max_len=36)
+        raw_to_sid[sname] = st_id
+        stype = _infer_lifecycle_state_type(sname, idx, len(raw_states))
+        state_types[st_id] = stype
+        states_out.append({
+            "id": st_id,
+            "type": stype,
+            "label": _clean_short_label(sname, 24, sname),
+            "step": f"{idx + 1:02d}",
+        })
+
+    t_reg = _IdRegistry(avoid_reserved=False)
+    transitions_out: list[dict[str, Any]] = []
+    for idx, tr in enumerate(raw_transitions):
+        u_raw = _strip_bad_chars(tr.get("from_state") or tr.get("from") or "")
+        v_raw = _strip_bad_chars(tr.get("to_state") or tr.get("to") or "")
+        if u_raw not in raw_to_sid or v_raw not in raw_to_sid:
+            continue
+        u_id, v_id = raw_to_sid[u_raw], raw_to_sid[v_raw]
+        tid = t_reg.allocate(f"tr:{tr.get('id') or idx}", str(tr.get("id") or f"tr-{idx + 1}"), prefix="tr", max_len=36)
+        evt = _clean_short_label(tr.get("event") or tr.get("label") or "", 24, "转移")
+        guard = _strip_bad_chars(tr.get("guard") or "")
+        action = _strip_bad_chars(tr.get("action") or "")
+        detail_parts = []
+        if guard:
+            detail_parts.append(f"守卫：{guard}")
+        if action:
+            detail_parts.append(f"动作：{action}")
+        fp = tr.get("failure_post") if isinstance(tr.get("failure_post"), dict) else {}
+        if fp:
+            detail_parts.append(
+                f"失败后三态：磁盘={fp.get('disk', '-')} / 内存={fp.get('memory', '-')} / 重试={fp.get('retry', '-')}"
+            )
+        tr_obj: dict[str, Any] = {"id": tid, "from": u_id, "to": v_id, "label": evt}
+        if state_types.get(v_id) == "failure":
+            tr_obj["variant"] = "security"
+        elif state_types.get(u_id) == "failure":
+            tr_obj["variant"] = "dashed"
+        if detail_parts:
+            tr_obj["detail"] = _clip("；".join(detail_parts), _DETAIL_LIMIT)
+        transitions_out.append(tr_obj)
+
+    if not transitions_out:
+        for idx in range(len(states_out) - 1):
+            transitions_out.append({
+                "id": t_reg.allocate(f"tr:seq:{idx}", f"tr-{idx + 1}", prefix="tr", max_len=36),
+                "from": states_out[idx]["id"],
+                "to": states_out[idx + 1]["id"],
+                "label": "流转",
+            })
+
+    state_ids = [s["id"] for s in states_out]
+    main_path = _derive_lifecycle_main_path(state_ids, state_types, transitions_out)
+    if len(main_path) < 2:
+        return None
+
+    has_failure_state = any(st == "failure" for st in state_types.values())
+    failure_posts = mech.get("failure_post") or mech.get("exceptions") or []
+    recovery_strategy = _strip_bad_chars(mech.get("recovery_strategy") or "")
+    if (failure_posts or recovery_strategy) and not has_failure_state:
+        rec_id = s_reg.allocate("st:failure_recovery", "failure-recovery", prefix="st", max_len=36)
+        anchor = main_path[len(main_path) // 2] if len(main_path) >= 3 else main_path[0]
+        states_out.append({
+            "id": rec_id,
+            "type": "failure",
+            "label": "异常恢复",
+            "sublabel": "失败后三态",
+            "detail": _clip(recovery_strategy or "详见失败后三态契约卡片", _DETAIL_LIMIT),
+        })
+        transitions_out.append({
+            "id": t_reg.allocate("tr:fail:enter", "tr-fail-enter", prefix="tr", max_len=36),
+            "from": anchor,
+            "to": rec_id,
+            "label": "异常中断",
+            "variant": "security",
+        })
+        transitions_out.append({
+            "id": t_reg.allocate("tr:fail:retry", "tr-fail-retry", prefix="tr", max_len=36),
+            "from": rec_id,
+            "to": anchor,
+            "label": "重试恢复",
+            "variant": "dashed",
+        })
+
+    cards: list[dict[str, Any]] = []
+    invariants = [_clean_short_label(x, 120) for x in (mech.get("invariants") or []) if _strip_bad_chars(x)]
+    if invariants:
+        cards.append({"dot": "emerald", "title": "状态不变量", "items": invariants[:4]})
+    fp_lines: list[str] = []
+    for fp in failure_posts[:4]:
+        if isinstance(fp, dict):
+            fp_lines.append(
+                _clean_short_label(
+                    f"{fp.get('transition') or '异常'}：DISK={fp.get('disk', '-')} / MEM={fp.get('memory', '-')} / RETRY={fp.get('retry', '-')}",
+                    140,
+                )
+            )
+    if not fp_lines and recovery_strategy:
+        fp_lines.append(_clean_short_label(recovery_strategy, 140))
+    if fp_lines:
+        cards.append({"dot": "rose", "title": "异常恢复与失败后三态", "items": fp_lines})
+
+    spec: dict[str, Any] = {
+        "schema_version": 3,
+        "diagram_type": "lifecycle",
+        "meta": {
+            "title": _clean_short_label(f"{title} · 生命周期", 64, "生命周期"),
+            "subtitle": _clean_short_label(mid, 48),
+            "locale": "zh-CN",
+            "output": f"{diag_id}.html",
+            "feedback_links": False,
+        },
+        "mainPath": main_path,
+        "states": states_out,
+        "transitions": transitions_out,
+    }
+    if cards:
+        spec["cards"] = cards
+    node_sources: dict[str, str] = {}
+    mid_src = source_book.get(mid)
+    if mid_src:
+        node_sources[main_path[0]] = mid_src
+    return _build_diagram_block(
+        diag_id=diag_id,
+        diagram_type="lifecycle",
+        spec=spec,
+        source_book=source_book,
+        node_sources=node_sources,
+    )
+
+
+def _build_mechanism_workflow_diagram(
+    mech: dict[str, Any],
+    *,
+    comp_by_id: dict[str, dict[str, Any]],
+    state_owners: set[str],
+    target_reg: _IdRegistry,
+    source_book: _SourceBook,
+) -> dict[str, Any] | None:
+    mid = str(mech.get("id") or "").strip()
+    raw_steps = list(mech.get("steps") or [])
+    if not mid or len(raw_steps) < 2:
+        return None
+    title = _object_display_name(mech, mid)
+    diag_id = target_reg.allocate(f"diag:wf:{mid}", f"diag-wf-{mid}", prefix="wf", max_len=_MAX_DIAGRAM_ID_LEN)
+
+    lane_reg = _IdRegistry(avoid_reserved=True)
+    node_reg = _IdRegistry(avoid_reserved=True)
+    edge_reg = _IdRegistry(avoid_reserved=False)
+
+    raw_to_lane: dict[str, str] = {}
+    lanes_out: list[dict[str, Any]] = []
+    nodes_out: list[dict[str, Any]] = []
+    edges_out: list[dict[str, Any]] = []
+    main_path: list[str] = []
+    node_sources: dict[str, str] = {}
+
+    def _get_lane(actor: str) -> str:
+        key = actor or "main"
+        if key in raw_to_lane:
+            return raw_to_lane[key]
+        if len(lanes_out) >= _MAX_WORKFLOW_LANES:
+            return lanes_out[0]["id"]
+        lid = lane_reg.allocate(f"lane:{key}", key, prefix="lane", max_len=36)
+        raw_to_lane[key] = lid
+        lanes_out.append({
+            "id": lid,
+            "label": "主执行流" if key == "main" else _clean_short_label(key, 24, "执行层"),
+        })
+        return lid
+
+    exc_lane_id: str | None = None
+
+    def _ensure_exc_lane() -> str:
+        nonlocal exc_lane_id
+        if exc_lane_id is None:
+            exc_lane_id = lane_reg.allocate("lane:exception", "exception-recovery", prefix="lane", max_len=36)
+            lanes_out.append({"id": exc_lane_id, "label": "异常与恢复", "variant": "exception"})
+        return exc_lane_id
+
+    for idx, step in enumerate(raw_steps[:_MAX_WORKFLOW_STEPS]):
+        if isinstance(step, dict):
+            actor = _strip_bad_chars(step.get("actor_component") or step.get("actor") or step.get("component") or "")
+            label_raw = _strip_bad_chars(step.get("action") or step.get("text") or step.get("label") or _format_step_item(step))
+            fail_branch = _strip_bad_chars(step.get("failure_branch") or "")
+            is_decision = bool(fail_branch) or any(k in label_raw.lower() for k in ("check", "verify", "gate", "判定", "校验", "检查"))
+        else:
+            actor = ""
+            label_raw = _strip_bad_chars(step)
+            fail_branch = ""
+            is_decision = any(k in label_raw.lower() for k in ("check", "verify", "gate", "判定", "校验", "检查"))
+        if not label_raw:
+            continue
+        lane_id = _get_lane(actor)
+        nid = node_reg.allocate(f"wf:step:{idx}", f"step-{idx + 1}", prefix="step", max_len=36)
+        comp = comp_by_id.get(actor) if actor else None
+        ntype = "security" if is_decision else (_infer_component_type(comp, state_owners) if isinstance(comp, dict) else "backend")
+        nodes_out.append({
+            "id": nid,
+            "lane": lane_id,
+            "type": ntype,
+            "label": _clean_short_label(label_raw, 28, f"步骤 {idx + 1}"),
+            "sublabel": f"S{idx + 1}",
+            "detail": _clip(label_raw, _DETAIL_LIMIT),
+        })
+        if main_path:
+            edges_out.append({
+                "id": edge_reg.allocate(f"e:{main_path[-1]}:{nid}", f"e-{idx}", prefix="e", max_len=36),
+                "from": main_path[-1],
+                "to": nid,
+                "variant": "emphasis",
+                "role": "main",
+            })
+        main_path.append(nid)
+        actor_src = source_book.get(actor) if actor else None
+        if actor_src:
+            node_sources[nid] = actor_src
+        elif idx == 0 and source_book.get(mid):
+            node_sources[nid] = source_book.get(mid) or ""
+
+        if fail_branch:
+            elane = _ensure_exc_lane()
+            fnid = node_reg.allocate(f"wf:fail:{idx}", f"fail-{idx + 1}", prefix="fail", max_len=36)
+            nodes_out.append({
+                "id": fnid,
+                "lane": elane,
+                "type": "security",
+                "label": _clean_short_label(fail_branch, 28, "异常恢复"),
+                "sublabel": "异常分支",
+                "detail": _clip(fail_branch, _DETAIL_LIMIT),
+            })
+            edges_out.append({
+                "id": edge_reg.allocate(f"e:fail:{idx}", f"ef-{idx}", prefix="ef", max_len=36),
+                "from": nid,
+                "to": fnid,
+                "label": "异常",
+                "variant": "security",
+                "role": "error",
+                "condition": "异常",
+            })
+
+    recovery_strategy = _strip_bad_chars(mech.get("recovery_strategy") or "")
+    if recovery_strategy and exc_lane_id is None and main_path:
+        elane = _ensure_exc_lane()
+        rnid = node_reg.allocate("wf:recovery", "recovery", prefix="rec", max_len=36)
+        nodes_out.append({
+            "id": rnid,
+            "lane": elane,
+            "type": "security",
+            "label": _clean_short_label(recovery_strategy, 28, "恢复策略"),
+            "sublabel": "失败回退",
+            "detail": _clip(recovery_strategy, _DETAIL_LIMIT),
+        })
+        edges_out.append({
+            "id": edge_reg.allocate("e:recovery", "e-recovery", prefix="er", max_len=36),
+            "from": main_path[-1],
+            "to": rnid,
+            "label": "回退",
+            "variant": "dashed",
+            "role": "error",
+            "condition": "失败",
+        })
+
+    if len(main_path) < 2 or not lanes_out:
+        return None
+
+    spec: dict[str, Any] = {
+        "schema_version": 2,
+        "diagram_type": "workflow",
+        "meta": {
+            "title": _clean_short_label(f"{title} · 算法流程", 64, "算法流程"),
+            "subtitle": _clean_short_label(mid, 48),
+            "locale": "zh-CN",
+            "output": f"{diag_id}.html",
+            "feedback_links": False,
+        },
+        "layout": {"mode": "auto"},
+        "lanes": lanes_out,
+        "mainPath": main_path,
+        "nodes": nodes_out,
+        "edges": edges_out,
+    }
+    return _build_diagram_block(
+        diag_id=diag_id,
+        diagram_type="workflow",
+        spec=spec,
+        source_book=source_book,
+        node_sources=node_sources,
+    )
+
+
+def _build_data_model_panel(
+    model: dict[str, Any],
+    *,
+    diff: dict[str, Any] | None,
+    target_reg: _IdRegistry,
+    source_book: _SourceBook,
+) -> dict[str, Any] | None:
+    erd_block = _build_data_model_erd_diagram(
+        model,
+        diff=diff,
+        target_reg=target_reg,
+        source_book=source_book,
+    )
+    if erd_block is None:
+        return None
+    panel_id = target_reg.reserve(_DATA_MODEL_PANEL_ID)
+    entities = _collect_data_entities(model, diff=diff)
+    blocks: list[dict[str, Any]] = [
+        {
+            "id": target_reg.allocate("blk:data:intro", "blk-data-intro", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
+            "type": "prose",
+            "text": f"共识别 {len(entities)} 个持久化数据实体与状态主权载体，虚线关系标示派生投影依赖。",
+        },
+        erd_block,
+    ]
+    return {
+        "id": panel_id,
+        "title": "核心数据实体与状态主权如何关联？",
+        "span": 12,
+        "blocks": blocks,
+    }
+
+
 def _build_overview_panel(
     model: dict[str, Any],
     *,
@@ -1087,6 +2273,8 @@ def _build_overview_panel(
     focus_id: str | None,
     ev_map: dict[str, dict[str, Any]],
     drift_stale: set[str],
+    project_name: str = "项目",
+    diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     panel_id = target_reg.reserve("panel-overview")
     blocks: list[dict[str, Any]] = []
@@ -1098,6 +2286,8 @@ def _build_overview_panel(
     mechs = _iter_mechanisms(model)
     scens = _iter_scenarios(model)
     ev_counts = ev_summary["counts"]
+    tiers = ev_summary.get("tiers") or {}
+    qm = ev_summary.get("quality_metrics") or {}
 
     if focus_id:
         idx = index_model(model)
@@ -1107,7 +2297,7 @@ def _build_overview_panel(
             fkind = _strip_bad_chars(fobj.get("kind") or "对象")
             fname = _object_display_name(fobj, focus_id)
             blocks.append({
-                "id": target_reg.allocate("blk:focus", "blk-focus-callout", prefix="blk"),
+                "id": target_reg.allocate("blk:focus", "blk-focus-callout", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
                 "type": "callout",
                 "level": "note",
                 "title": _clip(f"当前聚焦：{focus_id}", _SHORT_LIMIT),
@@ -1119,7 +2309,7 @@ def _build_overview_panel(
 
     if baseline_state == "empty":
         blocks.append({
-            "id": target_reg.allocate("blk:empty", "blk-empty-baseline", prefix="blk"),
+            "id": target_reg.allocate("blk:empty", "blk-empty-baseline", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
             "type": "callout",
             "level": "open-question",
             "title": "空基线提示",
@@ -1155,10 +2345,92 @@ def _build_overview_panel(
         },
     ]
     blocks.append({
-        "id": target_reg.allocate("blk:overview:facts", "blk-overview-facts", prefix="blk"),
+        "id": target_reg.allocate("blk:overview:facts", "blk-overview-facts", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
         "type": "facts",
         "entries": entries,
     })
+
+    # 五档证据真实度与模型质量原生 metric 块
+    metric_specs = [
+        (
+            "behavior_tested",
+            EVIDENCE_TIER_LABELS["behavior_tested"],
+            int(tiers.get("behavior_tested", 0)),
+            "条",
+            None,
+            "具备零退出码运行回执的实测验证证据",
+        ),
+        (
+            "source_verified",
+            EVIDENCE_TIER_LABELS["source_verified"],
+            int(tiers.get("source_verified", 0)),
+            "条",
+            None,
+            f"符号已核对 {int(tiers.get('symbol_verified', 0))} · 仅文件存在 {int(tiers.get('file_exists_only', 0))}",
+        ),
+        (
+            "inferred_or_declared",
+            EVIDENCE_TIER_LABELS["inferred_or_declared"],
+            int(tiers.get("inferred_or_declared", 0)),
+            "条",
+            None,
+            f"含仅命令声明未测 {int(tiers.get('command_declared', 0))} 条",
+        ),
+        (
+            "missing",
+            EVIDENCE_TIER_LABELS["missing"],
+            int(tiers.get("missing", 0)),
+            "条",
+            None,
+            "引用目标缺失或未登记证据",
+        ),
+        (
+            "stale_or_refuted",
+            EVIDENCE_TIER_LABELS["stale_or_refuted"],
+            int(tiers.get("stale_or_refuted", 0)),
+            "条",
+            None,
+            "内容哈希漂移、失败回执或反证推翻",
+        ),
+        (
+            "code_anchoring_rate",
+            "代码锚定率",
+            round(float(qm.get("code_anchoring_rate") or 0.0) * 100, 1),
+            "%",
+            100,
+            "具备有效核对或实测证据的组件占比",
+        ),
+        (
+            "dynamic_mechanism_coverage",
+            "动态机制覆盖率",
+            round(float(qm.get("dynamic_mechanism_coverage") or 0.0) * 100, 1),
+            "%",
+            100,
+            "含步骤与失败恢复说明机制的域占比",
+        ),
+    ]
+    for mkey, mlabel, mval, munit, mlimit, mnote in metric_specs:
+        mblk: dict[str, Any] = {
+            "id": target_reg.allocate(f"blk:ov:metric:{mkey}", f"blk-ov-metric-{mkey}", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
+            "type": "metric",
+            "label": mlabel,
+            "value": mval,
+            "unit": munit,
+            "note": mnote,
+        }
+        if mlimit is not None:
+            mblk["limit"] = mlimit
+        blocks.append(mblk)
+
+    tree_block = _build_domain_tree_diagram(
+        model,
+        project_name=project_name,
+        diff=diff,
+        target_reg=target_reg,
+        source_book=source_book,
+    )
+    if tree_block is not None:
+        blocks.append(tree_block)
 
     summary = _strip_bad_chars(overview.get("summary") or "")
     problem = _strip_bad_chars(overview.get("problem") or "")
@@ -1352,30 +2624,25 @@ def _build_architecture_panel(
             })
             node_blocks[arch_id] = blk_id
 
-    diag_block: dict[str, Any] = {
-        "id": diag_id,
-        "type": "diagram",
-        "diagramType": "architecture",
-        "spec": copy.deepcopy(arch_spec),
-    }
-    if node_sources:
-        diag_block["nodeSources"] = node_sources
-    if node_blocks:
-        diag_block["nodeBlocks"] = node_blocks
+    arch_changes: list[dict[str, str]] = []
     if diff is not None:
-        changes: list[dict[str, str]] = []
-        seen_targets: set[str] = set()
         for node in arch_spec.get("components") or []:
             ch = node.get("change")
             nid = str(node.get("id") or "")
-            if nid and ch in ("added", "removed", "modified") and nid not in seen_targets:
-                changes.append({"target": nid, "change": ch})
-                seen_targets.add(nid)
-        if changes:
-            diag_block["changes"] = changes[:_ARCHIFY_MAX_ITEMS]
+            if nid and ch in ("added", "removed", "modified"):
+                arch_changes.append({"target": nid, "change": ch})
+    diag_block = _build_diagram_block(
+        diag_id=diag_id,
+        diagram_type="architecture",
+        spec=arch_spec,
+        source_book=source_book,
+        node_sources=node_sources,
+        node_blocks=node_blocks,
+        changes=arch_changes if diff is not None else None,
+    )
 
     blocks.append({
-        "id": target_reg.allocate("blk:arch:intro", "blk-arch-intro", prefix="blk"),
+        "id": target_reg.allocate("blk:arch:intro", "blk-arch-intro", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
         "type": "prose",
         "text": (
             f"架构图包含 {len(arch_spec.get('components') or [])} 个节点、"
@@ -1385,6 +2652,37 @@ def _build_architecture_panel(
         ),
     })
     blocks.append(diag_block)
+
+    # 左右联动导览 steps（指向核心组件节点，变更组件优先）
+    if comps:
+        diff_st_map, _ = _collect_diff_status_map(diff)
+        guide_comps = sorted(
+            comps,
+            key=lambda c: (0 if diff_st_map.get(str(c["id"]), "unchanged") != "unchanged" else 1, str(c["id"])),
+        )[:12]
+        guide_items: list[dict[str, Any]] = []
+        for comp in guide_comps:
+            cid = str(comp["id"])
+            arch_id = comp_id_map.get(cid)
+            if not arch_id or arch_id not in spec_node_ids:
+                continue
+            st, missing_evs, _ = _classify_object_evidence(comp, ev_map, drift_stale)
+            role = _strip_bad_chars(comp.get("role") or "未填写职责")
+            dom = _strip_bad_chars(comp.get("domain") or "未分域")
+            ch_lbl = diff_st_map.get(cid, "unchanged")
+            badge = f" · {_DIFF_STATUS_LABELS.get(ch_lbl, ch_lbl)}" if (diff is not None and ch_lbl != "unchanged") else ""
+            guide_items.append({
+                "id": target_reg.allocate(f"step:arch:{cid}", f"step-arch-{cid}", prefix="step", max_len=_MAX_DIAGRAM_ID_LEN),
+                "text": _escape_inline(f"{cid}（{dom}{badge}）"),
+                "detail": _escape_inline(f"{role} · 证据：{EVIDENCE_LABELS[st]} [{st}]（缺证 {len(missing_evs)}）"),
+                "target": {"diagram": diag_id, "node": arch_id},
+            })
+        if guide_items:
+            blocks.append({
+                "id": target_reg.allocate("blk:arch:guide", "blk-arch-guide", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
+                "type": "steps",
+                "items": guide_items,
+            })
 
     if comps:
         rows: list[dict[str, Any]] = []
@@ -1491,6 +2789,7 @@ def _build_scenarios_panel(
     drift_stale: set[str],
     target_reg: _IdRegistry,
     source_book: _SourceBook,
+    diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     panel_id = target_reg.reserve("panel-scenarios")
     scenarios = _iter_scenarios(model)
@@ -1498,13 +2797,33 @@ def _build_scenarios_panel(
 
     if not scenarios:
         blocks.append({
-            "id": target_reg.allocate("blk:scen:empty", "blk-scen-empty", prefix="blk"),
+            "id": target_reg.allocate("blk:scen:empty", "blk-scen-empty", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
             "type": "prose",
             "text": "当前模型尚无代表场景与分支路径。证据状态：缺证据 [missing]。",
         })
         return {"id": panel_id, "title": "代表场景如何流转，新旧分支差在哪？", "span": 12, "blocks": blocks}
 
-    for scen in scenarios[:20]:
+    arch = model.get("architecture") if isinstance(model.get("architecture"), dict) else {}
+    comp_by_id = {
+        str(c["id"]): c for c in (arch.get("components") or []) if isinstance(c, dict) and c.get("id")
+    }
+    state_owners = {
+        str(st.get("owner_module"))
+        for st in (arch.get("state_ownership") or [])
+        if isinstance(st, dict) and st.get("owner_module")
+    }
+    diff_st_map, _ = _collect_diff_status_map(diff)
+    ordered_scens = sorted(
+        scenarios,
+        key=lambda sc: (
+            0 if diff_st_map.get(str(sc.get("id") or ""), "unchanged") != "unchanged" else 1,
+            0 if isinstance(sc.get("fork"), dict) and sc.get("fork") else 1,
+            str(sc.get("id") or ""),
+        ),
+    )
+    seq_count = 0
+
+    for scen in ordered_scens[:20]:
         sid = str(scen["id"])
         title = _object_display_name(scen, sid)
         st, missing_evs, stale_evs = _classify_object_evidence(scen, ev_map, drift_stale)
@@ -1522,13 +2841,25 @@ def _build_scenarios_panel(
         fork = scen.get("fork") if isinstance(scen.get("fork"), dict) else {}
 
         blocks.append({
-            "id": target_reg.allocate(f"blk:scen:head:{sid}", f"blk-scen-head-{sid}", prefix="blk"),
+            "id": target_reg.allocate(f"blk:scen:head:{sid}", f"blk-scen-head-{sid}", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
             "type": "prose",
             "text": (
                 f"**{_escape_inline(title)}**（{source_book.ref_link(sid, sid)}）\n\n"
                 f"证据状态：{ev_note}。参与者：{_escape_inline('、'.join(participants) or '未指定')}。"
             ),
         })
+
+        if seq_count < _MAX_MULTI_DIAGRAMS:
+            seq_block = _build_scenario_sequence_diagram(
+                scen,
+                comp_by_id=comp_by_id,
+                state_owners=state_owners,
+                target_reg=target_reg,
+                source_book=source_book,
+            )
+            if seq_block is not None:
+                blocks.append(seq_block)
+                seq_count += 1
 
         io_entries = [
             {"key": "具体输入", "value": _escape_inline("；".join(inputs) or "未提供输入样例")},
@@ -1615,10 +2946,19 @@ def _build_scenarios_panel(
         # 往返步骤：实例场景 -> 机制 -> 组件源码 -> 契约/证据 -> 返回场景
         step_items: list[dict[str, Any]] = []
         step_items.append({
-            "id": target_reg.allocate(f"step:{sid}:1", f"step-{sid}-1", prefix="step"),
+            "id": target_reg.allocate(f"step:{sid}:1", f"step-{sid}-1", prefix="step", max_len=_MAX_DIAGRAM_ID_LEN),
             "text": f"从场景 {source_book.ref_link(sid, title)} 出发",
             "detail": f"输入：{_escape_inline('；'.join(inputs) or '未提供')}；状态：{ev_note}",
         })
+        if fork:
+            g_before = _strip_bad_chars(fork.get("guard_before") or "未记录")
+            g_after = _strip_bad_chars(fork.get("guard_after") or "未记录")
+            div_pt = _strip_bad_chars(fork.get("divergence_point") or "未标明分叉点")
+            step_items.append({
+                "id": target_reg.allocate(f"step:{sid}:fork", f"step-{sid}-fork", prefix="step", max_len=_MAX_DIAGRAM_ID_LEN),
+                "text": f"分叉守卫对比（{_escape_inline(div_pt)}）",
+                "detail": _escape_inline(f"旧守卫：{g_before} | 新守卫：{g_after}"),
+            })
         mech_ids = [str(x) for x in (scen.get("mechanisms") or []) if x]
         if mech_ids:
             step_items.append({
@@ -1668,6 +3008,7 @@ def _build_mechanisms_panel(
     drift_stale: set[str],
     target_reg: _IdRegistry,
     source_book: _SourceBook,
+    diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     panel_id = target_reg.reserve("panel-mechanisms")
     mechanisms = _iter_mechanisms(model)
@@ -1675,18 +3016,45 @@ def _build_mechanisms_panel(
 
     if not mechanisms:
         blocks.append({
-            "id": target_reg.allocate("blk:mech:empty", "blk-mech-empty", prefix="blk"),
+            "id": target_reg.allocate("blk:mech:empty", "blk-mech-empty", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
             "type": "prose",
             "text": "当前模型暂无核心机制与状态机定义。证据状态：缺证据 [missing]。",
         })
         return {"id": panel_id, "title": "核心机制如何流转，异常后三态是什么？", "span": 12, "blocks": blocks}
 
-    for mech in mechanisms[:20]:
+    arch = model.get("architecture") if isinstance(model.get("architecture"), dict) else {}
+    comp_by_id = {
+        str(c["id"]): c for c in (arch.get("components") or []) if isinstance(c, dict) and c.get("id")
+    }
+    state_owners = {
+        str(st.get("owner_module"))
+        for st in (arch.get("state_ownership") or [])
+        if isinstance(st, dict) and st.get("owner_module")
+    }
+    diff_st_map, _ = _collect_diff_status_map(diff)
+    ordered_mechs = sorted(
+        mechanisms,
+        key=lambda m: (
+            0 if diff_st_map.get(str(m.get("id") or ""), "unchanged") != "unchanged" else 1,
+            0 if (m.get("transitions") or m.get("mechanism_kind") == "state_machine") else 1,
+            str(m.get("id") or ""),
+        ),
+    )
+    lifecycle_count = 0
+    workflow_count = 0
+
+    for mech in ordered_mechs[:20]:
         mid = str(mech["id"])
         title = _object_display_name(mech, mid)
         st, missing_evs, _ = _classify_object_evidence(mech, ev_map, drift_stale)
         trigger = _strip_bad_chars(mech.get("trigger") or "未标明")
-        preconds = [_strip_bad_chars(x) for x in (mech.get("preconditions") or []) if _strip_bad_chars(x)]
+        precond_raw = mech.get("preconditions")
+        if isinstance(precond_raw, list):
+            preconds = [_strip_bad_chars(x) for x in precond_raw if _strip_bad_chars(x)]
+        elif precond_raw:
+            preconds = [_strip_bad_chars(precond_raw)]
+        else:
+            preconds = []
         states = [_strip_bad_chars(x) for x in (mech.get("states") or []) if _strip_bad_chars(x)]
         invariants = [_strip_bad_chars(x) for x in (mech.get("invariants") or []) if _strip_bad_chars(x)]
         steps = [_format_step_item(x) for x in (mech.get("steps") or []) if _format_step_item(x)]
@@ -1694,7 +3062,7 @@ def _build_mechanisms_panel(
         failure_posts = mech.get("failure_post") or mech.get("exceptions") or []
 
         blocks.append({
-            "id": target_reg.allocate(f"blk:mech:head:{mid}", f"blk-mech-head-{mid}", prefix="blk"),
+            "id": target_reg.allocate(f"blk:mech:head:{mid}", f"blk-mech-head-{mid}", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
             "type": "facts",
             "entries": [
                 {"key": "机制", "value": f"{_escape_inline(title)}（{source_book.ref_link(mid, mid)}）"},
@@ -1703,6 +3071,29 @@ def _build_mechanisms_panel(
                 {"key": "证据状态", "value": f"{EVIDENCE_LABELS[st]} [{st}]（缺证 {len(missing_evs)} 项）"},
             ],
         })
+
+        # 状态机 -> 原生 lifecycle v3；算法步骤 -> 原生 workflow v2 auto
+        mech_kind = str(mech.get("mechanism_kind") or "").strip().lower()
+        if (transitions or mech_kind == "state_machine" or len(states) >= 2) and lifecycle_count < _MAX_MULTI_DIAGRAMS:
+            life_block = _build_mechanism_lifecycle_diagram(
+                mech,
+                target_reg=target_reg,
+                source_book=source_book,
+            )
+            if life_block is not None:
+                blocks.append(life_block)
+                lifecycle_count += 1
+        elif not transitions and len(steps) >= 2 and workflow_count < _MAX_MULTI_DIAGRAMS:
+            wf_block = _build_mechanism_workflow_diagram(
+                mech,
+                comp_by_id=comp_by_id,
+                state_owners=state_owners,
+                target_reg=target_reg,
+                source_book=source_book,
+            )
+            if wf_block is not None:
+                blocks.append(wf_block)
+                workflow_count += 1
 
         if transitions:
             rows = []
@@ -1860,15 +3251,24 @@ def _build_evidence_panel(
     panel_id = target_reg.reserve("panel-evidence")
     blocks: list[dict[str, Any]] = []
     counts = ev_summary["counts"]
+    tiers = ev_summary.get("tiers") or {}
 
-    for st_key in ("verified", "inferred", "missing", "stale"):
-        blocks.append({
-            "id": target_reg.allocate(f"blk:ev:metric:{st_key}", f"blk-ev-metric-{st_key}", prefix="blk"),
+    for tier_key in ("behavior_tested", "source_verified", "inferred_or_declared", "missing", "stale_or_refuted"):
+        note_txt = ""
+        if tier_key == "source_verified":
+            note_txt = f"符号已核对 {int(tiers.get('symbol_verified', 0))} · 仅文件存在 {int(tiers.get('file_exists_only', 0))}"
+        elif tier_key == "inferred_or_declared":
+            note_txt = f"含仅命令声明未测 {int(tiers.get('command_declared', 0))} 条"
+        mblk: dict[str, Any] = {
+            "id": target_reg.allocate(f"blk:ev:metric:{tier_key}", f"blk-ev-metric-{tier_key}", prefix="blk", max_len=_MAX_DIAGRAM_ID_LEN),
             "type": "metric",
-            "label": f"{EVIDENCE_LABELS[st_key]} [{st_key}]",
-            "value": counts[st_key],
+            "label": f"{EVIDENCE_TIER_LABELS[tier_key]} [{tier_key}]",
+            "value": int(tiers.get(tier_key, 0)),
             "unit": "条",
-        })
+        }
+        if note_txt:
+            mblk["note"] = note_txt
+        blocks.append(mblk)
 
     if ev_summary["has_evidence_gaps"]:
         missing_sample = ev_summary["missing_evidence_ids"][:8]
@@ -1926,22 +3326,24 @@ def _build_evidence_panel(
         ev_rows = []
         for eid in sorted(ev_map.keys())[:_ARCHIFY_MAX_ITEMS]:
             ev = ev_map[eid]
-            st = _effective_ev_status(ev, drift_stale)
+            st, vk, tier = _evaluate_evidence_tier(ev, drift_stale)
             etype = _strip_bad_chars(ev.get("evidence_type") or "unknown")
             path = _strip_bad_chars(ev.get("path") or ev.get("command") or "-")
             note = _strip_bad_chars(ev.get("note") or "")
             sha = _strip_bad_chars(ev.get("content_sha256") or "")
             detail = path + (f"（sha256:{sha[:12]}）" if sha else "")
+            vk_label = _VERIFICATION_KIND_LABELS.get(vk, vk)
+            tier_label = EVIDENCE_TIER_LABELS.get(tier, EVIDENCE_LABELS[st])
             ev_rows.append({
-                "id": target_reg.allocate(f"row:ev:{eid}", f"row-ev-{eid}", prefix="row"),
+                "id": target_reg.allocate(f"row:ev:{eid}", f"row-ev-{eid}", prefix="row", max_len=_MAX_DIAGRAM_ID_LEN),
                 "label": _clip(_escape_inline(eid), _SHORT_LIMIT),
                 "cells": [
-                    _safe_table_cell(_escape_inline(etype)),
+                    _safe_table_cell(_escape_inline(f"{etype} · {vk_label}")),
                     _safe_table_cell(_escape_inline(detail)),
                     _safe_table_cell(
-                        f"{EVIDENCE_LABELS[st]} [{st}]" + (f" · {_escape_inline(note)}" if note else "") + f" · {source_book.ref_link(eid, '来源')}",
+                        f"{tier_label} [{tier} / {vk}]" + (f" · {_escape_inline(note)}" if note else "") + f" · {source_book.ref_link(eid, '来源')}",
                         assessment=_evidence_assessment(st),
-                        verdict=EVIDENCE_LABELS[st],
+                        verdict=tier_label,
                     ),
                 ],
             })
@@ -2373,6 +3775,7 @@ def build_explainer_doc(
         "panel-concepts",
         _ARCH_PANEL_ID,
         _ARCH_DIAGRAM_ID,
+        _DATA_MODEL_PANEL_ID,
         "panel-scenarios",
         "panel-mechanisms",
         "panel-decisions",
@@ -2421,6 +3824,8 @@ def build_explainer_doc(
             focus_id=focus_id,
             ev_map=ev_map,
             drift_stale=drift_stale,
+            project_name=project_name,
+            diff=effective_diff,
         )
     )
     panels.append(
@@ -2443,6 +3848,14 @@ def build_explainer_doc(
         comp_id_map=comp_id_map,
     )
     panels.append(arch_panel)
+    data_panel = _build_data_model_panel(
+        model,
+        diff=effective_diff,
+        target_reg=target_reg,
+        source_book=source_book,
+    )
+    if data_panel is not None:
+        panels.append(data_panel)
     panels.append(
         _build_scenarios_panel(
             model,
@@ -2453,6 +3866,7 @@ def build_explainer_doc(
             drift_stale=drift_stale,
             target_reg=target_reg,
             source_book=source_book,
+            diff=effective_diff,
         )
     )
     panels.append(
@@ -2462,6 +3876,7 @@ def build_explainer_doc(
             drift_stale=drift_stale,
             target_reg=target_reg,
             source_book=source_book,
+            diff=effective_diff,
         )
     )
     panels.append(
@@ -2503,8 +3918,15 @@ def build_explainer_doc(
         purpose = _strip_bad_chars(overview.get("purpose") or overview.get("summary") or "")
         answer_summary = _escape_inline(purpose) if purpose else f"{_escape_inline(project_name)} 独立项目视图覆盖 {len(domains)} 个已建模域。"
 
+    ev_tiers = ev_summary.get("tiers") or {}
     reasons: list[str] = [
-        f"证据状态：实测 {ev_counts['verified']} 条、推演 {ev_counts['inferred']} 条、缺证据 {ev_counts['missing']} 条、过期 {ev_counts['stale']} 条。",
+        (
+            f"五档证据：行为已实测 {int(ev_tiers.get('behavior_tested', 0))} 条、"
+            f"源码与结构已核对 {int(ev_tiers.get('source_verified', 0))} 条、"
+            f"推演与仅声明未测 {int(ev_tiers.get('inferred_or_declared', 0))} 条、"
+            f"缺证据 {int(ev_tiers.get('missing', 0))} 条、"
+            f"过期或存反证 {int(ev_tiers.get('stale_or_refuted', 0))} 条。"
+        ),
     ]
     if _iter_scenarios(model):
         reasons.append(f"已收录 {len(_iter_scenarios(model))} 个代表场景与 {len(_iter_mechanisms(model))} 个核心机制，可追溯源码与契约。")
@@ -2573,7 +3995,8 @@ def _default_panel_ids_for_kind(kind: str, present_panels: set[str]) -> list[str
         "concept": ["panel-concepts"],
         "capability": [_ARCH_PANEL_ID, "panel-overview"],
         "component": [_ARCH_PANEL_ID],
-        "data_object": [_ARCH_PANEL_ID],
+        "data_object": [_DATA_MODEL_PANEL_ID, _ARCH_PANEL_ID],
+        "state_ownership": [_DATA_MODEL_PANEL_ID, _ARCH_PANEL_ID],
         "scenario": ["panel-scenarios"],
         "mechanism": ["panel-mechanisms"],
         "decision": ["panel-decisions"],
@@ -2796,6 +4219,262 @@ def build_object_navigation(
     }
 
 
+def _is_empty_model(model: dict[str, Any] | None) -> bool:
+    if not isinstance(model, dict):
+        return True
+    manifest = model.get("manifest") if isinstance(model.get("manifest"), dict) else {}
+    if str(manifest.get("baseline_state") or "") == "empty":
+        return True
+    arch = model.get("architecture") if isinstance(model.get("architecture"), dict) else {}
+    return not any((
+        model.get("domains"),
+        model.get("capabilities"),
+        model.get("concepts"),
+        model.get("data_model"),
+        model.get("constraints"),
+        model.get("decisions"),
+        model.get("evidence"),
+        arch.get("components"),
+        arch.get("state_ownership"),
+    ))
+
+
+def build_layered_reading_index(
+    model: dict[str, Any],
+    *,
+    target_model: dict[str, Any] | None = None,
+    diff: dict[str, Any] | None = None,
+    drift_report: dict[str, Any] | None = None,
+    panel_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """按 L0..L5 六层认知结构组织全模型阅读导航索引。"""
+    inspected = target_model if isinstance(target_model, dict) else model
+    effective_diff = diff
+    if effective_diff is None and isinstance(target_model, dict):
+        effective_diff = diff_models(model, target_model)
+
+    changed_ids: set[str] = set()
+    if isinstance(effective_diff, dict):
+        for cid in effective_diff.get("changed_ids") or []:
+            if cid:
+                changed_ids.add(str(cid))
+        st_map, _ = _collect_diff_status_map(effective_diff)
+        for oid, st in st_map.items():
+            if st != "unchanged":
+                changed_ids.add(oid)
+    stale_ids = _drift_stale_set(drift_report)
+    if stale_ids:
+        changed_ids |= stale_ids
+
+    domains = inspected.get("domains") if isinstance(inspected.get("domains"), dict) else {}
+    dom_ids = sorted(str(k) for k in domains.keys() if k)
+    cap_ids = sorted(str(c["id"]) for c in (inspected.get("capabilities") or []) if isinstance(c, dict) and c.get("id"))
+    con_concept_ids = sorted(str(c["id"]) for c in (inspected.get("concepts") or []) if isinstance(c, dict) and c.get("id"))
+    arch = inspected.get("architecture") if isinstance(inspected.get("architecture"), dict) else {}
+    comp_ids = sorted(str(c["id"]) for c in (arch.get("components") or []) if isinstance(c, dict) and c.get("id"))
+    so_ids = sorted(str(s["id"]) for s in (arch.get("state_ownership") or []) if isinstance(s, dict) and s.get("id"))
+    dm_ids = sorted(str(d["id"]) for d in (inspected.get("data_model") or []) if isinstance(d, dict) and d.get("id"))
+    scen_ids = sorted(str(s["id"]) for s in _iter_scenarios(inspected) if s.get("id"))
+    mechs = _iter_mechanisms(inspected)
+    mech_ids = sorted(str(m["id"]) for m in mechs if m.get("id"))
+    constraint_ids = sorted(str(c["id"]) for c in (inspected.get("constraints") or []) if isinstance(c, dict) and c.get("id"))
+    decision_ids = sorted(str(d["id"]) for d in (inspected.get("decisions") or []) if isinstance(d, dict) and d.get("id"))
+    evidence_ids = sorted(str(e["id"]) for e in (inspected.get("evidence") or []) if isinstance(e, dict) and e.get("id"))
+    spec_ids = sorted(str(s["id"]) for s in (inspected.get("specs") or []) if isinstance(s, dict) and s.get("id"))
+
+    def _pick_panel(preferred: list[str], fallback: str) -> str:
+        if panel_ids:
+            for pid in preferred:
+                if pid in panel_ids:
+                    return pid
+        return preferred[0] if preferred else fallback
+
+    l1_objs = sorted(set(dom_ids + cap_ids + con_concept_ids))
+    l2_objs = sorted(set(comp_ids + so_ids + dm_ids))
+    l3_objs = sorted(set(scen_ids + mech_ids))
+    l4_objs = sorted(set(constraint_ids + decision_ids))
+    l5_objs = sorted(set(evidence_ids + spec_ids))
+
+    has_tree = bool(dom_ids or cap_ids)
+    has_erd = len(set(so_ids + dm_ids)) >= 2
+    has_seq = bool(scen_ids)
+    has_life = any(bool(m.get("transitions") or m.get("mechanism_kind") == "state_machine" or len(m.get("states") or []) >= 2) for m in mechs)
+    has_wf = any(not (m.get("transitions")) and len(m.get("steps") or []) >= 2 for m in mechs)
+
+    l3_diagrams = [dt for dt, ok in (("sequence", has_seq), ("lifecycle", has_life), ("workflow", has_wf)) if ok]
+    l2_diagrams = ["architecture"] + (["erd"] if has_erd else [])
+
+    raw_layers = [
+        (
+            "L0",
+            "系统全景与目标",
+            "项目解决什么问题，整体质量与证据可信度如何？",
+            _pick_panel(["panel-overview"], "panel-overview"),
+            dom_ids,
+            ["tree"] if has_tree else [],
+        ),
+        (
+            "L1",
+            "领域与能力地图",
+            "系统划分了哪些业务域、核心能力与领域概念？",
+            _pick_panel(["panel-overview", "panel-concepts"], "panel-concepts"),
+            l1_objs,
+            ["tree"] if has_tree else [],
+        ),
+        (
+            "L2",
+            "系统结构与数据主权",
+            "组件如何分层协作，核心数据与状态由谁持有？",
+            _pick_panel([_ARCH_PANEL_ID, _DATA_MODEL_PANEL_ID], _ARCH_PANEL_ID),
+            l2_objs,
+            l2_diagrams,
+        ),
+        (
+            "L3",
+            "运行机制与场景交互",
+            "代表场景与新旧分叉如何流转，状态机与算法如何恢复？",
+            _pick_panel(["panel-scenarios", "panel-mechanisms"], "panel-scenarios"),
+            l3_objs,
+            l3_diagrams,
+        ),
+        (
+            "L4",
+            "约束契约与设计取舍",
+            "有哪些不可违背的契约约束与关键架构决策？",
+            _pick_panel(["panel-decisions", "panel-evidence"], "panel-decisions"),
+            l4_objs,
+            [],
+        ),
+        (
+            "L5",
+            "可验证证据账本",
+            "哪些已行为实测，哪些仅源码核对或命令声明未测？",
+            _pick_panel(["panel-evidence"], "panel-evidence"),
+            l5_objs,
+            [],
+        ),
+    ]
+    layers: list[dict[str, Any]] = []
+    for layer_id, title, question, pid, oids, dtypes in raw_layers:
+        layers.append({
+            "layer": layer_id,
+            "title": title,
+            "question": question,
+            "panel_id": pid,
+            "object_ids": oids,
+            "changed_count": sum(1 for oid in oids if oid in changed_ids),
+            "diagram_types": dtypes,
+        })
+    return {
+        "schema_version": 1,
+        "layers": layers,
+        "by_layer": {item["layer"]: item for item in layers},
+    }
+
+
+def _enrich_layered_index_from_doc(
+    layered_index: dict[str, Any],
+    explainer_doc: dict[str, Any],
+) -> dict[str, Any]:
+    panel_diagrams: dict[str, list[str]] = {}
+    for pnl in explainer_doc.get("panels") or []:
+        if not isinstance(pnl, dict) or not pnl.get("id"):
+            continue
+        pid = str(pnl["id"])
+        dts: list[str] = []
+        for blk in pnl.get("blocks") or []:
+            if isinstance(blk, dict) and blk.get("type") == "diagram" and blk.get("diagramType"):
+                dt = str(blk["diagramType"])
+                if dt not in dts:
+                    dts.append(dt)
+        panel_diagrams[pid] = dts
+
+    layer_panels: dict[str, list[str]] = {
+        "L0": ["panel-overview"],
+        "L1": ["panel-overview", "panel-concepts"],
+        "L2": [_ARCH_PANEL_ID, _DATA_MODEL_PANEL_ID],
+        "L3": ["panel-scenarios", "panel-mechanisms"],
+        "L4": ["panel-decisions"],
+        "L5": ["panel-evidence"],
+    }
+    for item in layered_index.get("layers") or []:
+        lid = str(item.get("layer") or "")
+        actual_dts: list[str] = []
+        for pid in layer_panels.get(lid, []):
+            for dt in panel_diagrams.get(pid, []):
+                if dt not in actual_dts:
+                    actual_dts.append(dt)
+        item["diagram_types"] = actual_dts
+    return layered_index
+
+
+def project_plan_via_model(
+    plan: dict[str, Any] | Path | str,
+    *,
+    base_model: dict[str, Any] | None = None,
+    root: Path | str | None = None,
+    mode: str = "change_review",
+    collab_state: dict[str, Any] | None = None,
+    focus_id: str | None = None,
+    output_name: str = "plan_model_review.html",
+) -> dict[str, Any]:
+    """将结构化变更计划与项目模型同源投影为完整的 Archify 视图包。"""
+    if isinstance(plan, (Path, str)):
+        plan_path = Path(plan).resolve()
+        plan_dict = json.loads(plan_path.read_text(encoding="utf-8"))
+        if not isinstance(plan_dict, dict):
+            raise ModelValidationError("plan file must contain a JSON object")
+    elif isinstance(plan, dict):
+        plan_dict = plan
+    else:
+        raise TypeError(f"plan must be dict, Path, or str, got {type(plan).__name__}")
+
+    eff_root = Path(root).resolve() if root is not None else None
+    eff_base = base_model
+    if eff_base is None and eff_root is not None:
+        eff_base = load_model(eff_root, allow_empty=True, validate=False)
+
+    project_name = str(plan_dict.get("project") or plan_dict.get("change") or (eff_root.name if eff_root else "project")).strip()
+
+    if not _is_empty_model(eff_base):
+        delta = delta_from_plan(eff_base, plan_dict, root=eff_root)
+        return project_views(
+            eff_base,
+            mode=mode,
+            delta=delta,
+            collab_state=collab_state,
+            focus_id=focus_id,
+            root=eff_root,
+            output_name=output_name,
+        )
+
+    if mode == "change_review":
+        seed_model = eff_base if isinstance(eff_base, dict) else empty_model(project_name)
+        delta = delta_from_plan(seed_model, plan_dict, root=eff_root)
+        return project_views(
+            seed_model,
+            mode=mode,
+            delta=delta,
+            collab_state=collab_state,
+            focus_id=focus_id,
+            root=eff_root,
+            output_name=output_name,
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp).resolve()
+        staged_plan = model_delta._stage_plan_root(tmp_root, plan_dict, eff_root)
+        imported = import_from_plan(tmp_root, staged_plan, save=False)
+    return project_views(
+        imported,
+        mode=mode,
+        collab_state=collab_state,
+        focus_id=focus_id,
+        root=eff_root,
+        output_name=output_name,
+    )
+
+
 def project_views(
     model_or_root: dict[str, Any] | Path | str,
     *,
@@ -2916,6 +4595,19 @@ def project_views(
     )
 
     inspected_model = effective_target if effective_target is not None else model
+    present_panel_ids = {
+        str(p["id"])
+        for p in (explainer_doc.get("panels") or [])
+        if isinstance(p, dict) and p.get("id")
+    }
+    layered_index = build_layered_reading_index(
+        model,
+        target_model=effective_target,
+        diff=diff,
+        drift_report=drift_report,
+        panel_ids=present_panel_ids,
+    )
+    _enrich_layered_index_from_doc(layered_index, explainer_doc)
     navigation = build_object_navigation(
         inspected_model,
         explainer_doc=explainer_doc,
@@ -2924,6 +4616,7 @@ def project_views(
         diff=diff,
         drift_report=drift_report,
     )
+    navigation["layers"] = copy.deepcopy(layered_index["layers"])
     evidence_summary = _summarize_evidence(inspected_model, drift_report)
 
     return {
@@ -2939,6 +4632,7 @@ def project_views(
         "head_architecture_spec": head_architecture_spec,
         "merged_architecture_spec": merged_architecture_spec,
         "navigation": navigation,
+        "layered_index": layered_index,
         "evidence_summary": evidence_summary,
         "diff_summary": diff_summary,
         "impact": impact,
@@ -3021,7 +4715,7 @@ def verify_projectable(model: dict[str, Any], *, root: Path | str | None = None)
                         if ref not in src_ids:
                             errors.append(f"dangling source ref: {ref!r} in block {block.get('id')}")
                 if block.get("type") == "diagram":
-                    spec_nodes = {str(n.get("id")) for n in ((block.get("spec") or {}).get("components") or [])}
+                    spec_nodes = _extract_diagram_node_ids(block.get("spec") or {})
                     for nid, sid in (block.get("nodeSources") or {}).items():
                         if nid not in spec_nodes:
                             errors.append(f"nodeSources references missing node: {nid!r}")
@@ -3072,11 +4766,14 @@ def verify_projectable(model: dict[str, Any], *, root: Path | str | None = None)
 
 __all__ = [
     "EVIDENCE_LABELS",
+    "EVIDENCE_TIER_LABELS",
     "PROJECTION_SCHEMA_VERSION",
     "VIEW_MODES",
     "build_architecture_spec",
     "build_explainer_doc",
+    "build_layered_reading_index",
     "build_object_navigation",
+    "project_plan_via_model",
     "project_views",
     "safe_archify_id",
     "verify_projectable",

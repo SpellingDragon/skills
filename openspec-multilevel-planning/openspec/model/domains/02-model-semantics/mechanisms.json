@@ -1,0 +1,68 @@
+[
+  {
+    "components": [
+      "logical_view",
+      "model_fold",
+      "model_projection",
+      "project_model"
+    ],
+    "contracts": [
+      "C2"
+    ],
+    "decisions": [
+      "ADR-2",
+      "ADR-3"
+    ],
+    "diagram_ref": "",
+    "domain": "02-model-semantics",
+    "evidence": [
+      "ev:cmd:C2",
+      "ev:source:logical_view",
+      "ev:source:model_fold",
+      "ev:source:model_projection",
+      "ev:source:project_model",
+      "ev:topology:main"
+    ],
+    "exceptions": [],
+    "failure_post": [],
+    "id": "algo:ALG-ARCHIFY-PROJECTION",
+    "invariant_refs": [],
+    "invariants": [
+      "未实测通过脚本绝不伪标行为实测；正文与图表渲染完全由原生引擎承载，折叠后长期模型零临时目录悬空引用。"
+    ],
+    "kind": "mechanism",
+    "mechanism_kind": "algorithm",
+    "participants": [
+      "logical_view",
+      "model_fold",
+      "model_projection",
+      "project_model"
+    ],
+    "preconditions": "存在持久项目模型、候选增量或待审阅结构化变更计划及验证运行结果。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#design_brief.core_algorithms[1]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "recovery_strategy": "",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH",
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "states": [],
+    "steps": [
+      "静态扫描对无运行回执的命令统一标记为仅命令声明推演态，对源码符号做语法树或词边界核验。",
+      "按认知层次将非空模型域与计划增量同源编译为能力树、一跳超集架构图、场景分叉时序图、状态机生命周期图与证据指标块。",
+      "通过原生节点源码映射绑定文件路径、符号与运行回执，审阅层仅挂载极薄会话令牌与原位拍板回流桥接。",
+      "原子折叠阶段将实测零退出码回执归一化为仓内路径后写回长期模型，并支持受控首次模型自举。"
+    ],
+    "title": "五档证据晋升、全原生多图表同源投影与折叠回写",
+    "transitions": [],
+    "trigger": "",
+    "verification": [
+      "python3 -B -m unittest tests.test_v5_model_and_evidence"
+    ]
+  }
+]

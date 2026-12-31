@@ -8,3 +8,10 @@ LOGICAL_PLAN.html
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# Runtime atomic model publish lock and recovery journals
+openspec/.model-publish.lock
+openspec/.model-publish-journal.json
+openspec/.model-publish-ledger.json
+openspec/.model-stage-*
+openspec/.model-backup-*

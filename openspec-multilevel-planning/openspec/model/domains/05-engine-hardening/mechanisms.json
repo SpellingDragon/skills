@@ -1,0 +1,72 @@
+[
+  {
+    "components": [
+      "ephemeral_engine",
+      "logical_view",
+      "plan_ir"
+    ],
+    "contracts": [
+      "C3",
+      "C5",
+      "C6"
+    ],
+    "decisions": [
+      "ADR-1",
+      "ADR-2",
+      "ADR-3"
+    ],
+    "diagram_ref": "SM-EXEC-AND-FOLD",
+    "domain": "05-engine-hardening",
+    "evidence": [
+      "ev:cmd:C3",
+      "ev:cmd:C5",
+      "ev:cmd:C6",
+      "ev:source:ephemeral_engine",
+      "ev:source:logical_view",
+      "ev:source:plan_ir",
+      "ev:topology:main"
+    ],
+    "exceptions": [],
+    "failure_post": [],
+    "id": "algo:ALG-AMEND-SYNTH",
+    "invariant_refs": [],
+    "invariants": [
+      "任何模块越界或契约变更必触发重新签核；不因提速漏检任何生产决策分支，快筛水印与未证手改文件绝不可通过折叠门禁。"
+    ],
+    "kind": "mechanism",
+    "mechanism_kind": "algorithm",
+    "participants": [
+      "ephemeral_engine",
+      "logical_view",
+      "plan_ir"
+    ],
+    "preconditions": "变更已完成高层审阅签字锁定基线提交与高层架构语义哈希。",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#design_brief.core_algorithms[2]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "recovery_strategy": "",
+    "scenarios": [
+      "SEQ-AMEND-AND-SYNTH",
+      "SEQ-DISCOVERY-TO-COMPILE"
+    ],
+    "states": [],
+    "steps": [
+      "对剥离叶切分细节后的高层契约计算架构哈希，仅当架构哈希恒等且写面严格落在已签活跃模块内时允许事务修订叶锁。",
+      "合成与折叠入口重算候选树全部改动文件摘要并与已证工单收据逐一核对闭合，同时导出零候选源码泄露的盲审公开契约。",
+      "基于包级反向依赖闭包剪除无关验证脚本并自动挂载外部消费包测试，静态豁免哨兵错误纯文案与包内对称常量等价变异。",
+      "按八成纯相对资源比例自适应恢复并发工作池，在确保全部生产决策分支受检前提下对超大规模同分支冗余算子分层封顶并拦截快筛水印折叠。"
+    ],
+    "title": "高层架构锁守卫叶修订与无损能力升级对抗合成",
+    "transitions": [],
+    "trigger": "",
+    "verification": [
+      "python3 -B -m unittest tests.test_v5_discovery_and_scoping",
+      "python3 -B -m unittest tests.test_v5_battle_hardening",
+      "python3 -B -m unittest tests.test_v5_battle_hardening"
+    ]
+  }
+]

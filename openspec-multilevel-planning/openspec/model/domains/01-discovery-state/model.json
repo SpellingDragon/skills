@@ -1,0 +1,82 @@
+{
+  "capability": "discovery-collaboration",
+  "components": [
+    "antipattern",
+    "claims",
+    "comments",
+    "discovery_engine",
+    "leaf",
+    "plan_compile",
+    "verdict",
+    "witness"
+  ],
+  "concepts": [
+    "concept:domain:01-discovery-state",
+    "concept:quote:S1",
+    "concept:quote:S3",
+    "concept:quote:S4",
+    "concept:walkthrough:1",
+    "concept:walkthrough:2",
+    "concept:walkthrough:3",
+    "concept:walkthrough:4"
+  ],
+  "contracts": [
+    "C1",
+    "C3"
+  ],
+  "decisions": [
+    "ADR-1"
+  ],
+  "depends_on": [],
+  "design_notes": "单文件收敛协作与探索推导核心，消除编译门禁与探索门禁分叉。先验证每个显式假设仍有效、对象确有交集，再原子更新。未指定目标可暂存待绑定，不能合入，附理由驳回除外。研究结论有文字不代表变更目标成立。纯探索证据不足继续探索，充分则交付报告。",
+  "evidence": [
+    "ev:source:discovery_engine",
+    "ev:test:test_v5_discovery_and_scoping-c0ea86472d"
+  ],
+  "forbidden": "禁止无目标反证广播推翻无关假设，禁止跨候选覆盖确认",
+  "id": "01-discovery-state",
+  "interface": "discovery_engine.derive_actions / evaluate_change_readiness / load_effective_candidates / resolve_review_feedback",
+  "kind": "domain",
+  "leaves": [
+    {
+      "depends_on": [
+        "02-model-semantics#02.2"
+      ],
+      "goal": "统一变更 model 协作目录布局并兼容旧嵌套目录迁移，实现跨会话认知继承、十二态正向收敛、反证精确绑定、候选复合键确认、防懒惰追问分流、单一准备度门禁与六动作反馈状态机。登记与合入共用有效作用域检查，按候选隔离阻塞反馈，纯探索禁止编译",
+      "id": "01-discovery-state#01.1",
+      "symptom_ids": [
+        "S1",
+        "S3",
+        "S4"
+      ],
+      "touches": [
+        "scripts/discovery_engine.py"
+      ]
+    },
+    {
+      "depends_on": [
+        "01-discovery-state#01.1"
+      ],
+      "goal": "补齐统一协作目录迁移、跨会话认知继承、探索收敛、反证作用域、主动探索策略与复合键确认回归测试套件。覆盖登记和补绑时虚假、已替换及混合无效 ID，检查失败前后状态一致。仅有假设的纯探索、全部假设被推翻且结论非空均不可编译，另验有效增量放行",
+      "id": "01-discovery-state#01.2",
+      "symptom_ids": [
+        "S1",
+        "S3"
+      ],
+      "touches": [
+        "tests/test_v5_discovery_and_scoping.py"
+      ]
+    }
+  ],
+  "milestone": "M1: 探索正向收敛、反证精确作用域与复合键确认闭环",
+  "provenance": {
+    "confidence": "high",
+    "contributor": "plan-import",
+    "origin": "openspec/changes/delta-import/plan.json#domains[0]",
+    "quote": "重构探索状态机、反证作用域隔离、候选复合键确认、单一准备度门禁与反馈生命周期",
+    "source_kind": "plan_import"
+  },
+  "responsibility": "重构探索状态机、反证作用域隔离、候选复合键确认、单一准备度门禁与反馈生命周期",
+  "specs": [],
+  "title": "M1: 探索正向收敛、反证精确作用域与复合键确认闭环"
+}

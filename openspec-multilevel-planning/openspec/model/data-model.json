@@ -1,0 +1,122 @@
+[
+  {
+    "carrier": "openspec/changes/<top>/model/collaboration.json",
+    "derived_from": "-",
+    "domain": "01-discovery-state",
+    "evidence": [
+      "ev:source:data-collaboration_authority"
+    ],
+    "id": "data:collaboration_authority",
+    "invalidated_by": "-",
+    "kind": "data_object",
+    "name": "collaboration_authority",
+    "owner_module": "discovery_engine",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[0]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "rebuilt_by": "-",
+    "state_kind": "authority",
+    "summary": "authority state carried by openspec/changes/<top>/model/collaboration.json",
+    "transforms": []
+  },
+  {
+    "carrier": "openspec/.generated/changes/<top>/co_creation.html",
+    "derived_from": "persistent_project_model + collaboration_authority",
+    "domain": "02-model-semantics",
+    "evidence": [
+      "ev:source:data-model_review_workbench_html"
+    ],
+    "id": "data:model_review_workbench_html",
+    "invalidated_by": "基线修订、候选增量、研究反证、取舍决议或反馈状态变化",
+    "kind": "data_object",
+    "name": "model_review_workbench_html",
+    "owner_module": "logical_view",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[2]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "rebuilt_by": "按当前选定候选与模式调用模型投影与工作台注入器实时重建",
+    "state_kind": "projection",
+    "summary": "projection state carried by openspec/.generated/changes/<top>/co_creation.html",
+    "transforms": []
+  },
+  {
+    "carrier": "openspec/model/manifest.json",
+    "derived_from": "-",
+    "domain": "02-model-semantics",
+    "evidence": [
+      "ev:source:data-persistent_project_model"
+    ],
+    "id": "data:persistent_project_model",
+    "invalidated_by": "-",
+    "kind": "data_object",
+    "name": "persistent_project_model",
+    "owner_module": "project_model",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[1]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "rebuilt_by": "-",
+    "state_kind": "authority",
+    "summary": "authority state carried by openspec/model/manifest.json",
+    "transforms": []
+  },
+  {
+    "carrier": "openspec/changes/<top>/.osmp/plan.lock.json",
+    "derived_from": "-",
+    "domain": "05-engine-hardening",
+    "evidence": [
+      "ev:source:data-plan_architectural_lock"
+    ],
+    "id": "data:plan_architectural_lock",
+    "invalidated_by": "-",
+    "kind": "data_object",
+    "name": "plan_architectural_lock",
+    "owner_module": "ephemeral_engine",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[3]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "rebuilt_by": "-",
+    "state_kind": "authority",
+    "summary": "authority state carried by openspec/changes/<top>/.osmp/plan.lock.json",
+    "transforms": []
+  },
+  {
+    "carrier": "openspec/changes/<top>/.osmp/blind_contract.json",
+    "derived_from": "plan.json#architecture.ports + expected_breaks + core_logic.state_machines",
+    "domain": "05-engine-hardening",
+    "evidence": [
+      "ev:source:data-sanitized_blind_contract"
+    ],
+    "id": "data:sanitized_blind_contract",
+    "invalidated_by": "已签计划语义哈希变化",
+    "kind": "data_object",
+    "name": "sanitized_blind_contract",
+    "owner_module": "ephemeral_engine",
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#architecture.state_ownership[4]",
+      "quote": "",
+      "source_kind": "plan_import"
+    },
+    "rebuilt_by": "探针与对抗准备阶段从已签计划纯契约字段确定性导出",
+    "state_kind": "projection",
+    "summary": "projection state carried by openspec/changes/<top>/.osmp/blind_contract.json",
+    "transforms": []
+  }
+]

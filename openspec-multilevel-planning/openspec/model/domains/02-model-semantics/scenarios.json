@@ -1,0 +1,137 @@
+[
+  {
+    "components": [
+      "discovery_engine",
+      "logical_view",
+      "model_delta",
+      "model_projection",
+      "osmp",
+      "plan_ir"
+    ],
+    "contracts": [
+      "C1",
+      "C3",
+      "C4"
+    ],
+    "decisions": [
+      "ADR-1",
+      "ADR-2",
+      "ADR-3"
+    ],
+    "domain": "02-model-semantics",
+    "evidence": [
+      "ev:cmd:C1",
+      "ev:cmd:C3",
+      "ev:cmd:C4",
+      "ev:source:discovery_engine",
+      "ev:source:logical_view",
+      "ev:source:model_delta",
+      "ev:source:model_projection",
+      "ev:source:osmp",
+      "ev:source:plan_ir",
+      "ev:topology:main"
+    ],
+    "evidence_status": "verified",
+    "exception_paths": [
+      {
+        "divergence_point": "探索准备度与跨候选确认核验",
+        "guard": "旧逻辑无阻塞即放行编译，无作用域反证污染全局，单主键覆盖他方候选确认且编译漏检漂移",
+        "steps": [
+          {
+            "action": "在假设全灭或存在影响域漂移时仍误放行计划编译",
+            "from": "discovery_engine",
+            "note": "认知失真风险",
+            "to": "plan_ir"
+          }
+        ]
+      }
+    ],
+    "fork": {
+      "branch_after": [
+        {
+          "action": "切换候选对比并原位拍板取舍，确认目标对象",
+          "from": "Reviewer",
+          "note": "候选复合键隔离",
+          "to": "osmp"
+        },
+        {
+          "action": "更新反馈生命周期并重算单一准备度",
+          "from": "osmp",
+          "note": "四处入口口径一致",
+          "to": "discovery_engine"
+        },
+        {
+          "action": "全部门禁满足后绑定基线与目标增量编译计划",
+          "from": "discovery_engine",
+          "note": "零误放行",
+          "to": "plan_ir"
+        }
+      ],
+      "branch_before": [
+        {
+          "action": "在假设全灭或存在影响域漂移时仍误放行计划编译",
+          "from": "discovery_engine",
+          "note": "认知失真风险",
+          "to": "plan_ir"
+        }
+      ],
+      "divergence_point": "探索准备度与跨候选确认核验",
+      "equivalence": "behavioral_change",
+      "guard_after": "新逻辑经单一准备度门禁核验目标增量成立、精确反证结案、复合键确认有效及影响域无未决漂移",
+      "guard_before": "旧逻辑无阻塞即放行编译，无作用域反证污染全局，单主键覆盖他方候选确认且编译漏检漂移"
+    },
+    "id": "SEQ-DISCOVERY-TO-COMPILE",
+    "inputs": [
+      "启动三态审阅服务或提交原话贡献与反证研究"
+    ],
+    "kind": "scenario",
+    "leaves": [
+      "01-discovery-state#01.1",
+      "02-model-semantics#02.2",
+      "02-model-semantics#02.3",
+      "03-review-workbench#03.1",
+      "03-review-workbench#03.2",
+      "05-engine-hardening#05.1"
+    ],
+    "mechanisms": [
+      "SM-EXEC-AND-FOLD",
+      "SM-EXPLORATION-CONVERGENCE",
+      "algo:ALG-AMEND-SYNTH",
+      "algo:ALG-ARCHIFY-PROJECTION",
+      "algo:ALG-CONVERGENCE"
+    ],
+    "outputs": [
+      "刷新首屏决策摘要、证据抽屉与下一步引导"
+    ],
+    "participants": [
+      "Reviewer",
+      "osmp",
+      "logical_view",
+      "discovery_engine",
+      "plan_ir"
+    ],
+    "provenance": {
+      "confidence": "high",
+      "contributor": "plan-import",
+      "origin": "openspec/changes/delta-import/plan.json#core_logic.sequences[0]",
+      "quote": "探索收敛、候选审阅拍板与统一门禁编译流转",
+      "source_kind": "plan_import"
+    },
+    "shared_prefix": [
+      {
+        "action": "启动三态审阅服务或提交原话贡献与反证研究",
+        "from": "Reviewer",
+        "to": "osmp"
+      }
+    ],
+    "shared_suffix": [
+      {
+        "action": "刷新首屏决策摘要、证据抽屉与下一步引导",
+        "from": "logical_view",
+        "to": "Reviewer"
+      }
+    ],
+    "specs": [],
+    "title": "探索收敛、候选审阅拍板与统一门禁编译流转"
+  }
+]

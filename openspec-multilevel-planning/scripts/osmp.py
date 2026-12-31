@@ -101,7 +101,7 @@ STEP_TASK_ROUTING = {
     "SUBAGENT_BLIND_ADVERSARY": (
         "SUBAGENT",
         "blind-adversary",
-        "主代理仅履行 Ω 职责：按视野隔离包络并发分派 ① blind-adversary 子代理（须以只读 tree-base（BLIND_WORKTREE_ROOT）作为唯一工作根，仅准读 tree-base + plan.json 契约 + probe.json 基线不变量，严禁挂载或读取候选树源码 Tree_cand ✗R47；测试脚本同守内部硬超时、原子写 IPC、就绪屏障后再发信号及禁止 set -e 裸捕获吞输出）写 harness/blind_pbt，② diff-mutator 子代理对 git diff 写 harness/diff_mutator；脚本落盘后先执行零熔断预检 osmp check-harness <change-dir> 校验脚本防呆、100% Hunk 覆盖与变异体语法，通过后再运行 osmp synth <change-dir>。",
+        "主代理仅履行 Ω 职责：按视野隔离包络并发分派 ① blind-adversary 子代理（须以只读 tree-base（BLIND_WORKTREE_ROOT）作为唯一工作根，仅准读 tree-base + plan.json 契约 + probe.json 基线不变量，严禁挂载或读取候选树源码 Tree_cand ✗R47；测试脚本同守内部硬超时、原子写 IPC、就绪屏障后再发信号及禁止 set -e 裸捕获吞输出）写 harness/blind_pbt，② diff-mutator 子代理对 git diff 写 harness/diff_mutator（manifest.json 中 expected_assertion 仅限填写验证器真实输出的断言标记，严禁填入算子描述，无特定标记须置空；已覆盖 Hunk 避免对静态大模板文本逐行刷屏生成低信号冗余变异）；脚本落盘后先执行零熔断预检 osmp check-harness <change-dir> 校验脚本防呆、100% Hunk 覆盖与变异体语法，通过后再运行 osmp synth <change-dir>。",
     ),
     "SUBAGENT_COUNTEREXAMPLE_REPAIR": (
         "SUBAGENT",
@@ -743,11 +743,17 @@ def cmd_feedback(change_dir, feedback_input, repo_root=None) -> tuple[int, list[
 
 
 def _collab_state_path(cdir: Path) -> Path:
-    return cdir / discovery_engine.MODEL_DIR_REL / discovery_engine.COLLAB_FILENAME
+    canonical = cdir / discovery_engine.CHANGE_MODEL_DIR_REL / discovery_engine.COLLAB_FILENAME
+    if canonical.is_file():
+        return canonical
+    legacy = cdir / discovery_engine.MODEL_DIR_REL / discovery_engine.COLLAB_FILENAME
+    if legacy.is_file():
+        return legacy
+    return canonical
 
 
 def _has_collab_state(cdir: Path) -> bool:
-    return _collab_state_path(cdir).is_file()
+    return discovery_engine.has_collaboration_state(cdir)
 
 
 def _publish_recovery_lines(repo: Path, pub_state: dict | None = None) -> list[str]:
@@ -766,74 +772,200 @@ def _publish_recovery_lines(repo: Path, pub_state: dict | None = None) -> list[s
     return lines
 
 
-def _load_disk_candidate_deltas(cdir: Path) -> dict[str, dict]:
-    cand_dir = cdir / "model" / "candidates"
-    if not cand_dir.is_dir():
-        return {}
-    found: dict[str, dict] = {}
-    for fpath in sorted(cand_dir.glob("*.json")):
-        if not fpath.is_file():
-            continue
-        try:
-            raw = json.loads(fpath.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"无法读取候选方案 {fpath.name}: {exc}") from exc
-        if not isinstance(raw, dict) or not isinstance(raw.get("operations"), list):
-            raise ValueError(f"候选方案 {fpath.name} 缺少 operations 列表")
-        found[fpath.stem] = raw
-    return found
+def _extract_delta_dict(entry) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    if isinstance(entry.get("delta"), dict):
+        return entry["delta"]
+    if isinstance(entry.get("operations"), list):
+        return entry
+    return None
 
 
 def _derive_change_collab_actions(
     cdir: Path,
     repo: Path,
     *,
+    candidate_id: str | None = None,
     fuse_halted: bool = False,
 ) -> tuple[dict, dict]:
     base_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
     collab_state = discovery_engine.load_collaboration_state(cdir)
-    candidates = dict(collab_state.get("alternatives") or {})
-    candidates.update(_load_disk_candidate_deltas(cdir))
-    derived = discovery_engine.derive_actions(
+    derived = discovery_engine.evaluate_change_readiness(
         base_model,
         collab_state,
-        candidates=candidates if candidates else None,
-        drift_report=discovery_engine.detect_drift(base_model, repo),
+        change_dir=cdir,
+        root=repo,
+        candidate_id=candidate_id,
         fuse_halted=fuse_halted,
     )
     return collab_state, derived
 
 
-def _format_model_collab_blockers(cdir: Path, repo: Path) -> list[str]:
-    if not _has_collab_state(cdir):
+def _check_plan_model_sign_readiness(cdir: Path, repo: Path, plan: dict | None) -> list[tuple[str, str]]:
+    """签核期模型准备度与 model_binding 一致性联检；无模型且无协作态的传统计划返回空列表。"""
+    mb = plan_ir.plan_model_binding_of(plan) if isinstance(plan, dict) else None
+    has_collab = _has_collab_state(cdir)
+    if not mb and not has_collab:
         return []
+
+    issues: list[tuple[str, str]] = []
+    base_model = None
+    collab_state = None
+    eff_cands: dict[str, dict] = {}
+    selected_cid = str(mb.get("selected_candidate") or "").strip() or None if isinstance(mb, dict) else None
     try:
-        _state, derived = _derive_change_collab_actions(cdir, repo, fuse_halted=False)
+        base_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
     except Exception as exc:
-        return [f"MODEL_COLLAB_BLOCKERS: 协作态解析失败 ({exc})"]
+        issues.append(("osmp:模型协作未就绪", f"基线模型加载失败: {exc}"))
+        return issues
+
+    if has_collab:
+        try:
+            collab_state = discovery_engine.load_collaboration_state(cdir)
+            readiness = discovery_engine.evaluate_change_readiness(
+                base_model,
+                collab_state,
+                change_dir=cdir,
+                root=repo,
+                candidate_id=selected_cid,
+                fuse_halted=False,
+            )
+            eff_cands = dict(readiness.get("effective_candidates") or {})
+            blocker_parts: list[str] = []
+            for action in readiness.get("next_actions") or []:
+                if action.get("action") == "review_drift" and action.get("blocking"):
+                    blocker_parts.append(f"drift:{action.get('findings_count', 0)}")
+                if action.get("blocking") and action.get("action") in ("continue_research", "collect_or_terminate"):
+                    blocker_parts.append(
+                        f"research:{action.get('research_id', '')}({action.get('status', '')}:{action.get('topic', '')})"
+                    )
+            for merge in readiness.get("pending_research_merges") or []:
+                rid = str(merge.get("research_id") or "")
+                topic = str(merge.get("topic") or "")
+                tag = "late" if merge.get("late_arrival") else "pending_merge"
+                blocker_parts.append(f"research:{rid}({tag}:{topic})")
+            for conflict in readiness.get("conflicts") or []:
+                blocker_parts.append(f"conflict:{conflict.get('code', '')}@{conflict.get('object_id', '')}")
+            for ch in readiness.get("challenged_hypotheses") or []:
+                blocker_parts.append(f"challenged_hypothesis:{ch.get('contribution_id', '')}")
+            for uch in readiness.get("unverified_critical_hypotheses") or []:
+                blocker_parts.append(f"unverified_hypothesis:{uch.get('contribution_id', '')}")
+            for stale in readiness.get("stale_confirmations") or []:
+                blocker_parts.append(f"stale_confirmation:{stale.get('target_id', '')}")
+            for bq in readiness.get("blocking_questions") or []:
+                blocker_parts.append(f"question:{bq.get('tradeoff_id', '')}:{bq.get('title', '')}")
+            drift_rep = readiness.get("drift_report")
+            has_blocking_drift = isinstance(drift_rep, dict) and bool(drift_rep.get("has_blocking_drift"))
+            if has_blocking_drift and not any(p.startswith("drift:") for p in blocker_parts):
+                b_cnt = len(drift_rep.get("blocking_findings") or drift_rep.get("findings") or [])
+                blocker_parts.append(f"drift:{b_cnt}")
+
+            is_legacy_handwritten_no_delta = (
+                not mb
+                and not eff_cands
+                and not blocker_parts
+                and readiness.get("state") in ("EXPLORATION_REQUIRED", "EXPLORATION_COMPLETE", "READY_TO_COMPILE")
+            )
+            if not is_legacy_handwritten_no_delta and (blocker_parts or readiness.get("ready_to_compile") is not True):
+                detail = "; ".join(blocker_parts) if blocker_parts else str(readiness.get("summary") or readiness.get("state") or "未就绪")
+                issues.append((
+                    "osmp:模型协作未就绪",
+                    f"模型协作尚未就绪 (state={readiness.get('state', '')}): {detail} (✗R42)",
+                ))
+        except Exception as exc:
+            issues.append(("osmp:模型协作未就绪", f"协作态校验失败: {exc} (✗R42)"))
+
+    if isinstance(mb, dict) and str(mb.get("target_revision") or "").strip():
+        bound_target_rev = str(mb["target_revision"]).strip()
+        try:
+            if not eff_cands:
+                eff_cands, _src_conflicts = discovery_engine.load_effective_candidates(cdir, collab_state)
+            delta_file = cdir / discovery_engine.CHANGE_MODEL_DIR_REL / discovery_engine.DELTA_FILENAME
+            cur_delta = None
+            if delta_file.is_file():
+                disk_delta = discovery_engine.load_delta(cdir)
+                disk_cid = str(disk_delta.get("candidate_id") or "").strip()
+                if selected_cid is None or not disk_cid or disk_cid == selected_cid:
+                    cur_delta = disk_delta
+            if cur_delta is None and selected_cid and selected_cid in eff_cands:
+                cur_delta = _extract_delta_dict(eff_cands[selected_cid])
+            if cur_delta is None and selected_cid is None and len(eff_cands) == 1:
+                only_entry = next(iter(eff_cands.values()))
+                cur_delta = _extract_delta_dict(only_entry)
+            if cur_delta is not None:
+                cand_res = discovery_engine.create_candidate(
+                    base_model,
+                    cur_delta,
+                    candidate_id=selected_cid,
+                    root=repo,
+                    strict_base_revision=False,
+                    validate=False,
+                )
+                cur_target_rev = str(cand_res["candidate_revision"])
+                if cur_target_rev != bound_target_rev:
+                    issues.append((
+                        "osmp:模型绑定漂移",
+                        f"plan.model_binding.target_revision ({bound_target_rev[:12]}) 与当前模型目标 ({cur_target_rev[:12]}) 不一致，"
+                        f"请先运行 osmp model compile {cdir} 同步 plan.json (✗R29)",
+                    ))
+        except Exception as exc:
+            issues.append((
+                "osmp:模型绑定漂移",
+                f"无法核对 plan.model_binding 与当前候选目标一致性: {exc} (✗R29)",
+            ))
+    return issues
+
+
+def _format_model_collab_blockers(cdir: Path, repo: Path, plan: dict | None = None) -> list[str]:
+    mb = plan_ir.plan_model_binding_of(plan) if isinstance(plan, dict) else None
+    has_collab = _has_collab_state(cdir)
+    if not has_collab and not mb:
+        return []
     items: list[str] = []
-    for action in derived.get("next_actions") or []:
-        if action["action"] == "review_drift":
-            items.append(f"drift:{action['findings_count']}")
-        if action.get("blocking") and action["action"] in ("continue_research", "collect_or_terminate"):
-            items.append(f"research:{action['research_id']}({action['status']}:{action['topic']})")
-    for merge in derived.get("pending_research_merges") or []:
-        rid = str(merge.get("research_id") or "")
-        topic = str(merge.get("topic") or "")
-        tag = "late" if merge.get("late_arrival") else "pending_merge"
-        items.append(f"research:{rid}({tag}:{topic})")
-    for conflict in derived.get("conflicts") or []:
-        items.append(f"conflict:{conflict.get('code', '')}@{conflict.get('object_id', '')}")
-    for stale in derived.get("stale_confirmations") or []:
-        items.append(f"stale_confirmation:{stale.get('target_id', '')}")
-    for bq in derived.get("blocking_questions") or []:
-        items.append(f"question:{bq.get('tradeoff_id', '')}:{bq.get('title', '')}")
+    state_label = ""
+    if has_collab:
+        try:
+            selected_cid = str(mb.get("selected_candidate") or "").strip() or None if isinstance(mb, dict) else None
+            _state, derived = _derive_change_collab_actions(
+                cdir,
+                repo,
+                candidate_id=selected_cid,
+                fuse_halted=False,
+            )
+            state_label = str(derived.get("state") or "")
+        except Exception as exc:
+            return [f"MODEL_COLLAB_BLOCKERS: 协作态解析失败 ({exc})"]
+        for action in derived.get("next_actions") or []:
+            if action["action"] == "review_drift" and action.get("blocking"):
+                items.append(f"drift:{action['findings_count']}")
+            if action.get("blocking") and action["action"] in ("continue_research", "collect_or_terminate"):
+                items.append(f"research:{action['research_id']}({action['status']}:{action['topic']})")
+        for merge in derived.get("pending_research_merges") or []:
+            rid = str(merge.get("research_id") or "")
+            topic = str(merge.get("topic") or "")
+            tag = "late" if merge.get("late_arrival") else "pending_merge"
+            items.append(f"research:{rid}({tag}:{topic})")
+        for conflict in derived.get("conflicts") or []:
+            items.append(f"conflict:{conflict.get('code', '')}@{conflict.get('object_id', '')}")
+        for ch in derived.get("challenged_hypotheses") or []:
+            items.append(f"challenged_hypothesis:{ch.get('contribution_id', '')}")
+        for stale in derived.get("stale_confirmations") or []:
+            items.append(f"stale_confirmation:{stale.get('target_id', '')}")
+        for bq in derived.get("blocking_questions") or []:
+            items.append(f"question:{bq.get('tradeoff_id', '')}:{bq.get('title', '')}")
+        if not items and state_label == "TARGET_DELTA_REQUIRED":
+            items.append(f"target_delta_required:{derived.get('selected_candidate') or 'default'}")
+    if mb:
+        for tag, detail in _check_plan_model_sign_readiness(cdir, repo, plan):
+            if tag == "osmp:模型绑定漂移":
+                items.append(f"model_binding_drift:{detail}")
     if not items:
         return []
-    return [
-        f"MODEL_COLLAB_BLOCKERS: {len(items)} ({'; '.join(items)})",
-        f"MODEL_COLLAB_STATE: {derived.get('state', '')}",
-    ]
+    out = [f"MODEL_COLLAB_BLOCKERS: {len(items)} ({'; '.join(items)})"]
+    if state_label:
+        out.append(f"MODEL_COLLAB_STATE: {state_label}")
+    return out
 
 
 def _cmd_step_model_discovery(
@@ -854,8 +986,14 @@ def _cmd_step_model_discovery(
         return 1, lines, out
 
     dstate = str(derived.get("state") or "READY_TO_COMPILE")
+    guidance_override = None
     if dstate == "READY_TO_COMPILE":
         task_type = "OMEGA_PLAN_COMPILE"
+    elif dstate == "EXPLORATION_COMPLETE":
+        task_type = "OMEGA_MODEL_EXPLORATION"
+        guidance_override = (
+            "纯探索调研已收敛且无阻断项，无需编译实施计划；可直接交付调研报告，或补齐 model/delta.json 后运行 osmp model compile。"
+        )
     elif dstate == "EXPLORATION_REQUIRED":
         task_type = "OMEGA_MODEL_EXPLORATION"
     elif dstate == "RESEARCH_IN_PROGRESS":
@@ -868,9 +1006,16 @@ def _cmd_step_model_discovery(
     indep_list = derived.get("independent_actions") or []
     conflicts = derived.get("conflicts") or []
     stale_confs = derived.get("stale_confirmations") or []
+    challenged = derived.get("challenged_hypotheses") or []
+    unverified_crit = derived.get("unverified_critical_hypotheses") or []
 
+    state_header = (
+        "STATE: EXPLORATION_COMPLETE"
+        if dstate == "EXPLORATION_COMPLETE"
+        else f"STATE: MODEL_DISCOVERY ({dstate})"
+    )
     out_lines = [
-        *_routing_header(f"STATE: MODEL_DISCOVERY ({dstate})", task_type),
+        *_routing_header(state_header, task_type, guidance_override=guidance_override),
         f"CHANGE: {cdir.name}",
         *_publish_recovery_lines(repo, pub_state),
         f"READY_TO_COMPILE: {str(bool(derived.get('ready_to_compile'))).lower()}",
@@ -894,12 +1039,34 @@ def _cmd_step_model_discovery(
         out_lines.append(f"MODEL_CONFLICTS: {len(conflicts)}")
         for cf in conflicts:
             out_lines.append(f"  - [{cf.get('code', '')}] {cf.get('object_id', '')}: {cf.get('detail', '')}")
+    if challenged:
+        out_lines.append(f"CHALLENGED_HYPOTHESES: {len(challenged)}")
+        for ch in challenged:
+            out_lines.append(
+                f"  - [{ch.get('contribution_id', '')}] targets={','.join(ch.get('target_ids') or [])} "
+                f"research={','.join(ch.get('challenge_research_ids') or [])}"
+            )
+    if unverified_crit:
+        out_lines.append(f"UNVERIFIED_CRITICAL_HYPOTHESES: {len(unverified_crit)}")
+        for uch in unverified_crit:
+            out_lines.append(f"  - [{uch.get('contribution_id', '')}] targets={','.join(uch.get('target_ids') or [])}")
     if stale_confs:
         out_lines.append(f"STALE_CONFIRMATIONS: {len(stale_confs)}")
         for sc in stale_confs:
             out_lines.append(f"  - {sc.get('target_id', '')}: {sc.get('status', '')}")
-    if dstate == "EXPLORATION_REQUIRED":
-        out_lines.append(f"QUESTION: {derived['next_actions'][0]['question']}")
+    if dstate == "EXPLORATION_COMPLETE":
+        out_lines.append("EXPLORATION_COMPLETE: true")
+        out_lines.append(f"NEXT_OPTIONS: 交付调研报告归档，或补齐 model/delta.json 后运行 osmp model compile {cdir}")
+    elif dstate == "TARGET_DELTA_REQUIRED":
+        sel_cid = str(derived.get("selected_candidate") or "")
+        out_lines.append("TARGET_DELTA_REQUIRED: true")
+        if sel_cid:
+            out_lines.append(f"SELECTED_CANDIDATE: {sel_cid}")
+        out_lines.append(f"NEXT_ACTION: 请在 {cdir}/model/delta.json 或 model/candidates/ 补齐非空变更 delta 后运行 osmp model compile {cdir}")
+    elif dstate == "EXPLORATION_REQUIRED":
+        first_action = (derived.get("next_actions") or [{}])[0]
+        if first_action.get("question"):
+            out_lines.append(f"QUESTION: {first_action['question']}")
     out_lines.append("REVIEW_CMD: " + shlex.join([
         "bash", str(Path(SCRIPTS_DIR) / "validate.sh"), "osmp", "model", "review",
         str(cdir), "--root", str(repo), "--mode", "co_creation",
@@ -980,7 +1147,20 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
         cmds = _resolved_cli_commands(cdir, sha, ack_mask)
         review_cmd = cmds["review_cmd"]
         sign_cmd_masked = cmds["sign_cmd"].replace(shlex.quote(ack_mask), ack_mask)
-        collab_blockers = _format_model_collab_blockers(cdir, repo)
+        plan_obj = None
+        try:
+            plan_obj = plan_ir.load_plan(str(cdir))
+        except Exception:
+            plan_obj = None
+        collab_blockers = _format_model_collab_blockers(cdir, repo, plan=plan_obj)
+        leaf_amend_hint: list[str] = []
+        if substate == "DRIFTED":
+            try:
+                lock_info = logical_view.lock_status_of(cdir, plan=plan_obj)
+                if lock_info.get("architecture_unchanged"):
+                    leaf_amend_hint.append(f"LEAF_AMEND_HINT: bash {vq} osmp amend-leaves {cq}")
+            except Exception:
+                pass
         out_lines = [
             *header,
             *common_meta,
@@ -992,6 +1172,7 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
             f"REVIEW_VIEW: {cdir / 'LOGICAL_PLAN.html'}",
             f"REVIEW_SERVER_ACTION: {review_cmd}",
             f"OFFLINE_SIGN_FALLBACK: {sign_cmd_masked}",
+            *leaf_amend_hint,
             *collab_blockers,
         ]
         if substate == "DRIFTED":
@@ -1057,12 +1238,20 @@ def _cmd_step_v3(cdir: Path, repo: Path) -> tuple:
         return rc, v3_lines, "\n".join(out_lines) + "\n"
 
     if state == "S3_BLIND_ADVERSARY_SYNTH":
+        bc_rc, bc_lines, _bc_payload = ephemeral_engine.export_blind_contract(cdir, repo_root=repo)
+        bc_path = cdir / ".osmp" / "blind_contract.json"
+        bc_hint = (
+            f"BLIND_CONTRACT: {bc_path}"
+            if bc_rc == 0
+            else f"BLIND_CONTRACT_ERROR: {'; '.join(bc_lines) or 'export failed'}"
+        )
         out_lines = [
             *header,
             *common_meta,
             f"TREE_BASE: {meta['tree_base']}",
             f"BLIND_WORKTREE_ROOT: {meta['tree_base']}",
-            "BLIND_ENVELOPE: tree-base + plan.json(contracts/ports/core_logic) + .osmp/probe.json(trace) [FORBID reading Tree_cand]",
+            bc_hint,
+            "BLIND_ENVELOPE: tree-base + .osmp/blind_contract.json + plan.json(contracts/ports/core_logic) + .osmp/probe.json(trace) [FORBID reading Tree_cand]",
             f"MUTATOR_TARGET: git diff {meta.get('base_commit', '')}..Tree_cand",
         ]
         hard_blocks = meta.get("hard_blocks") or []
@@ -1346,7 +1535,7 @@ def cmd_step(change_dir, repo_root=None, force_v3: bool = False) -> tuple:
         review_cmd = cmds["review_cmd"]
         sign_cmd_masked = cmds["sign_cmd"].replace(shlex.quote(ack_mask), ack_mask)
         ok(lines, "osmp:等待人类在 LOGICAL_PLAN.html 逐项勾选审阅焦点并签字", "osmp:待签字检查点")
-        extra_lines = [*(_publish_recovery_lines(repo, pub_state) if has_collab else []), *(_format_model_collab_blockers(cdir, repo) if has_collab else [])]
+        extra_lines = [*(_publish_recovery_lines(repo, pub_state) if has_collab else []), *_format_model_collab_blockers(cdir, repo, plan=plan)]
         out = "\n".join([
             *_routing_header("STATE: S5_HUMAN_CHECKPOINT (UNSIGNED)", "HUMAN_SIGN_CHECKPOINT"),
             f"CHANGE: {plan['change']}",
@@ -1377,7 +1566,7 @@ def cmd_step(change_dir, repo_root=None, force_v3: bool = False) -> tuple:
             "osmp:签字快照漂移",
         )
         _append_diagnostics_log(cdir, lines)
-        extra_lines = [*(_publish_recovery_lines(repo, pub_state) if has_collab else []), *(_format_model_collab_blockers(cdir, repo) if has_collab else [])]
+        extra_lines = [*(_publish_recovery_lines(repo, pub_state) if has_collab else []), *_format_model_collab_blockers(cdir, repo, plan=plan)]
         header = [
             *_routing_header("STATE: S5_HUMAN_CHECKPOINT (DRIFTED)", "HUMAN_DRIFT_RULING"),
             f"CHANGE: {plan['change']}",
@@ -1544,6 +1733,13 @@ def cmd_sign(change_dir, given_sha: str, given_ack: str = None, repo_root=None) 
         ) != 0:
             return 1, lines
 
+    model_issues = _check_plan_model_sign_readiness(cdir, repo, plan)
+    if model_issues:
+        for issue_code, issue_msg in model_issues:
+            tag = issue_code if issue_code in ("osmp:模型协作未就绪", "osmp:模型绑定漂移") else "osmp:模型协作未就绪"
+            lines.append(f"FAIL {issue_msg} [{tag}]")
+        return 1, lines
+
     if plan_ir.is_v3_plan(plan):
         rc, sign_lines = ephemeral_engine.sign_v3(str(cdir), given_sha, given_ack, repo_root=str(repo))
         if rc == 0:
@@ -1692,20 +1888,37 @@ def _handle_model_feedback_request(
         return 400, {"ok": False, "code": "MODEL_LOAD_FAILED", "error": str(exc)}
 
     reviewed_model = base_model
+    req_action = str(payload.get("action") or "").strip()
+    is_decision_action = req_action in ("select_candidate", "resolve_tradeoff")
     mode = payload.get("mode")
     expected_target = str(payload.get("target_revision") or "")
     if base_model is not None and (mode in ("change_review", "co_creation") or expected_target):
         candidate = str(payload.get("review_candidate_id") or "").strip() or None
-        try:
-            delta, _ = _resolve_change_candidate_delta(base_model, feedback_dir, root=repo, candidate_id=candidate)
-            if delta is not None:
-                reviewed_model = discovery_engine.create_candidate(
-                    base_model, delta, root=repo, candidate_id=candidate, validate=False,
-                )["model"]
-            if expected_target and (delta is None or discovery_engine.compute_model_revision(reviewed_model) != expected_target):
-                return 409, {"ok": False, "code": "STALE_REVISION", "error": "候选方案已变化，请刷新页面后重新核对。"}
-        except (OSError, ValueError, KeyError) as exc:
-            return 409, {"ok": False, "code": "STALE_REVISION", "error": f"无法核对候选方案：{exc}"}
+        collab_for_cand = discovery_engine.load_collaboration_state(feedback_dir) if _has_collab_state(feedback_dir) else None
+        if is_decision_action:
+            try:
+                delta, _ = _resolve_change_candidate_delta(
+                    base_model, feedback_dir, root=repo, candidate_id=candidate, collab_state=collab_for_cand,
+                )
+                if delta is not None:
+                    reviewed_model = discovery_engine.create_candidate(
+                        base_model, delta, root=repo, candidate_id=candidate, validate=False,
+                    )["model"]
+            except (OSError, ValueError, KeyError):
+                reviewed_model = base_model
+        else:
+            try:
+                delta, _ = _resolve_change_candidate_delta(
+                    base_model, feedback_dir, root=repo, candidate_id=candidate, collab_state=collab_for_cand,
+                )
+                if delta is not None:
+                    reviewed_model = discovery_engine.create_candidate(
+                        base_model, delta, root=repo, candidate_id=candidate, validate=False,
+                    )["model"]
+                if expected_target and (delta is None or discovery_engine.compute_model_revision(reviewed_model) != expected_target):
+                    return 409, {"ok": False, "code": "STALE_REVISION", "error": "候选方案已变化，请刷新页面后重新核对。"}
+            except (OSError, ValueError, KeyError) as exc:
+                return 409, {"ok": False, "code": "STALE_REVISION", "error": f"无法核对候选方案：{exc}"}
     reviewed_objects = discovery_engine.index_model(reviewed_model)["by_id"] if reviewed_model is not None else {}
     if reviewed_model is not base_model:
         valid_ids = set(reviewed_objects)
@@ -1794,16 +2007,132 @@ def _resolve_change_candidate_delta(
     *,
     root: Path,
     candidate_id: str | None = None,
+    collab_state: dict | None = None,
 ) -> tuple[dict | None, str]:
     if candidate_id is not None:
-        return discovery_engine.load_delta(cdir, candidate_id=candidate_id), f"candidate:{candidate_id}"
-    delta_file = cdir / "model" / "delta.json"
+        try:
+            return discovery_engine.load_delta(cdir, candidate_id=candidate_id), f"candidate:{candidate_id}"
+        except FileNotFoundError:
+            eff_cands, _src_conflicts = discovery_engine.load_effective_candidates(cdir, collab_state)
+            alt_entry = eff_cands.get(candidate_id)
+            alt_delta = _extract_delta_dict(alt_entry)
+            if alt_delta is not None:
+                return alt_delta, f"effective_candidate:{candidate_id}"
+            raise
+    delta_file = cdir / discovery_engine.CHANGE_MODEL_DIR_REL / discovery_engine.DELTA_FILENAME
     if delta_file.is_file():
         return discovery_engine.load_delta(cdir), "delta.json"
     if (cdir / "plan.json").is_file() or (cdir / "plan.yaml").is_file():
         plan = plan_ir.load_plan(str(cdir))
         return discovery_engine.delta_from_plan(base_model, plan, root=root), "plan.json"
     return None, ""
+
+
+def _find_balanced_details_span(html_text: str, marker: str) -> tuple[int, int] | None:
+    start = html_text.find(marker)
+    if start < 0:
+        return None
+    depth = 0
+    for match in re.finditer(r"</?details\b[^>]*>", html_text[start:]):
+        if match.group(0).startswith("</"):
+            depth -= 1
+            if depth == 0:
+                return start, start + match.end()
+        else:
+            depth += 1
+    return None
+
+
+def _sync_model_view_candidate_readiness(
+    html_path: Path,
+    base_model: dict,
+    collab_state: dict,
+    *,
+    cdir: Path,
+    root: Path,
+    mode: str,
+    candidate_id: str | None,
+) -> None:
+    """用 evaluate_change_readiness 同步审阅页状态胶囊与抽屉，不篡改真实 selected_candidate。"""
+    req_cand = candidate_id.strip() if isinstance(candidate_id, str) and candidate_id.strip() else None
+    readiness = discovery_engine.evaluate_change_readiness(
+        base_model,
+        collab_state,
+        change_dir=cdir,
+        root=root,
+        candidate_id=req_cand,
+        fuse_halted=False,
+    )
+    html_text = html_path.read_text(encoding="utf-8")
+    updated = html_text
+    state_code = str(readiness.get("state") or "")
+    st_label, st_guide = logical_view._MODEL_STATE_META.get(state_code, (state_code, ""))
+
+    bar_start = updated.find('<div id="osmp-model-bar"')
+    bar_end = updated.find('<div id="osmp-stale-banner"', bar_start) if bar_start >= 0 else -1
+    if bar_start >= 0 and bar_end > bar_start:
+        bar_slice = updated[bar_start:bar_end]
+        if state_code:
+            pill_html = (
+                f'<span id="osmp-model-state-pill" class="osmp-wb-badge osmp-wb-state-{logical_view._esc(state_code)}" '
+                f'data-state="{logical_view._esc(state_code)}" title="{logical_view._esc(st_guide)}">'
+                f'{logical_view._esc(st_label)} ({logical_view._esc(state_code)})</span>'
+            )
+            pill_pat = re.compile(r'<span id="osmp-model-state-pill"[^>]*>.*?</span>', re.DOTALL)
+            if pill_pat.search(bar_slice):
+                bar_slice = pill_pat.sub(lambda _m: pill_html, bar_slice, count=1)
+
+        stale_cnt = len(readiness.get("stale_confirmations") or [])
+        stale_pat = re.compile(r'<span class="osmp-wb-badge osmp-wb-warn">过期确认 \d+</span>')
+        if stale_cnt > 0:
+            stale_badge = f'<span class="osmp-wb-badge osmp-wb-warn">过期确认 {stale_cnt}</span>'
+            if stale_pat.search(bar_slice):
+                bar_slice = stale_pat.sub(lambda _m: stale_badge, bar_slice, count=1)
+            elif '<span id="osmp-model-diff-summary"' in bar_slice:
+                bar_slice = bar_slice.replace('<span id="osmp-model-diff-summary"', stale_badge + '<span id="osmp-model-diff-summary"', 1)
+            elif '<span id="osmp-model-ev-summary"' in bar_slice:
+                bar_slice = bar_slice.replace('<span id="osmp-model-ev-summary"', stale_badge + '<span id="osmp-model-ev-summary"', 1)
+        else:
+            bar_slice = stale_pat.sub("", bar_slice, count=1)
+        updated = updated[:bar_start] + bar_slice + updated[bar_end:]
+
+    objects: dict = {}
+    data_match = re.search(
+        r'<script type="application/json" id="osmp-model-projection-data">(.*?)</script>',
+        updated,
+        re.DOTALL,
+    )
+    if data_match:
+        try:
+            embed_obj = json.loads(data_match.group(1))
+            nav_obj = embed_obj.get("navigation") if isinstance(embed_obj, dict) else None
+            if isinstance(nav_obj, dict) and isinstance(nav_obj.get("objects"), dict):
+                objects = nav_obj["objects"]
+        except ValueError:
+            objects = {}
+    dr_obj = readiness.get("drift_report") if isinstance(readiness.get("drift_report"), dict) else {}
+    proj_for_sync = {
+        "collaboration": collab_state,
+        "discovery": readiness,
+        "drift_report": dr_obj,
+        "drift_findings": dr_obj.get("findings") or [],
+        "blocking_findings": dr_obj.get("blocking_findings") or [],
+        "background_findings": dr_obj.get("background_findings") or [],
+    }
+    disc_html = logical_view._render_discovery_summary(
+        proj_for_sync,
+        objects,
+        active_candidate_id=req_cand or "",
+        mode=mode,
+    )
+    disc_span = _find_balanced_details_span(updated, '<details id="osmp-discovery" class="osmp-wb-drawer">')
+    if disc_span is not None and disc_html:
+        updated = updated[:disc_span[0]] + disc_html + updated[disc_span[1]:]
+
+    if updated != html_text:
+        tmp_path = html_path.parent / f".{html_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp_path.write_text(updated, encoding="utf-8")
+        os.replace(tmp_path, html_path)
 
 
 def _render_model_view_file(
@@ -1821,19 +2150,23 @@ def _render_model_view_file(
     delta_obj = None
     collab_state = None
     candidates_map = None
+    eff_cands: dict[str, dict] = {}
     pkg = None
 
     if cdir is not None:
         if _has_collab_state(cdir):
             collab_state = discovery_engine.load_collaboration_state(cdir)
-        disk_cands = _load_disk_candidate_deltas(cdir)
-        if disk_cands:
+        eff_cands, _src_conflicts = discovery_engine.load_effective_candidates(cdir, collab_state)
+        if eff_cands:
             candidates_map = {}
-            for cid, d_raw in disk_cands.items():
+            for cid, d_raw in eff_cands.items():
+                cand_delta = _extract_delta_dict(d_raw)
+                if cand_delta is None:
+                    continue
                 try:
                     candidates_map[cid] = discovery_engine.create_candidate(
                         base_model,
-                        d_raw,
+                        cand_delta,
                         candidate_id=cid,
                         root=root,
                         strict_base_revision=False,
@@ -1844,7 +2177,7 @@ def _render_model_view_file(
         if mode in ("change_review", "co_creation") or candidate_id is not None or require_delta:
             try:
                 delta_obj, _src = _resolve_change_candidate_delta(
-                    base_model, cdir, root=root, candidate_id=candidate_id
+                    base_model, cdir, root=root, candidate_id=candidate_id, collab_state=collab_state,
                 )
             except Exception:
                 if require_delta or candidate_id is not None:
@@ -1877,6 +2210,13 @@ def _render_model_view_file(
                 if state.get("base_revision") == revision:
                     collab_state = state
                     break
+    if delta_obj is not None:
+        impact_ids = discovery_engine.extract_delta_target_ids(base_model, delta_obj)
+        drift_report = discovery_engine.detect_drift(
+            base_model, root, impact_object_ids=impact_ids, delta=delta_obj,
+        )
+    else:
+        drift_report = discovery_engine.detect_drift(base_model, root)
     rc, lines, rendered_path = logical_view.render_model_html(
         base_model,
         change_dir=cdir,
@@ -1887,11 +2227,21 @@ def _render_model_view_file(
         delta=delta_obj,
         collab_state=collab_state,
         candidates=candidates_map,
-        discovery_candidates=disk_cands if cdir is not None else None,
-        drift_report=discovery_engine.detect_drift(base_model, root),
+        discovery_candidates=eff_cands if cdir is not None else None,
+        drift_report=drift_report,
         focus_id=focus_id,
         root=root,
     )
+    if rc == 0 and rendered_path and cdir is not None and collab_state is not None:
+        _sync_model_view_candidate_readiness(
+            Path(rendered_path),
+            base_model,
+            collab_state,
+            cdir=cdir,
+            root=root,
+            mode=mode,
+            candidate_id=candidate_id,
+        )
     return rc, lines, rendered_path, pkg
 
 
@@ -2362,10 +2712,35 @@ def create_model_review_http_server(
             self._send_bytes(status_code, "text/html; charset=utf-8", html_text.encode("utf-8"))
 
         def do_GET(self):
-            req_path = urllib.parse.urlsplit(self.path).path
+            parsed = urllib.parse.urlsplit(self.path)
+            req_path = parsed.path
+            if req_path == "/plan":
+                if cdir is not None:
+                    plan_html = cdir / "LOGICAL_PLAN.html"
+                    if not plan_html.is_file() and ((cdir / "plan.json").is_file() or (cdir / "plan.yaml").is_file()):
+                        _safe_render_html(cdir)
+                    if plan_html.is_file():
+                        try:
+                            self._send_html(200, plan_html.read_text(encoding="utf-8"))
+                            return
+                        except OSError:
+                            self._send_json(500, {"ok": False, "error": "failed to read LOGICAL_PLAN.html"})
+                            return
+                self._send_json(404, {"ok": False, "error": "LOGICAL_PLAN.html not found"})
+                return
             if req_path not in ("", "/", "/index.html"):
                 self._send_json(404, {"ok": False, "error": f"not found: {req_path}"})
                 return
+            qs = urllib.parse.parse_qs(parsed.query)
+            raw_mode = qs.get("mode", [mode])[0]
+            req_mode = (raw_mode or "").strip()
+            if req_mode not in ("project", "co_creation", "change_review"):
+                self._send_json(400, {"ok": False, "error": f"unsupported model review mode: {req_mode!r}"})
+                return
+            raw_cand = qs.get("candidate", [None])[0]
+            req_cand = raw_cand.strip() if isinstance(raw_cand, str) and raw_cand.strip() else candidate_id
+            raw_focus = qs.get("focus", [None])[0]
+            req_focus = raw_focus.strip() if isinstance(raw_focus, str) and raw_focus.strip() else focus_id
             with req_lock:
                 try:
                     cur_model = discovery_engine.load_model(repo, allow_empty=(cdir is not None), validate=False)
@@ -2374,10 +2749,10 @@ def create_model_review_http_server(
                         cur_model,
                         root=repo,
                         out_path=html_file,
-                        mode=mode,
+                        mode=req_mode,
                         cdir=cdir,
-                        candidate_id=candidate_id,
-                        focus_id=focus_id,
+                        candidate_id=req_cand,
+                        focus_id=req_focus,
                         require_delta=False,
                     )
                     if rc_now != 0 or not out_now:
@@ -2391,7 +2766,7 @@ def create_model_review_http_server(
                 session_token=token,
                 model_revision=cur_rev,
                 endpoint="/api/model-feedback",
-                mode=mode,
+                mode=req_mode,
             )
             self._send_html(200, live_html)
 
@@ -2425,9 +2800,21 @@ def create_model_review_http_server(
                         "diagnosis": antipattern.diagnose_lines(err_lines),
                     })
                     return
-            with req_lock:
+            raw_payload_mode = payload.get("mode")
+            if raw_payload_mode is not None and str(raw_payload_mode).strip() != "":
+                eff_mode = str(raw_payload_mode).strip()
+                if eff_mode not in ("project", "co_creation", "change_review"):
+                    self._send_json(400, {"ok": False, "code": "INVALID_MODE", "error": f"unsupported model review mode: {eff_mode!r}"})
+                    return
+                payload["mode"] = eff_mode
+            else:
                 payload["mode"] = mode
+            raw_payload_cand = str(payload.get("review_candidate_id") or "").strip()
+            if not raw_payload_cand:
                 payload["review_candidate_id"] = candidate_id or ""
+            else:
+                payload["review_candidate_id"] = raw_payload_cand
+            with req_lock:
                 status_code, body_obj = _handle_model_feedback_request(repo, feedback_dir, payload)
             self._send_json(status_code, body_obj)
             if once and status_code == 200:
@@ -3842,6 +4229,8 @@ def cmd_doctor(repo_root=None) -> tuple[int, list[str], str]:
                 "（v3 osmp fold 不强依赖，v2 archive 需修复或安装）"
             )
 
+    lines.extend(_check_deployed_skill_copies(Path(SCRIPTS_DIR).resolve().parent))
+
     out_lines = ["DOCTOR: OK" if rc == 0 else "DOCTOR: FAIL"]
     if repo_root is not None:
         out_lines.append(f"REPO_ROOT: {Path(repo_root).resolve()}")
@@ -3849,8 +4238,74 @@ def cmd_doctor(repo_root=None) -> tuple[int, list[str], str]:
     return rc, lines, "\n".join(out_lines) + "\n"
 
 
+def _check_deployed_skill_copies(skill_root: Path) -> list[str]:
+    """比对当前源码仓与已部署技能运行副本的关键文件 SHA-256；漂移仅发 WARN，不阻断 doctor。"""
+    src_root = skill_root.resolve()
+    raw_env = os.environ.get("OSMP_DEPLOYED_SKILL_DIRS")
+    candidate_dirs: list[Path] = []
+    if raw_env is not None:
+        if not raw_env.strip():
+            return ["PASS doctor:runtime_copy no external deployed copy"]
+        for part in raw_env.split(os.pathsep):
+            clean = part.strip()
+            if clean:
+                candidate_dirs.append(Path(clean).expanduser())
+    else:
+        skills_home = Path.home() / ".qoder" / "skills"
+        if skills_home.is_dir():
+            for match in sorted(skills_home.glob("openspec-multilevel-planning*")):
+                if match.is_dir():
+                    candidate_dirs.append(match)
+
+    seen_real: set[Path] = set()
+    external_dirs: list[Path] = []
+    for cand in candidate_dirs:
+        if not cand.is_dir():
+            continue
+        real = cand.resolve()
+        if real == src_root or real in seen_real:
+            continue
+        seen_real.add(real)
+        external_dirs.append(cand)
+
+    if not external_dirs:
+        return ["PASS doctor:runtime_copy no external deployed copy"]
+
+    rel_files: list[Path] = []
+    for fixed in ("SKILL.md", "references/commands.md", "scripts/validate.sh"):
+        if (src_root / fixed).is_file():
+            rel_files.append(Path(fixed))
+    scripts_dir = src_root / "scripts"
+    if scripts_dir.is_dir():
+        for py_file in sorted(scripts_dir.glob("*.py")):
+            if py_file.is_file():
+                rel_files.append(py_file.relative_to(src_root))
+
+    src_hashes = {rel: _sha256_file(src_root / rel) for rel in rel_files}
+    out_lines: list[str] = []
+    for ext_dir in external_dirs:
+        drifted = 0
+        for rel, expected_sha in src_hashes.items():
+            dst_file = ext_dir / rel
+            if not dst_file.is_file():
+                drifted += 1
+                continue
+            try:
+                if _sha256_file(dst_file) != expected_sha:
+                    drifted += 1
+            except OSError:
+                drifted += 1
+        if drifted == 0:
+            out_lines.append(f"PASS doctor:runtime_copy {ext_dir} (in sync)")
+        else:
+            out_lines.append(
+                f"WARN doctor:runtime_copy {ext_dir} 检测到 {drifted} 个文件与当前源码仓不一致，收尾请同步部署副本"
+            )
+    return out_lines
+
+
 _MODEL_USAGE = (
-    "usage: osmp.py model <init|status|validate|inspect|drift|render|preview|diff|contribute|research|recover|review> "
+    "usage: osmp.py model <init|status|validate|inspect|drift|render|preview|diff|contribute|research|compile|explore-plan|feedback-resolve|recover|review> "
     "[args...] [--root DIR | --repo DIR] [--json]\n"
     "  init [--from-plan PATH] [--project NAME] [--unknown-scope SCOPE ...] [--contributor NAME]\n"
     "  status\n"
@@ -3861,8 +4316,11 @@ _MODEL_USAGE = (
     "  preview <change-dir> [--candidate ID] [--out PATH] [--mode change_review|co_creation] [--focus OBJ_ID] [--no-render]\n"
     "  diff <change-dir> [--candidate ID] [--against CAND_B]\n"
     "  contribute <change-dir> --kind fact|hypothesis|preference|question|confirmation --quote TEXT --contributor NAME "
-    "[--content TEXT_OR_JSON] [--target ID ...] [--dep K=V ...] [--mode single_request|rough_idea|full_proposal]\n"
+    "[--content TEXT_OR_JSON] [--target ID ...] [--dep K=V ...] [--mode single_request|rough_idea|full_proposal|exploration_only]\n"
     "  research <change-dir> <register|budget|counter-evidence|collect|merge|terminate|list> [args...]\n"
+    "  compile <change-dir> [--candidate ID] [--out PATH] [--why TEXT]\n"
+    "  explore-plan [<change-dir>] [--intent TEXT] [--mode MODE]\n"
+    "  feedback-resolve <change-dir> --feedback-id ID --status STATUS [--note TEXT] [--contributor NAME] [--linked-ref REF] [--resolved-in-revision REV]\n"
     "  recover\n"
     "  review [change-dir] [--mode project|co_creation|change_review] [--candidate ID] [--focus OBJ_ID] "
     "[--host HOST] [--port PORT] [--no-browser] [--once]"
@@ -4423,6 +4881,16 @@ def _model_cmd_preview(args: list[str], root_override: Path | None, *, as_json: 
                     {"ok": False, "command": "preview", "error": "; ".join(r_lines), "lines": r_lines},
                     r_lines or ["FAIL model:preview render failed"],
                     as_json=as_json,
+                )
+            if rendered_out and collab_state is not None:
+                _sync_model_view_candidate_readiness(
+                    Path(rendered_out),
+                    base_model,
+                    collab_state,
+                    cdir=cdir,
+                    root=repo,
+                    mode=mode,
+                    candidate_id=candidate_id,
                 )
     except Exception as exc:
         return _model_error("preview", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
@@ -5234,6 +5702,412 @@ def _model_cmd_review(args: list[str], root_override: Path | None) -> tuple[int,
         return 1, [f"FAIL model:review {exc}"], f"FAIL model:review {exc}\n"
 
 
+def _model_cmd_compile(args: list[str], root_override: Path | None, *, as_json: bool = False) -> tuple[int, list[str], str]:
+    change_arg = None
+    candidate_id = None
+    out_arg = None
+    why_arg = None
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--candidate":
+            if idx + 1 >= len(args):
+                return _model_error("compile", "missing value for --candidate", code="usage_error", as_json=as_json, rc=2)
+            candidate_id = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--candidate="):
+            candidate_id = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--out":
+            if idx + 1 >= len(args):
+                return _model_error("compile", "missing value for --out", code="usage_error", as_json=as_json, rc=2)
+            out_arg = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--out="):
+            out_arg = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--why":
+            if idx + 1 >= len(args):
+                return _model_error("compile", "missing value for --why", code="usage_error", as_json=as_json, rc=2)
+            why_arg = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--why="):
+            why_arg = tok.split("=", 1)[1]
+            idx += 1
+        elif tok.startswith("-"):
+            return _model_error("compile", f"unknown argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+        elif change_arg is None:
+            change_arg = tok
+            idx += 1
+        else:
+            return _model_error("compile", f"unexpected positional argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    if not change_arg:
+        return _model_error("compile", "missing required <change-dir>", code="usage_error", as_json=as_json, rc=2)
+
+    cdir = Path(change_arg).resolve()
+    repo = _infer_repo_root(cdir, str(root_override) if root_override else None)
+    out_path = Path(out_arg).resolve() if out_arg else (cdir / "plan.json")
+
+    try:
+        base_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
+        has_collab = _has_collab_state(cdir)
+        if has_collab:
+            collab_state = discovery_engine.load_collaboration_state(cdir)
+        else:
+            collab_state = discovery_engine.init_collaboration(
+                base_model,
+                change=cdir.name,
+                mode="single_request",
+                contributor="compile",
+            )
+            eff_cands, _src_conflicts = discovery_engine.load_effective_candidates(cdir, collab_state)
+            if not eff_cands:
+                return _model_error(
+                    "compile",
+                    f"no collaboration state or model delta/candidates found under {cdir}",
+                    code="NOT_FOUND",
+                    as_json=as_json,
+                    rc=1,
+                )
+
+        existing_plan = None
+        if out_path.is_file():
+            try:
+                if out_path.suffix.lower() in (".yaml", ".yml"):
+                    existing_plan = plan_ir.safe_load_yaml(out_path.read_text(encoding="utf-8"))
+                else:
+                    existing_plan = json.loads(out_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                return _model_error(
+                    "compile",
+                    f"failed to parse existing plan {out_path}: {exc}",
+                    code="invalid_existing_plan",
+                    as_json=as_json,
+                    rc=1,
+                )
+            if not isinstance(existing_plan, dict):
+                return _model_error(
+                    "compile",
+                    f"existing plan root must be an object: {out_path}",
+                    code="invalid_existing_plan",
+                    as_json=as_json,
+                    rc=1,
+                )
+
+        compiled = plan_ir.compile_target_to_plan(
+            base_model,
+            collab_state,
+            candidate_id=candidate_id,
+            change=cdir.name,
+            why=why_arg,
+            existing_plan=existing_plan,
+            change_dir=cdir,
+            root=repo,
+        )
+    except plan_ir.PlanCompilationBlockedError as exc:
+        blockers = list(getattr(exc, "blockers", None) or [])
+        state_name = str((getattr(exc, "actions", None) or {}).get("state") or "")
+        lines = [f"FAIL model:compile [compilation_blocked] {exc}"]
+        for blk in blockers:
+            if isinstance(blk, dict):
+                kind = str(blk.get("kind") or "blocker")
+                detail = str(blk.get("detail") or blk.get("title") or blk.get("code") or json.dumps(blk, ensure_ascii=False))
+                lines.append(f"  BLOCKER [{kind}] {detail}")
+            else:
+                lines.append(f"  BLOCKER {blk}")
+        payload = {
+            "ok": False,
+            "command": "compile",
+            "code": "compilation_blocked",
+            "error": str(exc),
+            "state": state_name,
+            "blockers": blockers,
+            "change_dir": str(cdir),
+        }
+        return _model_output(1, payload, lines, as_json=as_json)
+    except Exception as exc:
+        return _model_error("compile", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    _atomic_write_json(out_path, compiled)
+    artifacts_compiled = False
+    if out_path == (cdir / "plan.json").resolve():
+        v_rc, _v_lines = plan_ir.validate_plan(compiled, repo_root=str(repo), change_dir=str(cdir))
+        if v_rc == 0:
+            c_rc, _c_lines = plan_compile.compile_change(str(cdir), repo_root=str(repo))
+            artifacts_compiled = c_rc == 0
+
+    mb = compiled.get("model_binding") if isinstance(compiled.get("model_binding"), dict) else {}
+    payload = {
+        "ok": True,
+        "command": "compile",
+        "change_dir": str(cdir),
+        "out": str(out_path),
+        "compiled_artifacts": artifacts_compiled,
+        "model_binding": {
+            "base_revision": str(mb.get("base_revision") or ""),
+            "selected_candidate": mb.get("selected_candidate"),
+            "target_revision": str(mb.get("target_revision") or ""),
+            "delta_digest": str(mb.get("delta_digest") or ""),
+        },
+    }
+    lines = [
+        f"PASS model:compile out={out_path} candidate={mb.get('selected_candidate') or '-'} "
+        f"base={str(mb.get('base_revision') or '')[:12]} target={str(mb.get('target_revision') or '')[:12]} "
+        f"delta={str(mb.get('delta_digest') or '')[:12]} artifacts={str(artifacts_compiled).lower()}",
+    ]
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_explore_plan(args: list[str], root_override: Path | None, *, as_json: bool = False) -> tuple[int, list[str], str]:
+    change_arg = None
+    intent_text = ""
+    mode_arg = ""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--intent":
+            if idx + 1 >= len(args):
+                return _model_error("explore-plan", "missing value for --intent", code="usage_error", as_json=as_json, rc=2)
+            intent_text = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--intent="):
+            intent_text = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--mode":
+            if idx + 1 >= len(args):
+                return _model_error("explore-plan", "missing value for --mode", code="usage_error", as_json=as_json, rc=2)
+            mode_arg = args[idx + 1].strip()
+            idx += 2
+        elif tok.startswith("--mode="):
+            mode_arg = tok.split("=", 1)[1].strip()
+            idx += 1
+        elif tok.startswith("-"):
+            return _model_error("explore-plan", f"unknown argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+        elif change_arg is None:
+            change_arg = tok
+            idx += 1
+        else:
+            return _model_error("explore-plan", f"unexpected positional argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    explicit_intent = ""
+    mode_override = ""
+    if mode_arg:
+        if mode_arg in discovery_engine.ENTRY_MODES:
+            mode_override = mode_arg
+        elif mode_arg in discovery_engine.ENTRY_INTENTS:
+            explicit_intent = mode_arg
+        else:
+            return _model_error(
+                "explore-plan",
+                f"invalid --mode {mode_arg!r}; expected one of {discovery_engine.ENTRY_MODES} or {discovery_engine.ENTRY_INTENTS}",
+                code="usage_error",
+                as_json=as_json,
+                rc=2,
+            )
+
+    if change_arg:
+        cdir = Path(change_arg).resolve()
+        repo = _infer_repo_root(cdir, str(root_override) if root_override else None)
+    else:
+        cdir = None
+        repo = root_override if root_override is not None else Path.cwd().resolve()
+
+    try:
+        base_model = discovery_engine.load_model(repo, allow_empty=True, validate=False)
+        if cdir is not None and _has_collab_state(cdir):
+            collab_state = discovery_engine.load_collaboration_state(cdir)
+        else:
+            collab_state = discovery_engine.init_collaboration(
+                base_model,
+                change=cdir.name if cdir is not None else "",
+                mode=mode_override or "rough_idea",
+                request_text=intent_text,
+                contributor="explore-plan",
+            )
+        intent_info = discovery_engine.classify_entry_intent(
+            intent_text,
+            base_model=base_model,
+            explicit_intent=explicit_intent,
+        )
+        if mode_override:
+            intent_info["recommended_mode"] = mode_override
+        gaps = discovery_engine.rank_knowledge_gaps(base_model, collab_state)
+    except Exception as exc:
+        return _model_error("explore-plan", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    suggested_probes = [
+        {
+            "gap_id": g["gap_id"],
+            "source": g["source"],
+            "target_ids": g["target_ids"],
+            "verifiability": g["verifiability"],
+            "probe_action": f"dispatch research probe for {g['gap_id']}: {g['summary']}",
+        }
+        for g in gaps
+        if g.get("route") == "SUBAGENT_MODEL_RESEARCH"
+    ]
+    human_only_gaps = [g["gap_id"] for g in gaps if g.get("route") == "HUMAN_DECISION_PROMPT"]
+    anti_lazy_gate = (
+        "仅高影响且不可通过代码/实验自证的缺口（HUMAN_DECISION_PROMPT）允许向人类发问；"
+        "code_verifiable / experiment_verifiable 缺口必须先派研究探针实证。"
+    )
+    payload = {
+        "ok": True,
+        "command": "explore-plan",
+        "root": str(repo),
+        "change_dir": str(cdir) if cdir is not None else "",
+        "intent": intent_info,
+        "gaps": gaps,
+        "suggested_probes": suggested_probes,
+        "human_decision_gap_ids": human_only_gaps,
+        "anti_lazy_question_gate": anti_lazy_gate,
+    }
+    lines = [
+        f"EXPLORE_PLAN: intent={intent_info['intent']} mode={intent_info['recommended_mode']} "
+        f"confidence={intent_info['confidence']} gaps={len(gaps)} probes={len(suggested_probes)}",
+    ]
+    for g in gaps[:20]:
+        lines.append(
+            f"  - [{g['score']}] {g['gap_id']} impact={g['decision_impact']} "
+            f"verifiability={g['verifiability']} route={g['route']} :: {g['summary']}"
+        )
+    if suggested_probes:
+        lines.append(f"SUGGESTED_PROBES: {len(suggested_probes)}")
+    lines.append(f"ANTI_LAZY_QUESTION_GATE: {anti_lazy_gate}")
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def _model_cmd_feedback_resolve(args: list[str], root_override: Path | None, *, as_json: bool = False) -> tuple[int, list[str], str]:
+    change_arg = None
+    feedback_id = ""
+    status = ""
+    note = ""
+    contributor = "agent"
+    linked_ref = ""
+    resolved_in_rev = ""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--feedback-id":
+            if idx + 1 >= len(args):
+                return _model_error("feedback-resolve", "missing value for --feedback-id", code="usage_error", as_json=as_json, rc=2)
+            feedback_id = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--feedback-id="):
+            feedback_id = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--status":
+            if idx + 1 >= len(args):
+                return _model_error("feedback-resolve", "missing value for --status", code="usage_error", as_json=as_json, rc=2)
+            status = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--status="):
+            status = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--note":
+            if idx + 1 >= len(args):
+                return _model_error("feedback-resolve", "missing value for --note", code="usage_error", as_json=as_json, rc=2)
+            note = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--note="):
+            note = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--contributor":
+            if idx + 1 >= len(args):
+                return _model_error("feedback-resolve", "missing value for --contributor", code="usage_error", as_json=as_json, rc=2)
+            contributor = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--contributor="):
+            contributor = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--linked-ref":
+            if idx + 1 >= len(args):
+                return _model_error("feedback-resolve", "missing value for --linked-ref", code="usage_error", as_json=as_json, rc=2)
+            linked_ref = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--linked-ref="):
+            linked_ref = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--resolved-in-revision":
+            if idx + 1 >= len(args):
+                return _model_error("feedback-resolve", "missing value for --resolved-in-revision", code="usage_error", as_json=as_json, rc=2)
+            resolved_in_rev = args[idx + 1]
+            idx += 2
+        elif tok.startswith("--resolved-in-revision="):
+            resolved_in_rev = tok.split("=", 1)[1]
+            idx += 1
+        elif tok.startswith("-"):
+            return _model_error("feedback-resolve", f"unknown argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+        elif change_arg is None:
+            change_arg = tok
+            idx += 1
+        else:
+            return _model_error("feedback-resolve", f"unexpected positional argument: {tok}", code="usage_error", as_json=as_json, rc=2)
+
+    if not change_arg or not feedback_id or not status:
+        return _model_error(
+            "feedback-resolve",
+            "usage: osmp.py model feedback-resolve <change-dir> --feedback-id <id> --status <status> [--note <text>] [--contributor <name>]",
+            code="usage_error",
+            as_json=as_json,
+            rc=2,
+        )
+
+    cdir = Path(change_arg).resolve()
+    _ = _infer_repo_root(cdir, str(root_override) if root_override else None)
+    if not _has_collab_state(cdir):
+        return _model_error("feedback-resolve", f"collaboration state not found under {cdir}", code="NOT_FOUND", as_json=as_json, rc=1)
+    try:
+        collab_state = discovery_engine.load_collaboration_state(cdir)
+        entry = discovery_engine.resolve_review_feedback(
+            collab_state,
+            feedback_id,
+            status=status,
+            note=note,
+            contributor=contributor,
+            linked_ref=linked_ref,
+            resolved_in_revision=resolved_in_rev,
+        )
+        state_paths = discovery_engine.save_collaboration_state(cdir, collab_state)
+    except discovery_engine.CollaborationError as exc:
+        return _model_error("feedback-resolve", str(exc), code=exc.code, as_json=as_json, rc=1)
+    except Exception as exc:
+        return _model_error("feedback-resolve", str(exc), code=type(exc).__name__, as_json=as_json, rc=1)
+
+    payload = {
+        "ok": True,
+        "command": "feedback-resolve",
+        "change_dir": str(cdir),
+        "feedback": entry,
+        "state_paths": {k: str(v) for k, v in state_paths.items()},
+    }
+    lines = [
+        f"PASS model:feedback-resolve id={entry.get('feedback_id', feedback_id)} "
+        f"status={entry.get('lifecycle_status', status)} by={entry.get('resolved_by', contributor)}",
+    ]
+    return _model_output(0, payload, lines, as_json=as_json)
+
+
+def cmd_amend_leaves(change_dir, plan_path=None, repo_root=None) -> tuple[int, list[str], str]:
+    """模块内叶级修订免重签刷新锁，并在成功后自动刷新编译产物与 LOGICAL_PLAN.html。"""
+    cdir = Path(change_dir).resolve()
+    repo = _infer_repo_root(cdir, repo_root)
+    rc, lines = ephemeral_engine.amend_leaves_v3(
+        cdir,
+        candidate_plan_or_path=plan_path,
+        repo_root=repo,
+    )
+    if rc == 0:
+        try:
+            plan_compile.compile_change(str(cdir), repo_root=str(repo))
+        except Exception as exc:
+            lines.append(f"WARN osmp:compile刷新跳过: {exc}")
+        _safe_render_html(cdir)
+    out = _format_with_diagnosis(["AMEND_LEAVES: OK" if rc == 0 else "AMEND_LEAVES: REJECTED"], lines)
+    return rc, lines, out
+
+
 _MODEL_VALUE_FLAGS = frozenset({
     "--from-plan", "--project", "--unknown-scope", "--contributor",
     "--kind", "--domain", "--text",
@@ -5247,6 +6121,7 @@ _MODEL_VALUE_FLAGS = frozenset({
     "--claim", "--evidence", "--finding", "--conclusion",
     "--resolution", "--note", "--target-updates",
     "--reason", "--outcome",
+    "--why", "--intent", "--feedback-id", "--status", "--linked-ref", "--resolved-in-revision",
     "--host", "--port",
 })
 
@@ -5305,6 +6180,12 @@ def cmd_model(argv: list[str]) -> tuple[int, list[str], str]:
         return _model_cmd_contribute(sub_args, root_override, as_json=as_json)
     if subcmd == "research":
         return _model_cmd_research(sub_args, root_override, as_json=as_json)
+    if subcmd == "compile":
+        return _model_cmd_compile(sub_args, root_override, as_json=as_json)
+    if subcmd == "explore-plan":
+        return _model_cmd_explore_plan(sub_args, root_override, as_json=as_json)
+    if subcmd == "feedback-resolve":
+        return _model_cmd_feedback_resolve(sub_args, root_override, as_json=as_json)
     if subcmd == "recover":
         return _model_cmd_recover(sub_args, root, as_json=as_json)
     if subcmd == "review":
@@ -5340,14 +6221,14 @@ def main(argv=None) -> int:
         return rc
 
     valid_subcmds = (
-        "doctor", "model", "probe", "step", "sign", "feedback", "done", "reopen", "check-harness",
+        "doctor", "model", "probe", "step", "sign", "feedback", "done", "reopen", "amend-leaves", "check-harness",
         "synth", "rule", "fold", "compile", "view", "status", "review",
     )
     if len(args) < 2 or args[0] not in valid_subcmds:
         print(
-            "usage: osmp.py <doctor|model|probe|step|sign|feedback|done|reopen|check-harness|synth|rule|fold|compile|view|status|review> [change-dir] "
-            "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] [--cascade] "
-            "[--pilot [N]] [--screen] [--time-budget SEC] "
+            "usage: osmp.py <doctor|model|probe|step|sign|feedback|done|reopen|amend-leaves|check-harness|synth|rule|fold|compile|view|status|review> [change-dir] "
+            "[--v3] [--reset-fuse] [--sha256 HEX] [--ack HEX] [--order WO] [--cascade] [--plan PATH] "
+            "[--pilot [N]] [--screen] [--full-mutants] [--bootstrap-model] [--time-budget SEC] "
             "[--feedback-json JSON] [--rulings-json JSON | --rulings-file PATH] [--repo DIR] "
             "[--host HOST] [--port PORT] [--no-browser] [--once]"
         )
@@ -5388,6 +6269,7 @@ def main(argv=None) -> int:
     if subcmd == "synth":
         pilot_count = None
         screen = False
+        full_mutants = False
         time_budget_sec = None
         idx = 2
         while idx < len(args):
@@ -5399,12 +6281,16 @@ def main(argv=None) -> int:
                 screen = True
                 idx += 1
                 continue
+            if tok == "--full-mutants":
+                full_mutants = True
+                idx += 1
+                continue
             if tok == "--pilot":
                 if idx + 1 < len(args) and not args[idx + 1].startswith("-"):
                     try:
                         pilot_count = int(args[idx + 1])
                     except ValueError:
-                        print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                        print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--full-mutants] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
                         return 2
                     if pilot_count <= 0:
                         print("invalid --pilot count: must be > 0", file=sys.stderr)
@@ -5419,7 +6305,7 @@ def main(argv=None) -> int:
                 try:
                     pilot_count = int(raw_p)
                 except ValueError:
-                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--full-mutants] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
                     return 2
                 if pilot_count <= 0:
                     print("invalid --pilot count: must be > 0", file=sys.stderr)
@@ -5428,7 +6314,7 @@ def main(argv=None) -> int:
                 continue
             if tok == "--time-budget":
                 if idx + 1 >= len(args):
-                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
+                    print("usage: osmp.py synth <change-dir> [--pilot [N]] [--screen] [--full-mutants] [--time-budget SEC] [--repo DIR]", file=sys.stderr)
                     return 2
                 try:
                     time_budget_sec = float(args[idx + 1])
@@ -5460,6 +6346,7 @@ def main(argv=None) -> int:
             pilot_count=pilot_count,
             time_budget_sec=time_budget_sec,
             screen=screen,
+            full_mutants=full_mutants,
         )
         sys.stdout.write(_render_v3_cli_output(rc, lines, out))
         return rc
@@ -5498,8 +6385,46 @@ def main(argv=None) -> int:
         return rc
 
     if subcmd == "fold":
-        rc, lines, out = ephemeral_engine.cmd_fold(change_dir, repo_root=repo)
+        bootstrap_model = False
+        idx = 2
+        while idx < len(args):
+            tok = args[idx]
+            if tok in ("--repo", "--repo-root"):
+                idx += 2
+                continue
+            if tok == "--bootstrap-model":
+                bootstrap_model = True
+                idx += 1
+                continue
+            print(f"unknown argument for fold: {tok}", file=sys.stderr)
+            return 2
+        rc, lines, out = ephemeral_engine.cmd_fold(change_dir, repo_root=repo, bootstrap_model=bootstrap_model)
         sys.stdout.write(_render_v3_cli_output(rc, lines, out))
+        return rc
+
+    if subcmd == "amend-leaves":
+        plan_path = None
+        idx = 2
+        while idx < len(args):
+            tok = args[idx]
+            if tok in ("--repo", "--repo-root"):
+                idx += 2
+                continue
+            if tok == "--plan":
+                if idx + 1 >= len(args):
+                    print("usage: osmp.py amend-leaves <change-dir> [--plan <candidate_plan.json>] [--repo DIR]", file=sys.stderr)
+                    return 2
+                plan_path = args[idx + 1]
+                idx += 2
+                continue
+            if tok.startswith("--plan="):
+                plan_path = tok.split("=", 1)[1]
+                idx += 1
+                continue
+            print(f"unknown argument for amend-leaves: {tok}", file=sys.stderr)
+            return 2
+        rc, lines, out = cmd_amend_leaves(change_dir, plan_path=plan_path, repo_root=repo)
+        sys.stdout.write(out)
         return rc
 
     if subcmd in ("step", "status"):
